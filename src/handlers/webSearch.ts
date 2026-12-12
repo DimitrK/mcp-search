@@ -12,6 +12,7 @@ import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId } from '../utils/logger';
 import { InPageMatchingReferencesMapper } from '../core/similarity/mappers/inPageMatchingReferencesMapper';
 import { handleReadFromPage } from './readFromPage';
+import type { PageMetadata } from '../core/content/metadata';
 import type { HandlerContext } from '../mcp/mcpServer';
 import { createSearchProviderFromEnvironment } from '../core/search/searchProviderFactory';
 
@@ -24,11 +25,13 @@ async function fetchAndSearchUrl(
   url: string,
   query: string,
   logger: pino.Logger,
-  correlationId: string
+  correlationId: string,
+  includeMetadata: boolean
 ): Promise<{
   url: string;
   chunks: Array<{ id: string; text: string; score: number; sectionPath?: string[] }>;
   lastCrawled?: string;
+  metadata?: PageMetadata | null;
 }> {
   const childLogger = logger.child({ correlationId, url });
 
@@ -42,6 +45,7 @@ async function fetchAndSearchUrl(
         url,
         query, // Use the actual search query for context
         maxResults: 30, // Higher limit to get all relevant chunks above threshold
+        includeMetadata,
       },
       logger,
       undefined // No progress context - parent handles it
@@ -60,6 +64,7 @@ async function fetchAndSearchUrl(
       url,
       chunks: relevantChunks,
       lastCrawled: parsedResponse.lastCrawled,
+      metadata: parsedResponse.metadata,
     };
   } catch (error) {
     childLogger.warn({ error }, 'Failed to fetch and search URL - returning empty results');
@@ -102,8 +107,13 @@ export async function handleWebSearch(
       queryResult.result &&
       typeof queryResult.result === 'object'
     ) {
-      const googleResult = queryResult.result as Record<string, unknown>;
-      const items = googleResult.items as Array<Record<string, unknown>> | undefined;
+      const googleResult = { ...(queryResult.result as Record<string, unknown>) };
+      const originalItems = googleResult.items as Array<Record<string, unknown>> | undefined;
+      const items = originalItems?.map(item => {
+        const { metadata: _metadata, ...rest } = item;
+        return rest;
+      });
+      if (items) googleResult.items = items;
 
       if (items && Array.isArray(items)) {
         // Extract URLs from top 3 results for performance
@@ -133,6 +143,7 @@ export async function handleWebSearch(
               url: string;
               chunks: Array<{ id: string; text: string; score: number; sectionPath?: string[] }>;
               lastCrawled?: string;
+              metadata?: PageMetadata | null;
             }>
           > = [];
 
@@ -164,7 +175,8 @@ export async function handleWebSearch(
               url,
               queryResult.query,
               childLogger,
-              correlationId
+              correlationId,
+              input.includeMetadata && !input.minimal
             ).catch(_error => ({ url, chunks: [], lastCrawled: undefined }));
 
             // Step 3 for this URL: Similarity search completed
@@ -187,13 +199,20 @@ export async function handleWebSearch(
             {
               chunks: Array<{ id: string; text: string; score: number; sectionPath?: string[] }>;
               lastCrawled?: string;
+              metadata?: PageMetadata | null;
             }
           >();
           for (const result of searchResults) {
-            if (result.status === 'fulfilled' && result.value.chunks.length > 0) {
+            if (
+              result.status === 'fulfilled' &&
+              (result.value.chunks.length > 0 ||
+                result.value.lastCrawled ||
+                result.value.metadata !== undefined)
+            ) {
               resultsMap.set(result.value.url, {
                 chunks: result.value.chunks,
                 lastCrawled: result.value.lastCrawled,
+                metadata: result.value.metadata,
               });
             }
           }
@@ -207,7 +226,7 @@ export async function handleWebSearch(
               const normalizedUrl = normalizeUrl(url);
               const searchResult = resultsMap.get(normalizedUrl);
 
-              if (searchResult && searchResult.chunks.length > 0) {
+              if (searchResult) {
                 // Map the chunks to the expected format
                 const consolidatedChunks = searchResult.chunks.map(chunk => ({
                   id: chunk.id,
@@ -218,11 +237,15 @@ export async function handleWebSearch(
 
                 return {
                   ...item,
-                  inPageMatchingReferences:
-                    InPageMatchingReferencesMapper.mapChunksToInPageMatching(
-                      consolidatedChunks,
-                      searchResult.lastCrawled
-                    ),
+                  ...(input.includeMetadata &&
+                    !input.minimal && { metadata: searchResult.metadata ?? null }),
+                  ...(searchResult.chunks.length > 0 && {
+                    inPageMatchingReferences:
+                      InPageMatchingReferencesMapper.mapChunksToInPageMatching(
+                        consolidatedChunks,
+                        searchResult.lastCrawled
+                      ),
+                  }),
                 };
               }
 
@@ -241,9 +264,15 @@ export async function handleWebSearch(
         : (googleResult as SearchProviderResultFullType);
     } else {
       // No embedding service or invalid result, just apply minimal filtering
+      const result = { ...(queryResult.result as Record<string, unknown>) };
+      if (Array.isArray(result.items))
+        result.items = result.items.map((item: Record<string, unknown>) => {
+          const { metadata: _metadata, ...rest } = item;
+          return rest;
+        });
       enhancedProviderResult = input.minimal
-        ? minimizeProviderResult(queryResult.result as Record<string, unknown>)
-        : (queryResult.result as SearchProviderResultFullType);
+        ? minimizeProviderResult(result)
+        : (result as SearchProviderResultFullType);
     }
 
     const enhancedResult: SearchResultWithSimilarityType = {
@@ -298,6 +327,7 @@ function minimizeProviderResult(result: Record<string, unknown>): SearchProvider
         snippet,
         formattedUrl,
         raw: _itemRaw,
+        metadata: _metadata,
         ...itemMetadata
       } = item as Record<string, unknown>;
 

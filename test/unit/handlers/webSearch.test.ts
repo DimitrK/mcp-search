@@ -87,6 +87,71 @@ describe('Web Search Handler', () => {
     });
   });
 
+  test('11 includeMetadata joins crawled URL even without chunks and minimal wins', async () => {
+    const metadata = {
+      title: 'Article',
+      siteName: null,
+      byline: null,
+      publishedAt: null,
+      modifiedAt: null,
+      lang: 'en',
+      canonicalUrl: null,
+      wordCount: 2,
+      truncated: false,
+      sources: {
+        title: 'json-ld',
+        siteName: null,
+        byline: null,
+        publishedAt: null,
+        modifiedAt: null,
+        lang: 'inferred',
+        canonicalUrl: null,
+      },
+    };
+    mockSearchProvider.search.mockResolvedValue(
+      mockProviderResponse('test', {
+        items: [
+          {
+            title: 'Article',
+            link: 'https://example.com',
+            displayLink: 'example.com',
+            snippet: 'snippet',
+            formattedUrl: 'https://example.com',
+          },
+        ],
+      })
+    );
+    MockedHandleReadFromPage.mockResolvedValue({
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            url: 'https://example.com',
+            title: 'Article',
+            metadata,
+            lastCrawled: '2026-03-04T00:00:00Z',
+            queries: [{ query: 'test', results: [] }],
+          }),
+        },
+      ],
+    });
+    const withMetadata = JSON.parse(
+      (await handleWebSearch({ query: 'test', minimal: false, includeMetadata: true }, mockLogger))
+        .content[0].text
+    );
+    expect(withMetadata.queries[0].result.items[0].metadata).toEqual(metadata);
+    const without = JSON.parse(
+      (await handleWebSearch({ query: 'test', minimal: false, includeMetadata: false }, mockLogger))
+        .content[0].text
+    );
+    expect(without.queries[0].result.items[0]).not.toHaveProperty('metadata');
+    const minimal = JSON.parse(
+      (await handleWebSearch({ query: 'test', minimal: true, includeMetadata: true }, mockLogger))
+        .content[0].text
+    );
+    expect(minimal.queries[0].result.items[0]).not.toHaveProperty('metadata');
+  });
+
   test('should call configured search provider and return formatted results for a single query', async () => {
     const mockGoogleResult: GoogleSearchResultFullType = {
       provider: 'google',
