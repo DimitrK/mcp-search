@@ -495,13 +495,14 @@ describe('readFromPage Integration', () => {
         body: createHtmlBody(mockHtml),
       });
 
-      // Mock embedding API response - single chunk gets single embedding
+      // Main Topic and Subtopic each produce a chunk.
       mockUndiciRequest.mockResolvedValueOnce({
         statusCode: 200,
         headers: { 'content-type': 'application/json' },
         body: createJsonBody({
           data: [
-            { embedding: Array(1024).fill(0.8) }, // High similarity for good scoring
+            { embedding: Array(1024).fill(0.8) },
+            { embedding: Array(1024).fill(0.8) },
           ],
         }),
       });

@@ -100,18 +100,88 @@ describe('SemanticChunker paragraph joining', () => {
     ]);
   });
 
-  it('retains a separator when neither full sentence has room for it', () => {
-    const sentence = 'They slept well.';
-    const markdown = `${sentence}\r\n${sentence}`;
+  it.each([' ', '\r\n'])('omits only the separator %j between two full chunks', separator => {
+    const markdown = `Help me.${separator}Run now!`;
+    const document = extractionResult(markdown);
+    const chunks = semanticChunker.chunk(document, { maxTokens: 2, overlapPercentage: 0 });
+
+    expect(chunks.map(chunk => chunk.text)).toEqual(['Help me.', 'Run now!']);
+    expect(chunks.map(chunk => chunk.text).join(separator)).toBe(markdown);
+    expect(semanticChunker['parseIntoBlocks'](document, 2)).toMatchObject([
+      { position: 0, text: 'Help me.' },
+      { position: 8 + separator.length, text: 'Run now!' },
+    ]);
+  });
+
+  it('keeps both ends of a separator when only its middle cannot fit', () => {
+    const markdown = 'Say hi. \t Go now!';
+    const document = extractionResult(markdown);
+    const chunks = semanticChunker.chunk(document, { maxTokens: 2, overlapPercentage: 0 });
+
+    expect(chunks.map(chunk => chunk.text)).toEqual(['Say hi. ', ' Go now!']);
+    expect(chunks.map(chunk => chunk.text).join('\t')).toBe(markdown);
+    expect(semanticChunker['parseIntoBlocks'](document, 2)[1].position).toBe(9);
+  });
+
+  it('carries whitespace before CRLF onto a lowercase continuation when it fits', () => {
+    const markdown = 'Help me. \t\r\ntry!';
     const chunks = semanticChunker.chunk(extractionResult(markdown), {
-      maxTokens: 4,
+      maxTokens: 2,
+      overlapPercentage: 0,
+    });
+    const texts = ['Help me.', ' \t\r\ntry!'];
+
+    expect(chunks.map(chunk => chunk.text)).toEqual(texts);
+    expectFragments(markdown, 2, texts);
+  });
+
+  it('preserves outer whitespace that would otherwise form its own chunk', () => {
+    const markdown = '  Help me. Run now!\t';
+    const chunks = semanticChunker.chunk(extractionResult(markdown), {
+      maxTokens: 2,
+      overlapPercentage: 0,
+    });
+    const texts = chunks.map(chunk => chunk.text);
+
+    expect(chunks.every(chunk => chunk.text.trim() && chunk.tokens <= 2)).toBe(true);
+    expect(texts.join('')).toBe(markdown);
+    expectFragments(markdown, 2, texts);
+  });
+
+  it('uses overlap headroom for separators without creating duplicate store rows', () => {
+    const sentences = ['A', 'B', 'C'].map(letter => letter.repeat(1739) + '.');
+    const markdown = sentences.join(' ');
+    const chunks = semanticChunker.chunk(extractionResult(markdown), { maxTokens: 512 });
+
+    expect(chunks.map(chunk => chunk.tokens)).toEqual([436, 436, 435]);
+    expect(chunks.map(chunk => chunk.text).join('')).toBe(markdown);
+    expect(new Set(chunks.map(chunk => chunk.id)).size).toBe(chunks.length);
+  });
+
+  it('keeps the first heading and its section path after a joined preamble', () => {
+    const markdown = 'Read.\nLook.\nWait.\n\n# Next\n\nGo.';
+    const chunks = semanticChunker.chunk(extractionResult(markdown), {
+      maxTokens: 6,
       overlapPercentage: 0,
     });
 
-    expect(chunks.map(chunk => chunk.text)).toEqual([sentence, '\r\n', sentence]);
-    expect(chunks.map(chunk => chunk.tokens)).toEqual([4, 1, 4]);
-    expect(chunks.map(chunk => chunk.text).join('')).toBe(markdown);
-    expectFragments(markdown, 4, [sentence, '\r\n', sentence]);
+    expect(chunks).toMatchObject([
+      { text: 'Read.\nLook.\nWait.', sectionPath: [] },
+      { text: '# Next\n\nGo.', sectionPath: ['Next'] },
+    ]);
+  });
+
+  it('starts a new chunk for a nested heading after a short joined paragraph', () => {
+    const markdown = '# Top\n\nRead.\nLook.\nWait.\n\n## Next\n\nGo.';
+    const chunks = semanticChunker.chunk(extractionResult(markdown), {
+      maxTokens: 512,
+      overlapPercentage: 0,
+    });
+
+    expect(chunks).toMatchObject([
+      { text: '# Top\n\nRead.\nLook.\nWait.', sectionPath: ['Top'] },
+      { text: '# Top > Next\n\nGo.', sectionPath: ['Top', 'Next'] },
+    ]);
   });
 
   it('splits a 2,000-word wrapped paragraph exactly at source offsets', () => {

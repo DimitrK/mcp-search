@@ -437,27 +437,8 @@ class SemanticChunker {
       return true;
     }
 
-    // Prefer semantic boundaries: start new chunk when section path changes
-    const currentPath = currentChunk.startingSectionPath;
-    const blockPath = block.sectionPath;
-
-    // If we're moving to a completely different top-level section, start new chunk
-    if (currentPath.length > 0 && blockPath.length > 0 && currentPath[0] !== blockPath[0]) {
-      return true;
-    }
-
-    // If we're moving to a different section at any level, consider starting new chunk
-    // if current chunk has some content (>= 10% of max tokens)
-    if (
-      currentPath.length > 0 &&
-      blockPath.length > 0 &&
-      !this.pathsMatch(currentPath, blockPath) &&
-      currentChunk.tokens >= maxTokens * 0.1
-    ) {
-      return true;
-    }
-
-    return false;
+    // renderChunk uses the first block's heading and path for the entire chunk.
+    return !this.pathsMatch(currentChunk.startingSectionPath, block.sectionPath);
   }
 
   /**
@@ -526,6 +507,8 @@ class SemanticChunker {
 
   private splitParagraph(block: ContentBlock, maxChars: number): ContentBlock[] {
     maxChars = Math.max(1, maxChars);
+    const hardChars =
+      Math.floor(block.renderedMaxTokens) * this.CHARS_PER_TOKEN - this.sectionPrefix(block).length;
     const sentences = this.smartSentenceSplit(block.text);
     // If the sentence splitter sees only one span, the original line breaks are still usable.
     const spans =
@@ -536,6 +519,29 @@ class SemanticChunker {
               : [sentence]
           )
         : block.text.split(/(?=\r\n|(?<!\r)\n)/);
+
+    // Outer padding has no neighbour. Only when it alone would form a chunk,
+    // split the padded span with content on both sides, preferring a word break.
+    for (const index of new Set([spans.length - 1, 0])) {
+      const span = spans[index];
+      const first = index === 0;
+      const last = index === spans.length - 1;
+      const from = first ? 0 : span.length - span.trimStart().length;
+      const to = last ? span.length : span.trimEnd().length;
+      if (to - from <= hardChars || span.trim().length > hardChars) continue;
+
+      const min = Math.max(to - hardChars, span.search(/\S/) + 1);
+      const max = Math.min(from + hardChars, span.trimEnd().length - 1);
+      if (min > max) continue;
+      const word = span.slice(0, max).search(/(?<=\S)\s+\S*$/);
+      let cut = word >= min ? word : Math.floor((min + max) / 2);
+      if ((span.codePointAt(cut - 1) ?? 0) > 0xffff) {
+        if (min === max) continue;
+        cut += cut < max ? 1 : -1;
+      }
+      spans.splice(index, 1, span.slice(0, cut), span.slice(cut));
+    }
+
     const fragments: ContentBlock[] = [];
     let start = 0;
     let end = 0;
@@ -553,16 +559,20 @@ class SemanticChunker {
 
     for (const span of spans) {
       const spanEnd = end + span.length;
-      if (spanEnd - start > maxChars) {
+      if (end > start && spanEnd - start > maxChars) {
+        // A line-break split can leave spaces before the newline on the left.
+        const leftEnd =
+          end - start > hardChars ? start + block.text.slice(start, end).trimEnd().length : end;
         const contentStart = spanEnd - span.trimStart().length;
         const contentEnd = end + span.trimEnd().length;
-        if (span.length > maxChars && contentEnd - contentStart <= maxChars) {
-          // Use spare room in the previous fragment before splitting off any excess whitespace.
-          const boundary = Math.max(end, Math.min(contentStart, start + maxChars));
-          if (boundary > start) emit(boundary);
-          while (contentEnd - start > maxChars) emit(Math.min(contentStart, start + maxChars));
-          while (spanEnd - start > maxChars) emit(start + maxChars);
-        } else if (end > start) {
+        if ((span.length > maxChars || leftEnd < end) && contentEnd - contentStart <= hardChars) {
+          // Spend overlap headroom on the separator before giving up any source text.
+          emit(Math.max(leftEnd, Math.min(contentStart, start + hardChars)));
+          // At two tokens, "Help me. Run now!" fills both eight-character bodies.
+          // Skip only the separator characters that still fit on neither side of the boundary.
+          const requiredEnd = spanEnd === block.text.length ? spanEnd : contentEnd;
+          start = Math.max(start, Math.min(contentStart, requiredEnd - hardChars));
+        } else {
           emit(end);
         }
       }
