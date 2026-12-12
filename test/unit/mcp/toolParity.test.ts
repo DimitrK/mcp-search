@@ -1,27 +1,36 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { mcpServer } from '../../../src/mcp/mcpServer';
-import { ReadFromPageInput, ScreenshotInput, SearchInput } from '../../../src/mcp/schemas';
+import {
+  ReadFromPageInput,
+  ReadFromPageOutput,
+  ScreenshotInput,
+  SearchInput,
+  SearchProviderItemMinimal,
+} from '../../../src/mcp/schemas';
 import baseline from '../../fixtures/tools-baseline.json';
 
 jest.mock('../../../src/handlers', () => ({}));
 
-test('tools/list publishes the three independently captured tool schemas', async () => {
-  const client = new Client({ name: 'tool-parity-test', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await mcpServer.connect(serverTransport);
-  try {
+describe('tools/list schema parity', () => {
+  let client: Client | undefined;
+
+  afterEach(async () => {
+    await client?.close();
+    client = undefined;
+  });
+
+  test('publishes the three independently captured tool schemas', async () => {
+    client = new Client({ name: 'tool-parity-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await mcpServer.connect(serverTransport);
     await client.connect(clientTransport);
     const { tools } = await client.listTools();
     expect(JSON.stringify(tools)).toBe(JSON.stringify(baseline.tools));
-  } finally {
-    await client.close();
-  }
+  });
 });
 
 describe('runtime tool input parity', () => {
-  const url = 'https://example.com';
-
   test('search applies runtime defaults and strips unknown keys', () => {
     expect(SearchInput.parse({ query: 'example', unknown: 'ignored' })).toStrictEqual({
       query: 'example',
@@ -40,6 +49,7 @@ describe('runtime tool input parity', () => {
   });
 
   test('page reads apply omitted defaults and preserve an explicit false', () => {
+    const url = 'https://example.com/read-tool-parity';
     expect(ReadFromPageInput.parse({ url, unknown: true })).toStrictEqual({
       url,
       forceRefresh: false,
@@ -50,6 +60,7 @@ describe('runtime tool input parity', () => {
   });
 
   test('screenshots apply omitted defaults and preserve an explicit false', () => {
+    const url = 'https://example.com/screenshot-tool-parity';
     expect(ScreenshotInput.parse({ url, unknown: true })).toStrictEqual({
       url,
       capture: 'viewport',
@@ -60,4 +71,12 @@ describe('runtime tool input parity', () => {
     });
     expect(ScreenshotInput.parse({ url, dismissOverlays: false }).dismissOverlays).toBe(false);
   });
+});
+
+test.each([
+  ['search result link', SearchProviderItemMinimal.shape.link, ' https://example.com/search-link '],
+  ['page read URL', ReadFromPageOutput.shape.url, ' https://example.com/read-url '],
+] as const)('the output schema preserves the original %s text', (_field, schema, url) => {
+  expect(schema.parse(url)).toBe(url);
+  expect(schema.safeParse('invalid URL').success).toBe(false);
 });

@@ -103,8 +103,8 @@ export const SearchOutput = z.object({
 export const ReadFromPageInput = z.object({
   url: z.string(), // syntactically valid string; URL validation returns a tool error
   query: z.union([z.string(), z.array(z.string())]).optional(),
-  forceRefresh: z.boolean().default(false).optional(),
-  maxResults: z.number().int().min(1).max(50).default(8).optional(),
+  forceRefresh: z.boolean().default(false),
+  maxResults: z.number().int().min(1).max(50).default(8),
   includeMetadata: z.boolean().default(true),
 });
 
@@ -268,12 +268,15 @@ The browser uses reduced motion, disabled screenshot animations, hidden caret, f
 
 ### Error Handling
 
-Invalid tool arguments return JSON-RPC `-32602`. The message lists the invalid
-fields in deterministic order. `error.data.issues` contains the same issues with
-a `path` array, a stable `code`, and a `message` for each one. Array positions
-are numeric path segments.
+The stable validation message format applies only to schema-invalid tool
+arguments, which return JSON-RPC `-32602`. The message lists the invalid fields
+in deterministic order. `error.data.issues` contains the same issues with a
+`path` array, a stable `code`, and a `message` for each one. Array positions are
+numeric path segments.
 
-Tool-level failures are normal MCP tool results with `isError: true`. `content[0].text` is a JSON object identical to `structuredContent`:
+Tool-level failures return an MCP tool result with `isError: true` and use the
+error envelope and codes below. `content[0].text` is a JSON object identical to
+`structuredContent`.
 
 ```json
 { "error": { "code": "rate_limited", "message": "The server rate limited the request.", "status": 429, "retryAfterMs": 30000 } }

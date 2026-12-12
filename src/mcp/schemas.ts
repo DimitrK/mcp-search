@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { urlString } from '../utils/urlString';
 
 // web.search tool schemas
 export const SearchInput = z.object({
@@ -85,7 +86,7 @@ const SearchProviderName = z.enum(['google', 'brave', 'duckduckgo', 'tavily']);
 export const SearchProviderItemMinimal = z
   .object({
     title: z.string().describe('Title of the search result'),
-    link: z.string().url().describe('URL of the search result'),
+    link: urlString().describe('URL of the search result'),
     displayLink: z.string().describe('Display domain of the search result'),
     snippet: z.string().describe('Text snippet from the search result'),
     formattedUrl: z.string().describe('Formatted URL of the search result'),
@@ -227,7 +228,7 @@ export const ReadFromPageInput = z.object({
 });
 
 export const ReadFromPageOutput = z.object({
-  url: z.string().url().describe('The URL that was processed'),
+  url: urlString().describe('The URL that was processed'),
   title: z
     .string()
     .nullable()
