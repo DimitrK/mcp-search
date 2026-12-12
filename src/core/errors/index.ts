@@ -127,7 +127,8 @@ export function toToolError(cause: unknown, ctx: ToolErrorContext = {}): ToolErr
   let code: ToolErrorCode = ctx.code ?? 'internal_error';
   if (!ctx.code) {
     if (cause instanceof UrlInputError) code = cause.code;
-    else if (cause instanceof Error && cause.name === 'BlockedAddressError') code = 'blocked_address';
+    else if (cause instanceof Error && cause.name === 'BlockedAddressError')
+      code = 'blocked_address';
     else if (status === 401 || (status === 403 && authMarker)) code = 'auth_required';
     else if (status === 403) code = 'forbidden';
     else if (status === 404 || status === 410) code = 'not_found';

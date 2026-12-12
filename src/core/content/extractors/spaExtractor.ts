@@ -12,7 +12,7 @@ import {
 } from './selectors';
 import { cleanRenderedCssFromText } from './textCleaner';
 import { MarkdownConverter } from './markdownConverter';
-import { browserContextOptions } from './browserContext';
+import { browserContextOptions, installBrowserInitScript } from './browserContext';
 
 const TIMEOUTS = {
   BROWSER_LAUNCH: 10000,
@@ -33,6 +33,14 @@ const TIMEOUTS = {
 // sites fingerprint that mismatch as a bot. Bump this ceiling, UA, and client hints deliberately together.
 export const SPA_CHROME_STABLE_MAJOR_CEILING = 131;
 
+const SPA_CLIENT_HINTS = {
+  brands: [
+    { brand: 'Chromium', version: '131' },
+    { brand: 'Not_A Brand', version: '24' },
+  ],
+  platform: 'Windows',
+};
+
 export const SPA_EXTRACTION_OPTIONS = {
   userAgent:
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -43,9 +51,11 @@ export const SPA_EXTRACTION_OPTIONS = {
   ignoreHTTPSErrors: true,
   extraHTTPHeaders: {
     'accept-language': 'en-US,en;q=0.9',
-    'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24"',
+    'sec-ch-ua': SPA_CLIENT_HINTS.brands
+      .map(({ brand, version }) => `"${brand}";v="${version}"`)
+      .join(', '),
     'sec-ch-ua-mobile': '?0',
-    'sec-ch-ua-platform': '"Windows"',
+    'sec-ch-ua-platform': `"${SPA_CLIENT_HINTS.platform}"`,
   },
   navigatorLanguages: ['en-US', 'en'],
   navigatorPlugins: ['Chrome PDF Plugin', 'Chrome PDF Viewer', 'Native Client'],
@@ -76,17 +86,8 @@ interface SpaBrowser {
   close(): Promise<void>;
 }
 
-interface Fingerprint {
-  languages: string[];
-  plugins: string[];
-  hardwareConcurrency: number;
-}
-
 interface SpaBrowserContext {
-  addInitScript(
-    script: (fingerprint: Fingerprint) => void,
-    fingerprint: Fingerprint
-  ): Promise<void>;
+  addInitScript<T>(script: (argument: T) => void, argument: T): Promise<void>;
   newPage(): Promise<SpaPage>;
   close(): Promise<void>;
 }
@@ -344,6 +345,7 @@ export async function extractWithSpa(
         'Context creation timeout'
       );
 
+      await installBrowserInitScript(context, SPA_CLIENT_HINTS);
       await context.addInitScript(
         fingerprint => {
           Object.defineProperty(navigator, 'webdriver', {
