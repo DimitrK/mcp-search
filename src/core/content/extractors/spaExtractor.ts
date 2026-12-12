@@ -56,7 +56,10 @@ interface SpaPage {
     pageFunction: (argument: TArgument) => TResult | Promise<TResult>,
     argument: TArgument
   ): Promise<TResult>;
-  goto(url: string, options: { waitUntil: 'domcontentloaded'; timeout: number }): Promise<unknown>;
+  goto(
+    url: string,
+    options: { waitUntil: 'domcontentloaded'; timeout: number }
+  ): Promise<{ status(): number } | null>;
 }
 
 function getPlaywrightPackageName(): string {
@@ -358,7 +361,7 @@ export async function extractWithSpa(
 
           // Try navigating to the actual URL as fallback
           try {
-            await withTimeout(
+            const response = await withTimeout(
               page.goto(options.url, {
                 waitUntil: 'domcontentloaded',
                 timeout: TIMEOUTS.URL_NAVIGATION,
@@ -366,6 +369,11 @@ export async function extractWithSpa(
               TIMEOUTS.URL_NAVIGATION_RACE,
               'goto timeout'
             );
+
+            const status = response?.status();
+            if (status !== undefined && status >= 400) {
+              throw new Error(`URL navigation returned HTTP ${status}`);
+            }
 
             // Wait briefly for any dynamic content
             await page.waitForTimeout(TIMEOUTS.URL_WAIT);
