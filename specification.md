@@ -116,7 +116,7 @@ export const RelevantChunk = z.object({
 });
 
 export const ReadFromPageOutput = z.object({
-  url: z.string().url(),
+  url: urlString(),
   title: z.string().nullable(),
   metadata: z.unknown().nullable().optional(),
   lastCrawled: z.string(),
