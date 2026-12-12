@@ -3,6 +3,7 @@ import { parentPort as threadParentPort, workerData, isMainThread } from 'worker
 import { DuckDBInstance } from '@duckdb/node-api';
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
+import { setInterval, clearInterval } from 'node:timers';
 
 const parentPort = isMainThread ? null : threadParentPort;
 
@@ -37,10 +38,11 @@ if (!parentPort && typeof process.send !== 'function') {
 const dbPath = (workerData && workerData.dbPath) || process.env.DB_PATH;
 mkdirSync(dirname(dbPath), { recursive: true });
 
+let instance;
 let conn;
-(async () => {
+const initialization = (async () => {
   try {
-    const instance = await DuckDBInstance.create(dbPath, {
+    instance = await DuckDBInstance.create(dbPath, {
       allow_unsigned_extensions: 'true',
     });
     conn = await instance.connect();
@@ -96,6 +98,19 @@ const convertToPositionalParams = sql => {
 
 const onMessage = async msg => {
   const { id, type, sql, params } = msg;
+  if (type === 'close') {
+    try {
+      closeDatabase();
+      (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
+        id,
+        type: 'close-success',
+      });
+    } finally {
+      if (parentPort) parentPort.close();
+      else process.exit(0);
+    }
+    return;
+  }
   if (!conn) {
     (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
       id,
@@ -106,25 +121,6 @@ const onMessage = async msg => {
   }
 
   try {
-    if (type === 'close') {
-      try {
-        conn.closeSync();
-      } catch {
-        // ignore close errors
-      }
-
-      (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
-        id,
-        type: 'close-success',
-      });
-      if (parentPort) {
-        parentPort.close();
-      } else {
-        process.exit(0);
-      }
-      return;
-    }
-
     if (type === 'run') {
       const sqlWithPositionalParams =
         params && params.length > 0 ? convertToPositionalParams(sql) : sql;
@@ -167,10 +163,38 @@ const onMessage = async msg => {
   }
 };
 
+function closeDatabase() {
+  try {
+    conn?.closeSync();
+  } finally {
+    instance?.closeSync();
+  }
+}
+
 // Even if the caller times out waiting for a statement, finish it before starting the next one.
-let pending = Promise.resolve();
+let pending = initialization;
+let retiring = false;
 const enqueueMessage = msg => {
-  pending = pending.then(() => onMessage(msg));
+  if (retiring) return;
+  if (msg.type === 'retire' && parentPort) {
+    retiring = true;
+    // Interrupt outside the queue. A parameterized query can move from preparation
+    // to execution after the first interrupt, so keep interrupting until it settles.
+    conn?.interrupt();
+    const interrupt = setInterval(() => conn?.interrupt(), 25);
+    void pending.finally(() => {
+      clearInterval(interrupt);
+      try {
+        closeDatabase();
+      } finally {
+        parentPort.close();
+      }
+    });
+    return;
+  }
+  pending = pending.then(() => {
+    if (!retiring) return onMessage(msg);
+  });
 };
 if (parentPort) parentPort.on('message', enqueueMessage);
 else process.on('message', enqueueMessage);

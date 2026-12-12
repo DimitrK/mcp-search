@@ -69,10 +69,9 @@ function makeFakeConnection(
 }
 
 export class WorkerDuckDbPool {
-  private readonly conn: WorkerConnShape;
   private readonly acquireTimeoutMs: number;
   private readonly ops: DbOps;
-  private readonly connectForTransaction: typeof connectToWorker;
+  private readonly connectToSession: typeof connectToWorker;
   private connectionAvailable = Promise.resolve();
   private releaseConnection?: () => void;
   private log = logger;
@@ -91,16 +90,15 @@ export class WorkerDuckDbPool {
       closeDb: defaultCloseDb,
       ...overrides,
     };
-    this.connectForTransaction =
+    this.connectToSession =
       overrides?.dbRun || overrides?.dbAll
         ? async () => ({ ...this.ops, retire: this.ops.closeDb })
         : connectToWorker;
     if (opts?.correlationId) this.log = createChildLogger(opts.correlationId);
     this.log.info({ acquireTimeoutMs: this.acquireTimeoutMs }, 'WorkerDuckDbPool created');
-    this.conn = makeFakeConnection(this.ops, this.log, this.acquireTimeoutMs);
   }
 
-  async acquire(): Promise<WorkerConnShape> {
+  private async acquireSession(): ReturnType<typeof connectToWorker> {
     this.log.debug('WorkerDuckDbPool acquire');
     const available = this.connectionAvailable;
     let release!: () => void;
@@ -109,10 +107,20 @@ export class WorkerDuckDbPool {
     });
     await available;
     this.releaseConnection = release;
-    return this.conn;
+    try {
+      // Initialization has its own budget. Start statement timers only on a ready session.
+      return await this.connectToSession();
+    } catch (error) {
+      this.release();
+      throw error;
+    }
   }
 
-  release(_conn: WorkerConnShape): void {
+  async acquire(): Promise<WorkerConnShape> {
+    return makeFakeConnection(await this.acquireSession(), this.log, this.acquireTimeoutMs);
+  }
+
+  release(_conn?: WorkerConnShape): void {
     const release = this.releaseConnection;
     this.releaseConnection = undefined;
     release?.();
@@ -131,8 +139,8 @@ export class WorkerDuckDbPool {
   }
 
   async runInTransaction<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {
-    return await this.withConnection(async () => {
-      const ops = await this.connectForTransaction();
+    const ops = await this.acquireSession();
+    try {
       const conn = makeFakeConnection(ops, this.log, this.acquireTimeoutMs);
       // Wait for commit acknowledgement before releasing the lease.
       const transaction = makeFakeConnection(ops, this.log);
@@ -153,7 +161,9 @@ export class WorkerDuckDbPool {
         }
         throw e;
       }
-    });
+    } finally {
+      this.release();
+    }
   }
 
   private async runSql(conn: WorkerConnShape, sql: string): Promise<void> {

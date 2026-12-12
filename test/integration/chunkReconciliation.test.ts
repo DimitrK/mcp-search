@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import { DuckDBInstance } from '@duckdb/node-api';
+import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { clearEnvironmentCache } from '../../src/config/environment';
 import type { ContentChunk } from '../../src/core/content/chunker';
 import type { EmbeddingProvider } from '../../src/core/vector/embeddingProvider';
@@ -16,6 +18,24 @@ import { stableChunkId } from '../../src/utils/contentHash';
 
 const url = 'https://example.com/article';
 const otherUrl = 'https://example.com/another-article';
+
+test.each([400, 2000])('retiring a busy DuckDB thread survives a %i ms timeout', async timeout => {
+  const directory = await mkdtemp(join(tmpdir(), 'mcp-busy-worker-'));
+  try {
+    const { stdout, stderr } = await promisify(execFile)(
+      process.execPath,
+      ['--import', require.resolve('tsx'), resolve('test/fixtures/busyWorkerRetirement.ts'), String(timeout)],
+      { cwd: directory, timeout: 27_000 }
+    );
+    expect(stderr.match(/"msg":"Worker operation timeout"/g)).toHaveLength(2);
+    expect(stderr).toContain('Worker rollback could not be confirmed, retiring session');
+    expect(stdout.trim()).toBe(
+      `timeout=${timeout}ms; committed rows after retirement=[1]; after next write=[1,2]`
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 function makeChunks(url: string, ...texts: string[]): ContentChunk[] {
   return texts.map(text => ({
@@ -37,8 +57,10 @@ describe('Chunk reconciliation', () => {
     jest.replaceProperty(process, 'env', {
       ...process.env,
       VECTOR_DB_MODE: 'inline',
+      CONCURRENCY: '2',
       SKIP_VSS_INSTALL: '1',
     });
+    clearEnvironmentCache();
     database = await createDuckDb(':memory:');
     jest.spyOn(DuckDBInstance, 'create').mockResolvedValue(database);
     provider = {
@@ -54,6 +76,7 @@ describe('Chunk reconciliation', () => {
     await closeGlobalPool();
     database.closeSync();
     jest.restoreAllMocks();
+    clearEnvironmentCache();
   });
 
   test('refresh replaces obsolete boundaries and retrieves only the new chunks in document order', async () => {
@@ -243,6 +266,7 @@ describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => 
       VECTOR_DB_MODE: mode,
       VECTOR_DB_RESTART_ON_CRASH: 'true',
       VECTOR_DB_WORKER_PATH: resolve('src/core/vector/store/worker/db-worker.js'),
+      WORKER_INIT_TIMEOUT_MS: '20000',
       REQUEST_TIMEOUT_MS: '2000',
       SKIP_VSS_INSTALL: '1',
     });
@@ -309,6 +333,7 @@ describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => 
           return new Promise<void>(() => {});
         },
       });
+      process.env.VECTOR_DB_WORKER_PATH = resolve('test/fixtures/delayedWorkerInit.js');
 
       const write = service.storeWithEmbeddings(
         url,

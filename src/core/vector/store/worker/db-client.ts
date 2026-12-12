@@ -160,7 +160,7 @@ function getWorker() {
       allowRestart = restart;
     });
   } else {
-    const wt = new Worker(workerPath, { workerData: { dbPath } });
+    const wt = new Worker(workerPath, { workerData: { dbPath }, env: { ...process.env } });
     worker = wt;
     wt.on('message', (msg: WorkerMessage) => {
       const { id, result, error } = msg;
@@ -172,6 +172,7 @@ function getWorker() {
         inflight.delete(id);
       }
     });
+    wt.on('error', error => logger.error({ error }, 'DB worker thread failed'));
     wt.on('exit', code => {
       if (worker !== wt) return;
       if (code !== 0) {
@@ -293,87 +294,47 @@ export const dbRun = (sql: string, params?: unknown[]): Promise<void> =>
 export const dbAll = (sql: string, params?: unknown[]): Promise<unknown[]> =>
   postMessage('all', sql, params) as Promise<unknown[]>;
 
-async function retireWorker(session: Worker | ChildProcess): Promise<void> {
-  if (worker !== session) return;
+async function stopWorker(session: Worker | ChildProcess, retire: boolean): Promise<void> {
+  if (worker !== session) return retiringWorker;
 
   // Invalidate the session immediately and wait for it to release the database file.
   worker = null;
   isInitialized = false;
   initPromise = null;
-  rejectAllInflightOperations();
+  if (retire) rejectAllInflightOperations();
   retiringWorker = (async () => {
+    const message = { id: nextId++, type: retire ? 'retire' : 'close' };
     if (session instanceof Worker) {
-      await session.terminate();
+      const exited = new Promise<void>(resolve => session.once('exit', () => resolve()));
+      session.postMessage(message);
+      await exited;
     } else if (session.exitCode === null && session.signalCode === null) {
       const exited = once(session, 'exit');
-      session.kill('SIGKILL');
+      if (retire) session.kill('SIGKILL');
+      else {
+        session.send(message, error => {
+          if (error) session.kill('SIGTERM');
+        });
+      }
       await exited;
     }
-  })();
+  })().finally(() => {
+    rejectAllInflightOperations();
+    retiringWorker = undefined;
+  });
   await retiringWorker;
-  retiringWorker = undefined;
 }
 
-export async function closeDb() {
-  if (retiringWorker) await retiringWorker;
+function retireWorker(session: Worker | ChildProcess): Promise<void> {
+  return stopWorker(session, true);
+}
+
+export async function closeDb(): Promise<void> {
+  if (retiringWorker) return retiringWorker;
   const session = worker;
   if (!session) return;
-
-  // Send close message to worker
-  try {
-    await postMessage('close');
-  } catch {
-    // Worker might already be dead, continue with cleanup
-  }
-
-  // Wait for inflight operations to complete (no timeout needed with sequential logic)
-  const inflightPromise = waitForInflightOperations();
-
-  // Wait for inflight operations to complete, THEN terminate worker
-  try {
-    await inflightPromise; // Wait for operations to complete first
-
-    if (session instanceof Worker) {
-      await session.terminate(); // Now safely terminate the worker
-    } else {
-      session.kill('SIGTERM'); // Send termination signal to child process
-      // No arbitrary delay needed - SIGTERM should handle it
-    }
-  } catch (error) {
-    // If inflight operations fail, force terminate anyway
-    console.warn('Inflight operations failed during cleanup, force terminating worker:', error);
-    if (session instanceof Worker) {
-      await session.terminate();
-    } else {
-      session.kill('SIGKILL'); // Force kill if SIGTERM didn't work
-    }
-  }
-
-  if (worker !== session) return;
-
-  // Reject any remaining inflight operations
-  rejectAllInflightOperations();
-
-  // Clean up state
-  worker = null;
-  isInitialized = false;
-  initPromise = null;
-}
-
-async function waitForInflightOperations(): Promise<void> {
-  if (inflight.size === 0) return;
-
-  return new Promise<void>(resolve => {
-    const checkInterval = setInterval(() => {
-      if (inflight.size === 0) {
-        clearInterval(checkInterval);
-        resolve();
-      }
-    }, 100);
-    checkInterval.unref();
-    // No timeout needed - operations will complete naturally
-    // If they don't, that's a different bug to investigate
-  });
+  await initPromise?.catch(() => {});
+  await stopWorker(session, false);
 }
 
 function rejectAllInflightOperations(): void {
