@@ -1,10 +1,12 @@
+import { ZodError } from 'zod';
+import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 
 import { APP_NAME, APP_VERSION, MCP_TOOL_DESCRIPTIONS } from '../config/constants';
 import { generateCorrelationId, createChildLogger, withTiming } from '../utils/logger';
-import { handleMcpError, ValidationError } from './errors';
+import { handleMcpError } from './errors';
 import { SearchInput, ReadFromPageInput } from './schemas';
 import { handleWebSearch, handleReadFromPage } from '../handlers/index';
 
@@ -94,10 +96,11 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async request => {
         );
 
       default:
-        throw new ValidationError(`Unknown tool: ${request.params.name}`);
+        throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${request.params.name}`);
     }
   } catch (error) {
     childLogger.error({ error, tool: request.params.name }, 'Tool call failed');
+    if (error instanceof ZodError) throw new McpError(ErrorCode.InvalidParams, error.message);
     throw handleMcpError(error, `Tool call: ${request.params.name}`);
   }
 });

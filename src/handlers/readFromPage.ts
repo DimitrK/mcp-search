@@ -9,7 +9,8 @@ import { similaritySearch, getAllChunksByUrl } from '../core/vector/store/chunks
 import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId, withTiming } from '../utils/logger';
 import { getEnvironment } from '../config/environment';
-import { TimeoutError, NetworkError, ExtractionError, EmbeddingError } from '../mcp/errors';
+import { EmbeddingError } from '../mcp/errors';
+import { toolErrorResult, UrlInputError, type WarningCode, type ToolResult } from '../core/errors';
 import { sha256Hex } from '../utils/contentHash';
 import { SimilaritySearchManager } from '../core/similarity/similaritySearchManager';
 import { RelevantChunkMapper } from '../core/similarity/mappers/relevantChunkMapper';
@@ -34,7 +35,7 @@ export async function handleReadFromPage(
   args: unknown,
   logger: pino.Logger,
   context?: HandlerContext
-): Promise<{ content: { type: 'text'; text: string }[] }> {
+): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
   const input = ReadFromPageInput.parse(args);
   const correlationId = generateCorrelationId();
   const childLogger = logger.child({ correlationId });
@@ -49,10 +50,17 @@ export async function handleReadFromPage(
     'Processing read from page request'
   );
 
-  const normalizedUrl = normalizeUrl(input.url);
+  let normalizedUrl: string;
+  try {
+    normalizedUrl = normalizeUrl(input.url);
+  } catch {
+    const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(input.url)?.[0].toLowerCase();
+    return toolErrorResult(new UrlInputError(scheme && ['file:', 'data:', 'javascript:', 'ftp:'].includes(scheme) ? 'unsupported_scheme' : 'invalid_url'));
+  }
   const env = getEnvironment();
   let searchManager: SimilaritySearchManager | null = null;
   let note: string | undefined;
+  const warnings: WarningCode[] = [];
 
   try {
     // Phase 1: Content Fetching & Caching Logic
@@ -116,6 +124,7 @@ export async function handleReadFromPage(
           childLogger.debug({ contentLength: fetchResult.bodyText.length }, 'Extracting content');
           return await extractContent(fetchResult.bodyText, normalizedUrl);
         });
+        if (extractionResult.extractionMethod === 'raw') warnings.push('raw_fallback');
         const metadata = extractMetadata(extractionResult.renderedHtml ?? fetchResult.bodyText, {
           url: normalizedUrl,
           extraction: extractionResult,
@@ -170,6 +179,7 @@ export async function handleReadFromPage(
           } else {
             // Store content without embeddings as fallback
             note = 'Embedding service unavailable; returning content without semantic search';
+            if (!warnings.includes('embedding_unavailable')) warnings.push('embedding_unavailable');
             await upsertDocument(
               {
                 url: normalizedUrl,
@@ -192,6 +202,7 @@ export async function handleReadFromPage(
             'Embedding service failed - continuing with degraded functionality'
           );
           note = 'Embedding service unavailable; returning content without semantic search';
+          if (!warnings.includes('embedding_unavailable')) warnings.push('embedding_unavailable');
 
           // Store content without embeddings as fallback
           try {
@@ -344,30 +355,9 @@ export async function handleReadFromPage(
           return results;
         });
       } catch (queryError) {
-        // If query processing fails due to embedding issues, set note and use fallback
-        if (!note && (queryError as Error).message.includes('Embedding')) {
-          childLogger.warn(
-            { error: queryError },
-            'Embedding service failed during query processing - using fallback'
-          );
+        if (queryError instanceof EmbeddingError || (queryError instanceof Error && 'type' in queryError && queryError.type === 'embedding')) {
           note = 'Embedding service unavailable; returning content without semantic search';
-        } else if (!note) {
-          // Check if it's an embedding-related error by checking the error type or nested error
-          const error = queryError as Error & {
-            type?: string;
-            originalError?: { name?: string };
-          };
-          if (
-            error?.type === 'embedding' ||
-            error?.originalError?.name === 'EmbeddingError' ||
-            error?.message?.includes('embedding')
-          ) {
-            childLogger.warn(
-              { error: queryError },
-              'Embedding service failed during query processing - using fallback'
-            );
-            note = 'Embedding service unavailable; returning content without semantic search';
-          }
+          if (!warnings.includes('embedding_unavailable')) warnings.push('embedding_unavailable');
         }
 
         // Use fallback query processing
@@ -415,6 +405,7 @@ export async function handleReadFromPage(
       lastCrawled: documentMetadata.last_crawled || new Date().toISOString(),
       queries: queryResults,
       note,
+      ...(warnings.length > 0 && { warnings }),
     };
 
     await context?.sendProgress(100, 100, 'Completed');
@@ -443,23 +434,7 @@ export async function handleReadFromPage(
   } catch (error) {
     childLogger.error({ error }, 'Read from page failed');
 
-    // Error classification and MCP-compliant responses
-    if (error instanceof TimeoutError) {
-      throw new TimeoutError(`Request timed out: ${error.message}`, 30000);
-    } else if (error instanceof NetworkError) {
-      throw new NetworkError(`Network error: ${error.message}`, 500);
-    } else if (error instanceof ExtractionError) {
-      throw new ExtractionError(`Content extraction failed: ${error.message}`);
-    } else if (error instanceof EmbeddingError) {
-      // This should not happen anymore due to graceful degradation, but handle just in case
-      childLogger.warn({ error }, 'Unhandled embedding error - this indicates a logic gap');
-      throw new EmbeddingError(`Embedding processing failed: ${error.message}`, 'http');
-    } else {
-      // Unknown error - wrap it appropriately
-      throw new Error(
-        `Read from page failed: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
+    return toolErrorResult(error);
   } finally {
     // Cleanup resources
     if (searchManager) {
