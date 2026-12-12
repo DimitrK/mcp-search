@@ -84,6 +84,34 @@ describe('Chunk reconciliation', () => {
     expect(await getAllChunksByUrl(url)).toEqual(original);
   });
 
+  test('an overlapping refresh preserves first occurrence order for IDs repeated across batches', async () => {
+    const old = makeChunks(url, 'Deleted paragraph.', 'Shared paragraph.', 'Moved paragraph.');
+    await service.storeWithEmbeddings(url, old);
+    expect((await getAllChunksByUrl(url)).map(chunk => chunk.id)).toEqual(
+      old.map(chunk => chunk.id)
+    );
+
+    const paragraphs = Array.from({ length: 100 }, (_, index) => `New paragraph ${index}.`);
+    const replacement = makeChunks(
+      url,
+      'Shared paragraph.',
+      ...paragraphs,
+      'Moved paragraph.',
+      'Shared paragraph.',
+      paragraphs[0]
+    );
+    await service.storeWithEmbeddings(url, replacement);
+
+    const indexed = await getAllChunksByUrl(url);
+    expect(indexed.map(chunk => chunk.text)).toEqual([
+      'Shared paragraph.',
+      ...paragraphs,
+      'Moved paragraph.',
+    ]);
+    expect(indexed[0].id).toBe(old[1].id);
+    expect(indexed.at(-1)?.id).toBe(old[2].id);
+  });
+
   test('an empty refresh removes all chunks without calling the embedding provider', async () => {
     await service.storeWithEmbeddings(url, makeChunks(url, 'Previous index.'));
     const embed = jest.spyOn(provider, 'embed');
