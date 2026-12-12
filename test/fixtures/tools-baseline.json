@@ -1,0 +1,188 @@
+{
+  "protocol": "2025-11-25",
+  "server": {
+    "name": "mcp-search",
+    "version": "0.5.0"
+  },
+  "tools": [
+    {
+      "name": "web.search",
+      "description": "Search the web using the configured search provider with integrated semantic similarity matching. Supports single or multiple queries with configurable results per query. For better results, use specific, domain-relevant terms and combine multiple related queries to capture different perspectives on the same topic. Returns provider search results enhanced with semantically relevant content chunks from discovered pages when available. Set includeMetadata: true to attach structured metadata with per-field sources to crawled results, including pages with no matching chunks; the default is false. minimal: true always omits metadata, even when includeMetadata is true. Old stored documents return metadata: null. Failed provider queries retain ordered {query, error} entries; failed crawls retain provider items with error. minimal: true removes error.message from item and query errors. Tool failures return isError: true with the same {error} JSON object in text content and structuredContent. Error codes: invalid_url, unsupported_scheme, blocked_address, invalid_input, auth_required, forbidden, not_found, rate_limited, http_error, timeout, network_error, extraction_failed, browser_failed, all_queries_failed, internal_error. status and retryAfterMs appear only when supplied. Degraded successes retain note and add warnings: embedding_unavailable or raw_fallback.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Search query or array of queries to execute. Use specific, domain-relevant terms for better results. Single query as string, multiple queries as array for parallel batch processing to capture different perspectives (e.g., [\"ZK rollup advantages\", \"zero-knowledge scaling benefits\", \"layer 2 blockchain pros\"])"
+          },
+          "resultsPerQuery": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 5,
+            "description": "Number of search results to return per query (1-50, default: 5)"
+          },
+          "minimal": {
+            "type": "boolean",
+            "default": true,
+            "description": "Return minimal result data structure (default: true). It is recommended to leave this option to true."
+          },
+          "includeMetadata": {
+            "type": "boolean",
+            "default": false,
+            "description": "Attach structured metadata to crawled results when minimal is false (default: false). minimal: true always omits metadata."
+          },
+          "enableSimilaritySearch": {
+            "type": "boolean",
+            "default": true,
+            "description": "Enable semantic similarity search on discovered pages to return relevant content chunks (default: true). When disabled, returns only provider search results without content extraction."
+          },
+          "topic": {
+            "type": "string",
+            "enum": [
+              "general",
+              "news",
+              "finance"
+            ],
+            "default": "general",
+            "description": "Provider topic hint. Tavily supports general, news, and finance; Brave supports news filtering; unsupported providers ignore it."
+          },
+          "searchDepth": {
+            "type": "string",
+            "enum": [
+              "basic",
+              "advanced",
+              "fast",
+              "ultra-fast"
+            ],
+            "default": "basic",
+            "description": "Provider search depth hint. Used by Tavily; ignored by providers that do not support it."
+          },
+          "timeRange": {
+            "type": "string",
+            "enum": [
+              "day",
+              "week",
+              "month",
+              "year"
+            ],
+            "description": "Provider time range hint. Supported by Google, Brave, and Tavily; ignored by providers that do not support it."
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
+    },
+    {
+      "name": "web.readFromPage",
+      "description": "Extract and retrieve web page content. Two modes: (1) With query - semantic search returns relevant chunks with similarity scores. Use specific terms (e.g., \"ZK rollup advantages\"), combine 2-4 related queries for best results. Avoid single words. (2) Without query (omit/empty) - returns ALL chunks in document order, no scoring. Supports caching and forceRefresh. Structured metadata is included by default, with title, siteName, byline, publishedAt, modifiedAt, lang, canonicalUrl, wordCount, truncated, and per-field sources for the seven declared fields. Set includeMetadata: false to omit it. Old stored documents return metadata: null. Tool failures return isError: true with the same {error} JSON object in text content and structuredContent. Error codes: invalid_url, unsupported_scheme, blocked_address, invalid_input, auth_required, forbidden, not_found, rate_limited, http_error, timeout, network_error, extraction_failed, browser_failed, all_queries_failed, internal_error. status and retryAfterMs appear only when supplied. Degraded successes retain note and add warnings: embedding_unavailable or raw_fallback.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "The HTTP(S) URL of the web page to extract and search content from"
+          },
+          "query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "Optional query/queries for semantic search. With query: returns relevant chunks by similarity score (use specific terms, e.g. \"ZK rollup advantages\"; array of 2-4 variations improves results). Without query: returns ALL chunks in document order."
+          },
+          "forceRefresh": {
+            "type": "boolean",
+            "default": false,
+            "description": "Force re-fetch and re-process the page content, bypassing cache (default: false)"
+          },
+          "maxResults": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 8,
+            "description": "Maximum number of relevant content chunks to return per query (1-50, default: 8)"
+          },
+          "includeMetadata": {
+            "type": "boolean",
+            "default": true,
+            "description": "Include structured page metadata and per-field sources (default: true). Set false to omit metadata."
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
+    },
+    {
+      "name": "web.screenshot",
+      "description": "Capture a rendered HTTP(S) page as a JPEG image without indexing it. Choose viewport (default), content, or fullPage. Full-page capture stops at 4000 CSS pixels. Width, height, quality and image payload are bounded. Consent overlays are dismissed only by reject or close controls when dismissOverlays is true. Returns text metadata followed by an image block; success has no structuredContent. Private addresses are blocked.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "HTTP(S) URL to navigate to; URL fragments are preserved"
+          },
+          "capture": {
+            "type": "string",
+            "enum": [
+              "viewport",
+              "content",
+              "fullPage"
+            ],
+            "default": "viewport"
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 320,
+            "maximum": 1920,
+            "default": 1280
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 240,
+            "maximum": 1200,
+            "default": 800
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 40,
+            "maximum": 90,
+            "default": 80
+          },
+          "dismissOverlays": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      }
+    }
+  ]
+}

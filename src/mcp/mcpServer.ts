@@ -32,7 +32,18 @@ export const mcpServer = new Server(
 );
 
 function toolInputSchema(schema: z.ZodObject) {
-  const { $schema, ...inputSchema } = z.toJSONSchema(schema, { io: 'input', target: 'draft-7' });
+  const { $schema, ...inputSchema } = z.toJSONSchema(schema, {
+    io: 'input',
+    target: 'draft-7',
+    override: ({ jsonSchema }) => {
+      // Serialize annotations after the validation keywords, as in the published schemas.
+      const { default: defaultValue, description } = jsonSchema;
+      delete jsonSchema.default;
+      delete jsonSchema.description;
+      if (defaultValue !== undefined) jsonSchema.default = defaultValue;
+      if (description !== undefined) jsonSchema.description = description;
+    },
+  });
   // Keep the published schemas closed while the runtime validators strip unknown keys.
   return { ...inputSchema, additionalProperties: false, $schema };
 }
