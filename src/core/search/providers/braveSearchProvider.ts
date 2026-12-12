@@ -44,7 +44,7 @@ const BraveSearchResponseSchema = z
         results: z.array(BraveResultSchema).optional(),
       })
       .optional(),
-    query: z.record(z.unknown()).optional(),
+    query: z.record(z.string(), z.unknown()).optional(),
   })
   .passthrough();
 

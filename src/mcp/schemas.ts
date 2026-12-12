@@ -14,10 +14,11 @@ export const SearchInput = z.object({
     .max(50)
     .default(5)
     .describe('Number of search results to return per query (1-50, default: 5)'),
+  // Zod 4 applies nested defaults even inside .optional(). Keep these defaults in the schema metadata.
   minimal: z
     .boolean()
-    .default(true)
     .optional()
+    .meta({ default: true })
     .describe(
       'Return minimal result data structure (default: true). It is recommended to leave this option to true.'
     ),
@@ -29,22 +30,22 @@ export const SearchInput = z.object({
     ),
   enableSimilaritySearch: z
     .boolean()
-    .default(true)
     .optional()
+    .meta({ default: true })
     .describe(
       'Enable semantic similarity search on discovered pages to return relevant content chunks (default: true). When disabled, returns only provider search results without content extraction.'
     ),
   topic: z
     .enum(['general', 'news', 'finance'])
-    .default('general')
     .optional()
+    .meta({ default: 'general' })
     .describe(
       'Provider topic hint. Tavily supports general, news, and finance; Brave supports news filtering; unsupported providers ignore it.'
     ),
   searchDepth: z
     .enum(['basic', 'advanced', 'fast', 'ultra-fast'])
-    .default('basic')
     .optional()
+    .meta({ default: 'basic' })
     .describe(
       'Provider search depth hint. Used by Tavily; ignored by providers that do not support it.'
     ),
@@ -98,8 +99,8 @@ export const SearchProviderItemFull = SearchProviderItemMinimal.extend({
   kind: z.string().optional(),
   htmlTitle: z.string().optional(),
   htmlSnippet: z.string().optional(),
-  pagemap: z.record(z.unknown()).optional(),
-  raw: z.record(z.unknown()).optional(),
+  pagemap: z.record(z.string(), z.unknown()).optional(),
+  raw: z.record(z.string(), z.unknown()).optional(),
 }).passthrough();
 
 export const SearchProviderResultMinimal = z

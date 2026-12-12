@@ -1,8 +1,7 @@
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { zodToJsonSchema } from 'zod-to-json-schema';
 
 import { APP_NAME, APP_VERSION, MCP_TOOL_DESCRIPTIONS } from '../config/constants';
 import { generateCorrelationId, createChildLogger, withTiming } from '../utils/logger';
@@ -31,6 +30,12 @@ export const mcpServer = new Server(
   }
 );
 
+function toolInputSchema(schema: z.ZodObject) {
+  const { $schema, ...inputSchema } = z.toJSONSchema(schema, { io: 'input', target: 'draft-7' });
+  // Keep the published schemas closed while the runtime validators strip unknown keys.
+  return { ...inputSchema, additionalProperties: false, $schema };
+}
+
 // Set up request handlers
 mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
   const correlationId = generateCorrelationId();
@@ -43,17 +48,17 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: 'web.search',
         description: MCP_TOOL_DESCRIPTIONS.WEB_SEARCH,
-        inputSchema: zodToJsonSchema(SearchInput),
+        inputSchema: toolInputSchema(SearchInput),
       },
       {
         name: 'web.readFromPage',
         description: MCP_TOOL_DESCRIPTIONS.READ_FROM_PAGE,
-        inputSchema: zodToJsonSchema(ReadFromPageInput, { $refStrategy: 'none' }),
+        inputSchema: toolInputSchema(ReadFromPageInput),
       },
       {
         name: 'web.screenshot',
         description: MCP_TOOL_DESCRIPTIONS.SCREENSHOT,
-        inputSchema: zodToJsonSchema(ScreenshotInput),
+        inputSchema: toolInputSchema(ScreenshotInput),
       },
     ],
   };

@@ -95,8 +95,7 @@
     "rate-limiter-flexible": "5.0.0",
     "turndown": "7.2.1",
     "undici": "6.29.2",
-    "zod": "4.6.7",
-    "zod-to-json-schema": "3.25.2"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@babel/core": "7.29.6",
