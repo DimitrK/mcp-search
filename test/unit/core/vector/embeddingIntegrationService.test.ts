@@ -6,8 +6,7 @@ import type { ContentChunk } from '../../../../src/core/content/chunker';
 
 // Mock the vector store functions
 jest.mock('../../../../src/core/vector/store', () => ({
-  ensureEmbeddingConfig: jest.fn(),
-  upsertChunks: jest.fn(),
+  replaceChunksForUrl: jest.fn(),
   similaritySearch: jest.fn(),
 }));
 
@@ -28,12 +27,7 @@ jest.mock('../../../../src/utils/logger', () => ({
 
 import * as vectorStore from '../../../../src/core/vector/store';
 
-const mockedEnsureEmbeddingConfig = vectorStore.ensureEmbeddingConfig as jest.MockedFunction<
-  typeof vectorStore.ensureEmbeddingConfig
->;
-const mockedUpsertChunks = vectorStore.upsertChunks as jest.MockedFunction<
-  typeof vectorStore.upsertChunks
->;
+const mockedReplaceChunks = jest.mocked(vectorStore.replaceChunksForUrl);
 const mockedSimilaritySearch = vectorStore.similaritySearch as jest.MockedFunction<
   typeof vectorStore.similaritySearch
 >;
@@ -108,29 +102,22 @@ describe('EmbeddingIntegrationService', () => {
       ];
 
       mockEmbeddingProvider.embed.mockResolvedValue(mockEmbeddings);
-      mockedEnsureEmbeddingConfig.mockResolvedValue();
-      mockedUpsertChunks.mockResolvedValue();
+      mockedReplaceChunks.mockResolvedValue();
 
       // Act
       await service!.storeWithEmbeddings(url, chunks);
 
       // Assert
-      expect(mockedEnsureEmbeddingConfig).toHaveBeenCalledWith(
-        'text-embedding-3-small',
-        3, // dimension from mock embeddings
-        expect.any(Object)
-      );
-
       expect(mockEmbeddingProvider.embed).toHaveBeenCalledWith([
         'First chunk content',
         'Second chunk content',
       ]);
 
-      expect(mockedUpsertChunks).toHaveBeenCalledWith(
+      expect(mockedReplaceChunks).toHaveBeenCalledWith(
+        url,
         [
           {
             id: 'chunk-1',
-            url,
             section_path: 'heading1',
             text: 'First chunk content',
             tokens: 50,
@@ -138,14 +125,16 @@ describe('EmbeddingIntegrationService', () => {
           },
           {
             id: 'chunk-2',
-            url,
             section_path: 'heading2',
             text: 'Second chunk content',
             tokens: 60,
             embedding: [0.4, 0.5, 0.6],
           },
         ],
-        expect.any(Object)
+        {
+          correlationId: 'test-correlation-id',
+          embeddingConfig: { modelName: 'text-embedding-3-small', dimension: 3 },
+        }
       );
     });
 
@@ -163,16 +152,15 @@ describe('EmbeddingIntegrationService', () => {
 
       const mockEmbeddings = [[0.1, 0.2, 0.3]];
       mockEmbeddingProvider.embed.mockResolvedValue(mockEmbeddings);
-      mockedEnsureEmbeddingConfig.mockResolvedValue();
-      mockedUpsertChunks.mockResolvedValue();
+      mockedReplaceChunks.mockResolvedValue();
 
       await service!.storeWithEmbeddings(url, chunks);
 
-      expect(mockedUpsertChunks).toHaveBeenCalledWith(
+      expect(mockedReplaceChunks).toHaveBeenCalledWith(
+        url,
         [
           {
             id: 'chunk-1',
-            url,
             section_path: undefined, // Should be undefined for empty section path
             text: 'Content without section path',
             tokens: 40,
@@ -204,11 +192,10 @@ describe('EmbeddingIntegrationService', () => {
       );
 
       // Ensure we didn't try to store anything
-      expect(mockedEnsureEmbeddingConfig).not.toHaveBeenCalled();
-      expect(mockedUpsertChunks).not.toHaveBeenCalled();
+      expect(mockedReplaceChunks).not.toHaveBeenCalled();
     });
 
-    test('should handle database configuration failures', async () => {
+    test('should surface database configuration failures from replacement', async () => {
       const url = 'https://example.com';
       const chunks: ContentChunk[] = [
         {
@@ -222,24 +209,19 @@ describe('EmbeddingIntegrationService', () => {
 
       const mockEmbeddings = [[0.1, 0.2, 0.3]];
       mockEmbeddingProvider.embed.mockResolvedValue(mockEmbeddings);
-      mockedEnsureEmbeddingConfig.mockRejectedValue(new Error('Dimension mismatch'));
+      mockedReplaceChunks.mockRejectedValueOnce(new Error('Dimension mismatch'));
 
       await expect(service!.storeWithEmbeddings(url, chunks)).rejects.toThrow('Dimension mismatch');
-
-      // Ensure we didn't try to store chunks after config failure
-      expect(mockedUpsertChunks).not.toHaveBeenCalled();
     });
 
-    test('should handle empty chunks array', async () => {
+    test('should replace an empty chunk set without generating embeddings', async () => {
       const url = 'https://example.com';
       const chunks: ContentChunk[] = [];
 
       await service!.storeWithEmbeddings(url, chunks);
 
-      // Should not call any provider or storage functions
       expect(mockEmbeddingProvider.embed).not.toHaveBeenCalled();
-      expect(mockedEnsureEmbeddingConfig).not.toHaveBeenCalled();
-      expect(mockedUpsertChunks).not.toHaveBeenCalled();
+      expect(mockedReplaceChunks).toHaveBeenCalledWith(url, [], undefined);
     });
   });
 

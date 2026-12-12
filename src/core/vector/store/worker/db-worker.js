@@ -167,5 +167,10 @@ const onMessage = async msg => {
   }
 };
 
-if (parentPort) parentPort.on('message', onMessage);
-else process.on('message', onMessage);
+// Even if the caller times out waiting for a statement, finish it before starting the next one.
+let pending = Promise.resolve();
+const enqueueMessage = msg => {
+  pending = pending.then(() => onMessage(msg));
+};
+if (parentPort) parentPort.on('message', enqueueMessage);
+else process.on('message', enqueueMessage);

@@ -2,6 +2,7 @@ import {
   dbAll as defaultDbAll,
   dbRun as defaultDbRun,
   closeDb as defaultCloseDb,
+  connectToWorker,
 } from './worker/db-client';
 import { logger, createChildLogger } from '../../../utils/logger';
 
@@ -37,13 +38,21 @@ type DbOps = {
   closeDb: () => Promise<void>;
 };
 
-function makeFakeConnection(timeoutMs: number, ops: DbOps, log: typeof logger): WorkerConnShape {
+type QueryOps = Pick<DbOps, 'dbRun' | 'dbAll'>;
+
+function makeFakeConnection(
+  ops: QueryOps,
+  log: typeof logger,
+  timeoutMs?: number
+): WorkerConnShape {
+  const wait = <T>(operation: Promise<T>): Promise<T> =>
+    timeoutMs === undefined ? operation : withTimeout(operation, timeoutMs, log);
   return {
     run(sql: string, ...args: unknown[]): void {
       const cb = args[args.length - 1] as Callback;
       const params = args.slice(0, -1) as unknown[];
       log.debug({ op: 'run', sql, paramsLength: params.length, timeoutMs }, 'Worker DB run');
-      withTimeout(ops.dbRun(sql, params), timeoutMs, log)
+      wait(ops.dbRun(sql, params))
         .then(() => cb(null))
         .catch((e: Error) => cb(e));
     },
@@ -51,7 +60,7 @@ function makeFakeConnection(timeoutMs: number, ops: DbOps, log: typeof logger): 
       const cb = args[args.length - 1] as Callback;
       const params = args.slice(0, -1) as unknown[];
       log.debug({ op: 'all', sql, paramsLength: params.length, timeoutMs }, 'Worker DB all');
-      withTimeout(ops.dbAll(sql, params), timeoutMs, log)
+      wait(ops.dbAll(sql, params))
         .then(rows => cb(null, rows))
         .catch((e: Error) => cb(e));
     },
@@ -63,6 +72,9 @@ export class WorkerDuckDbPool {
   private readonly conn: WorkerConnShape;
   private readonly acquireTimeoutMs: number;
   private readonly ops: DbOps;
+  private readonly connectForTransaction: () => Promise<QueryOps>;
+  private connectionAvailable = Promise.resolve();
+  private releaseConnection?: () => void;
   private log = logger;
   private closeFailures = 0;
   private isClosed = false;
@@ -79,17 +91,30 @@ export class WorkerDuckDbPool {
       closeDb: defaultCloseDb,
       ...overrides,
     };
+    this.connectForTransaction =
+      overrides?.dbRun || overrides?.dbAll ? async () => this.ops : connectToWorker;
     if (opts?.correlationId) this.log = createChildLogger(opts.correlationId);
     this.log.info({ acquireTimeoutMs: this.acquireTimeoutMs }, 'WorkerDuckDbPool created');
-    this.conn = makeFakeConnection(this.acquireTimeoutMs, this.ops, this.log);
+    this.conn = makeFakeConnection(this.ops, this.log, this.acquireTimeoutMs);
   }
 
   async acquire(): Promise<WorkerConnShape> {
     this.log.debug('WorkerDuckDbPool acquire');
+    const available = this.connectionAvailable;
+    let release!: () => void;
+    this.connectionAvailable = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    await available;
+    this.releaseConnection = release;
     return this.conn;
   }
 
-  release(_conn: WorkerConnShape): void {}
+  release(_conn: WorkerConnShape): void {
+    const release = this.releaseConnection;
+    this.releaseConnection = undefined;
+    release?.();
+  }
 
   async withConnection<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {
     this.log.debug('WorkerDuckDbPool withConnection start');
@@ -104,15 +129,20 @@ export class WorkerDuckDbPool {
   }
 
   async runInTransaction<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {
-    return await this.withConnection(async conn => {
-      await this.runSql(conn, 'BEGIN');
+    return await this.withConnection(async () => {
+      const ops = await this.connectForTransaction();
+      const conn = makeFakeConnection(ops, this.log, this.acquireTimeoutMs);
+      // Wait for the worker to acknowledge transaction boundaries. In particular, a
+      // timed-out statement must finish and roll back before the next lease begins.
+      const transaction = makeFakeConnection(ops, this.log);
+      await this.runSql(transaction, 'BEGIN');
       try {
         const result = await fn(conn);
-        await this.runSql(conn, 'COMMIT');
+        await this.runSql(transaction, 'COMMIT');
         return result;
       } catch (e) {
-        await this.runSql(conn, 'ROLLBACK').catch(() => undefined);
-        throw e as Error;
+        await this.runSql(transaction, 'ROLLBACK').catch(() => undefined);
+        throw e;
       }
     });
   }

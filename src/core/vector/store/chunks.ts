@@ -1,7 +1,9 @@
-import { promisifyRunParams, promisifyAll } from './connection';
+import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
 import { getPool } from './pool';
+import { ensureEmbeddingConfigOnConnection } from './meta';
+import { writeDocument, type DocumentRow } from './documents';
 
 export interface ChunkRow {
   id: string;
@@ -28,43 +30,81 @@ export async function upsertChunks(
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
   await withTiming(log ?? (console as unknown as pino.Logger), 'db.upsertChunks', async () =>
+    pool.runInTransaction(conn => writeChunkBatches(conn, chunks, false))
+  );
+}
+
+export async function replaceChunksForUrl(
+  url: string,
+  chunks: Omit<ChunkRow, 'url'>[],
+  opts?: {
+    correlationId?: string;
+    embeddingConfig?: { modelName: string; dimension: number };
+    document?: Omit<DocumentRow, 'url' | 'last_crawled'>;
+  }
+): Promise<void> {
+  const rows = new Map<string, ChunkRow>();
+  for (const chunk of chunks) {
+    // Repeated text in the same section has the same ID. Keep its first position.
+    if (!rows.has(chunk.id)) rows.set(chunk.id, { ...chunk, url });
+  }
+
+  const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
+  const pool = await getPool(opts);
+  await withTiming(log ?? (console as unknown as pino.Logger), 'db.replaceChunksForUrl', () =>
     pool.runInTransaction(async conn => {
-      // Use batch insert with multiple VALUES for much better performance
-      const batchSize = 100; // Process in batches to avoid parameter limits
+      if (opts?.embeddingConfig) {
+        const { modelName, dimension } = opts.embeddingConfig;
+        await ensureEmbeddingConfigOnConnection(conn, modelName, dimension, log);
+      }
 
-      for (let i = 0; i < chunks.length; i += batchSize) {
-        const batch = chunks.slice(i, i + batchSize);
+      await promisifyRunParams(conn, 'DELETE FROM chunks WHERE url = $1', [url]);
+      await writeChunkBatches(conn, [...rows.values()], true);
 
-        // Detect embedding dimension from first chunk in batch
-        const embeddingDim = batch[0]?.embedding?.length || 1536;
-
-        // Build multi-row VALUES clause with array literals instead of parameters
-        // DuckDB has issues with array parameters, so we embed them as literals
-        const valuesClauses = batch
-          .map((chunk, idx) => {
-            const base = idx * 5; // Only 5 parameters now (no embedding parameter)
-            const embeddingLiteral = `[${chunk.embedding.join(', ')}]::FLOAT[${embeddingDim}]`;
-            return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, ${embeddingLiteral})`;
-          })
-          .join(', ');
-
-        const sql = `INSERT OR REPLACE INTO chunks(id, url, section_path, text, tokens, embedding)
-                     VALUES ${valuesClauses}`;
-
-        // Flatten all parameters for this batch (no embedding in params now)
-        const params = batch.flatMap(c => [
-          c.id,
-          c.url,
-          c.section_path ?? null,
-          c.text,
-          c.tokens,
-          // embedding is now embedded as literal in SQL
-        ]);
-
-        await promisifyRunParams(conn, sql, params);
+      if (opts?.document) {
+        await writeDocument(conn, {
+          ...opts.document,
+          url,
+          last_crawled: new Date().toISOString(),
+        });
       }
     })
   );
+}
+
+async function writeChunkBatches(
+  conn: DuckDbConnectionLike,
+  chunks: ChunkRow[],
+  ordered: boolean
+): Promise<void> {
+  const batchSize = 100;
+  const insert = ordered ? 'INSERT' : 'INSERT OR REPLACE';
+  const columns = `id, url, section_path, text, tokens, embedding${ordered ? ', created_at' : ''}`;
+
+  for (let start = 0; start < chunks.length; start += batchSize) {
+    const batch = chunks.slice(start, start + batchSize);
+    const embeddingDim = batch[0]?.embedding?.length || 1536;
+    const values = batch
+      .map((chunk, index) => {
+        const base = index * 5;
+        // DuckDB's default now() is constant within a transaction. Store the input order
+        // in microsecond increments so document order is independent of physical row order.
+        const timestamp = ordered
+          ? `, CURRENT_TIMESTAMP::TIMESTAMP + INTERVAL ${start + index} MICROSECOND`
+          : '';
+        const embedding = `[${chunk.embedding.join(', ')}]::FLOAT[${embeddingDim}]`;
+        return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, ${embedding}${timestamp})`;
+      })
+      .join(', ');
+    const params = batch.flatMap(chunk => [
+      chunk.id,
+      chunk.url,
+      chunk.section_path ?? null,
+      chunk.text,
+      chunk.tokens,
+    ]);
+    await promisifyRunParams(conn, `${insert} INTO chunks(${columns}) VALUES ${values}`, params);
+  }
 }
 
 export async function similaritySearch(
@@ -111,7 +151,7 @@ export async function getAllChunksByUrl(
         const sql = `SELECT id, text, section_path
          FROM chunks
          WHERE url = $1
-         ORDER BY created_at ASC`;
+         ORDER BY created_at ASC, rowid ASC`;
         const rows = await promisifyAll<Omit<SimilarChunkRow, 'score'>>(conn, sql, [url]);
         return rows;
       })

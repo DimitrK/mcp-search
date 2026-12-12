@@ -32,6 +32,7 @@ export class DuckDbPool {
   private queue: Waiter<Connection>[];
   private isClosing: boolean;
   private closeFailures: number;
+  private transactionTail = Promise.resolve();
 
   constructor(db: DuckDbDatabaseLike, opts?: PoolOptions) {
     const env = getEnvironment();
@@ -103,17 +104,32 @@ export class DuckDbPool {
   }
 
   async runInTransaction<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
-    return await this.withConnection(async conn => {
-      await this.run(conn, 'BEGIN');
+    // Write transactions may replace the same URL or reconfigure the shared chunks table.
+    const transaction = this.transactionTail.then(async () => {
+      const conn = await this.acquire();
+      let reusable = true;
       try {
+        await this.run(conn, 'BEGIN');
         const result = await fn(conn);
         await this.run(conn, 'COMMIT');
         return result;
-      } catch (e) {
-        await this.run(conn, 'ROLLBACK').catch(() => undefined);
-        throw e as Error;
+      } catch (error) {
+        try {
+          await this.run(conn, 'ROLLBACK');
+        } catch {
+          reusable = false;
+        }
+        throw error;
+      } finally {
+        if (reusable) this.release(conn);
+        else this.discardConnection(conn);
       }
     });
+    this.transactionTail = transaction.then(
+      () => undefined,
+      () => undefined
+    );
+    return await transaction;
   }
 
   private async run(conn: Connection, sql: string): Promise<void> {
@@ -207,23 +223,34 @@ export class DuckDbPool {
   }
 }
 
-export async function getPool(opts?: { correlationId?: string }): Promise<DuckDbPool> {
-  const existing = getGlobalPool();
-  if (existing) return existing;
+let initializingPool: Promise<DuckDbPool> | undefined;
+
+async function createPool(opts?: { correlationId?: string }): Promise<DuckDbPool> {
   const env = getEnvironment();
   const mode = env.VECTOR_DB_MODE ?? 'inline';
   if (mode === 'inline') {
     const db = await initDuckDb();
-    const pool = new DuckDbPool(db);
-    setGlobalPool(pool);
-    return pool;
+    return new DuckDbPool(db);
   }
   const { WorkerDuckDbPool } = await import('./workerPool');
-  const worker = new WorkerDuckDbPool(env.REQUEST_TIMEOUT_MS, undefined, {
+  return new WorkerDuckDbPool(env.REQUEST_TIMEOUT_MS, undefined, {
     correlationId: opts?.correlationId,
   }) as unknown as DuckDbPool;
-  setGlobalPool(worker);
-  return worker;
+}
+
+export async function getPool(opts?: { correlationId?: string }): Promise<DuckDbPool> {
+  const existing = getGlobalPool();
+  if (existing) return existing;
+
+  initializingPool ??= createPool(opts)
+    .then(pool => {
+      setGlobalPool(pool);
+      return pool;
+    })
+    .finally(() => {
+      initializingPool = undefined;
+    });
+  return await initializingPool;
 }
 
 export async function closeGlobalPool(): Promise<void> {

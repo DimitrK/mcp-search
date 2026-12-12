@@ -2,7 +2,10 @@ import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
 import { HttpStatusError } from '../errors';
 import type pino from 'pino';
 import { getEnvironment } from '../../config/environment';
-import { EmbeddingIntegrationService } from '../vector/embeddingIntegrationService';
+import {
+  EmbeddingIntegrationService,
+  type StoreWithEmbeddingsOptions,
+} from '../vector/embeddingIntegrationService';
 import { createEmbeddingProvider } from '../vector/embeddingProvider';
 import { consolidateOverlappingChunks } from '../content/chunkConsolidator';
 import { withTiming } from '../../utils/logger';
@@ -105,7 +108,7 @@ export class SimilaritySearchManager {
   async storeWithEmbeddings(
     url: string,
     chunks: ContentChunk[],
-    options: { correlationId?: string } = {}
+    options: StoreWithEmbeddingsOptions = {}
   ): Promise<void> {
     const childLogger = this.logger.child({
       correlationId: options.correlationId,

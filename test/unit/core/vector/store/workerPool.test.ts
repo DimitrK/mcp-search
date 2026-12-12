@@ -7,6 +7,7 @@ jest.mock('../../../../../src/core/vector/store/worker/db-client', () => ({
 }));
 
 import { WorkerDuckDbPool } from '../../../../../src/core/vector/store/workerPool';
+import { promisifyAll, promisifyRun } from '../../../../../src/core/vector/store/connection';
 
 type RunCallback = (err: Error | null) => void;
 type AllCallback = (err: Error | null, rs?: unknown[]) => void;
@@ -166,5 +167,41 @@ describe('WorkerDuckDbPool', () => {
     expect(capturedOperations.length).toBe(2);
     expect(capturedOperations[0]).toEqual({ sql: 'BEGIN', params: [] });
     expect(capturedOperations[1]).toEqual({ sql: 'ROLLBACK', params: [] });
+  });
+
+  test('readers and other transactions wait for the worker connection to commit', async () => {
+    dbRun.mockResolvedValue(undefined);
+    dbAll.mockResolvedValue([]);
+    const pool = new WorkerDuckDbPool(1000, { dbRun, dbAll, closeDb });
+
+    let markDeleteFinished!: () => void;
+    let resumeWrite!: () => void;
+    const deleteFinished = new Promise<void>(resolve => {
+      markDeleteFinished = resolve;
+    });
+    const canFinish = new Promise<void>(resolve => {
+      resumeWrite = resolve;
+    });
+    const writer = pool.runInTransaction(async conn => {
+      await promisifyRun(conn, 'DELETE FROM chunks');
+      markDeleteFinished();
+      await canFinish;
+      await promisifyRun(conn, 'INSERT INTO chunks VALUES (1)');
+    });
+
+    await deleteFinished;
+    const reader = pool.withConnection(conn => promisifyAll(conn, 'SELECT * FROM chunks'));
+    const nextWriter = pool.runInTransaction(conn => promisifyRun(conn, 'DELETE FROM chunks'));
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(dbAll).not.toHaveBeenCalled();
+      expect(dbRun.mock.calls.map(([sql]) => sql)).toEqual(['BEGIN', 'DELETE FROM chunks']);
+    } finally {
+      resumeWrite();
+      await Promise.all([writer, reader, nextWriter]);
+    }
+
+    expect(dbAll.mock.invocationCallOrder[0]).toBeGreaterThan(dbRun.mock.invocationCallOrder[3]);
+    expect(dbAll.mock.invocationCallOrder[0]).toBeLessThan(dbRun.mock.invocationCallOrder[4]);
   });
 });

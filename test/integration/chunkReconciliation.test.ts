@@ -1,0 +1,194 @@
+import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
+import { DuckDBInstance } from '@duckdb/node-api';
+import type { ContentChunk } from '../../src/core/content/chunker';
+import type { EmbeddingProvider } from '../../src/core/vector/embeddingProvider';
+import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
+import { getAllChunksByUrl, getDocument } from '../../src/core/vector/store';
+import * as connection from '../../src/core/vector/store/connection';
+import { closeGlobalPool } from '../../src/core/vector/store/pool';
+import { EmbeddingError } from '../../src/mcp/errors';
+import { stableChunkId } from '../../src/utils/contentHash';
+
+const url = 'https://example.com/article';
+const otherUrl = 'https://example.com/another-article';
+
+function makeChunks(url: string, ...texts: string[]): ContentChunk[] {
+  return texts.map(text => ({
+    id: stableChunkId(url, ['Article'], text),
+    text,
+    sectionPath: ['Article'],
+    tokens: text.split(' ').length,
+    overlapTokens: 0,
+  }));
+}
+
+describe('Chunk reconciliation', () => {
+  const createDuckDb = DuckDBInstance.create.bind(DuckDBInstance);
+  let database: DuckDBInstance;
+  let provider: EmbeddingProvider;
+  let service: EmbeddingIntegrationService;
+
+  beforeEach(async () => {
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      VECTOR_DB_MODE: 'inline',
+      SKIP_VSS_INSTALL: '1',
+    });
+    database = await createDuckDb(':memory:');
+    jest.spyOn(DuckDBInstance, 'create').mockResolvedValue(database);
+    provider = {
+      embed: async texts => texts.map(() => [0.1, 0.2, 0.3]),
+      getModelName: () => 'reconciliation-test',
+      getDimension: () => 3,
+      close: async () => {},
+    };
+    service = new EmbeddingIntegrationService(provider);
+  });
+
+  afterEach(async () => {
+    await closeGlobalPool();
+    database.closeSync();
+    jest.restoreAllMocks();
+  });
+
+  test('refresh replaces obsolete boundaries and retrieves only the new chunks in document order', async () => {
+    await service.storeWithEmbeddings(url, makeChunks(url, 'First and second paragraphs.'));
+    await service.storeWithEmbeddings(otherUrl, makeChunks(otherUrl, 'Another page.'));
+
+    await service.storeWithEmbeddings(
+      url,
+      makeChunks(url, 'First paragraph.', 'Second paragraph.')
+    );
+
+    expect((await getAllChunksByUrl(url)).map(chunk => chunk.text)).toEqual([
+      'First paragraph.',
+      'Second paragraph.',
+    ]);
+    expect((await getAllChunksByUrl(otherUrl)).map(chunk => chunk.text)).toEqual(['Another page.']);
+  });
+
+  test('identical refreshes keep the same chunk count and order across batches', async () => {
+    const texts = Array.from({ length: 101 }, (_, index) => `Paragraph ${index + 1}.`);
+    const chunks = makeChunks(url, ...texts);
+
+    await service.storeWithEmbeddings(url, chunks);
+    const original = await getAllChunksByUrl(url);
+    expect(original.map(chunk => chunk.text)).toEqual(texts);
+
+    await service.storeWithEmbeddings(url, chunks);
+    expect(await getAllChunksByUrl(url)).toEqual(original);
+  });
+
+  test('an empty refresh removes all chunks without calling the embedding provider', async () => {
+    await service.storeWithEmbeddings(url, makeChunks(url, 'Previous index.'));
+    const embed = jest.spyOn(provider, 'embed');
+
+    await service.storeWithEmbeddings(url, []);
+
+    expect(embed).not.toHaveBeenCalled();
+    expect(await getAllChunksByUrl(url)).toEqual([]);
+  });
+
+  test('a rejected embedding preserves the first index and surfaces the original error', async () => {
+    await service.storeWithEmbeddings(url, makeChunks(url, 'Still searchable.'));
+    const original = await getAllChunksByUrl(url);
+    const failure = new EmbeddingError('API rate limit exceeded', 'http');
+    jest.spyOn(provider, 'embed').mockRejectedValueOnce(failure);
+
+    await expect(
+      service.storeWithEmbeddings(url, makeChunks(url, 'Replacement text.'))
+    ).rejects.toBe(failure);
+
+    expect(await getAllChunksByUrl(url)).toEqual(original);
+    expect((await service.searchSimilar(url, 'search', 5)).map(chunk => chunk.text)).toEqual([
+      'Still searchable.',
+    ]);
+  });
+
+  test.each([3, 4])(
+    'a failed later insert batch rolls back the refresh with %i-dimensional embeddings',
+    async dimension => {
+      await service.storeWithEmbeddings(url, makeChunks(url, 'Previous index.'));
+      await service.storeWithEmbeddings(otherUrl, makeChunks(otherUrl, 'Another page.'));
+      const original = await getAllChunksByUrl(url);
+      const other = await getAllChunksByUrl(otherUrl);
+
+      const texts = Array.from({ length: 101 }, (_, index) => `Replacement paragraph ${index}.`);
+      const chunks = makeChunks(url, ...texts);
+      chunks[100].tokens = Number.NaN;
+      jest
+        .spyOn(provider, 'embed')
+        .mockResolvedValueOnce(texts.map(() => Array(dimension).fill(0.1)));
+
+      await expect(service.storeWithEmbeddings(url, chunks)).rejects.toThrow(/out of range/i);
+
+      expect(await getAllChunksByUrl(url)).toEqual(original);
+      expect(await getAllChunksByUrl(otherUrl)).toEqual(other);
+      expect((await service.searchSimilar(url, 'search', 5)).map(chunk => chunk.text)).toEqual([
+        'Previous index.',
+      ]);
+    }
+  );
+
+  test('a failed document write rolls back the new chunk set', async () => {
+    await service.storeWithEmbeddings(url, makeChunks(url, 'Previous index.'), {
+      document: { title: 'Previous title' },
+    });
+    const run = connection.promisifyRunParams;
+    const failure = new Error('Document write failed');
+    jest.spyOn(connection, 'promisifyRunParams').mockImplementation((conn, sql, params) => {
+      if (sql.includes('INTO documents(')) return Promise.reject(failure);
+      return run(conn, sql, params);
+    });
+
+    await expect(
+      service.storeWithEmbeddings(url, makeChunks(url, 'Replacement text.'), {
+        document: { title: 'Replacement title' },
+      })
+    ).rejects.toBe(failure);
+
+    expect((await getAllChunksByUrl(url)).map(chunk => chunk.text)).toEqual(['Previous index.']);
+    expect((await getDocument(url))?.title).toBe('Previous title');
+  });
+
+  test('concurrent refreshes commit whole sets and readers see the last committed set', async () => {
+    await service.storeWithEmbeddings(url, makeChunks(url, 'Previous index.'));
+    const original = await getAllChunksByUrl(url);
+
+    let markBatchWritten!: () => void;
+    let resumeFirstRefresh!: () => void;
+    const batchWritten = new Promise<void>(resolve => {
+      markBatchWritten = resolve;
+    });
+    const firstCanFinish = new Promise<void>(resolve => {
+      resumeFirstRefresh = resolve;
+    });
+    const texts = Array.from({ length: 101 }, (_, index) => `First refresh paragraph ${index}.`);
+    const run = connection.promisifyRunParams;
+    jest.spyOn(connection, 'promisifyRunParams').mockImplementation(async (conn, sql, params) => {
+      await run(conn, sql, params);
+      if (params[3] === texts[0]) {
+        markBatchWritten();
+        await firstCanFinish;
+      }
+    });
+
+    const first = service.storeWithEmbeddings(url, makeChunks(url, ...texts));
+    const second = batchWritten.then(() =>
+      service.storeWithEmbeddings(url, makeChunks(url, 'Second refresh.', 'Final paragraph.'))
+    );
+    const both = Promise.all([first, second]);
+    try {
+      await Promise.race([batchWritten, both]);
+      expect(await getAllChunksByUrl(url)).toEqual(original);
+    } finally {
+      resumeFirstRefresh();
+      await both;
+    }
+
+    expect((await getAllChunksByUrl(url)).map(chunk => chunk.text)).toEqual([
+      'Second refresh.',
+      'Final paragraph.',
+    ]);
+  });
+});

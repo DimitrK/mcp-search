@@ -30,7 +30,7 @@ type MinimalMessenger = {
   on: (event: 'message', listener: (msg: WorkerMessage) => void) => void;
   off?: (event: 'message', listener: (msg: WorkerMessage) => void) => void;
   postMessage?: (msg: WorkerEnvelope) => void;
-  send?: (msg: WorkerEnvelope) => boolean;
+  send?: (msg: WorkerEnvelope, callback: (err: Error | null) => void) => boolean;
 };
 
 function resolveWorkerPath() {
@@ -126,13 +126,20 @@ function getWorker() {
     });
     worker = cp;
     cp.on('message', (msg: WorkerMessage) => {
-      const { id, result, error } = msg || ({} as WorkerMessage);
+      const { id, result, error, type } = msg || ({} as WorkerMessage);
       if (id === null || id === undefined) return;
       const promise = inflight.get(id);
       if (promise) {
-        if (error) promise.reject(new Error(error));
-        else promise.resolve(result);
         inflight.delete(id);
+        try {
+          if (error) throw new Error(error);
+          // The process worker encodes rows as JSON to support BIGINT values over IPC.
+          promise.resolve(
+            type === 'all-success' && typeof result === 'string' ? JSON.parse(result) : result
+          );
+        } catch (error) {
+          promise.reject(error as Error);
+        }
       }
     });
     if (!debugProc) {
@@ -140,9 +147,11 @@ function getWorker() {
       cp.stderr?.on('data', d => process.stderr.write(`[db-proc][err] ${d}`));
     }
     cp.on('exit', code => {
+      if (worker !== cp) return;
       if (code !== 0) {
         console.error(`DB process worker stopped with exit code ${code}`);
       }
+      rejectAllInflightOperations();
       worker = null;
       isInitialized = false;
       initPromise = null;
@@ -163,9 +172,11 @@ function getWorker() {
       }
     });
     wt.on('exit', code => {
+      if (worker !== wt) return;
       if (code !== 0) {
         console.error(`DB worker thread stopped with exit code ${code}`);
       }
+      rejectAllInflightOperations();
       worker = null;
       isInitialized = false;
       initPromise = null;
@@ -216,24 +227,61 @@ async function ensureInitialized() {
   return initPromise;
 }
 
-function postMessage(type: string, sql?: string, params?: unknown[]): Promise<unknown> {
+function sendToWorker(
+  session: Worker | ChildProcess,
+  type: string,
+  sql?: string,
+  params?: unknown[]
+): Promise<unknown> {
   return new Promise<unknown>((resolve, reject) => {
-    if (!allowRestart && !worker) {
-      reject(new Error('DB worker not available'));
+    if (worker !== session) {
+      reject(new Error('Database worker terminated during operation'));
       return;
     }
-    void ensureInitialized()
-      .then(() => {
-        const id = nextId++;
-        inflight.set(id, { resolve, reject });
-        const w = getWorker() as unknown as MinimalMessenger;
-        const envelope: WorkerEnvelope = { id, type, sql, params };
-        if (w.postMessage) w.postMessage(envelope);
-        else if (w.send) w.send(envelope);
-        else reject(new Error('DB worker has no messaging method'));
-      })
-      .catch(err => reject(err as Error));
+
+    const id = nextId++;
+    const envelope: WorkerEnvelope = { id, type, sql, params };
+    const w = session as unknown as MinimalMessenger;
+    const onSendError = (error: unknown) => {
+      inflight.delete(id);
+      reject(error);
+    };
+    inflight.set(id, { resolve, reject });
+    try {
+      if (w.postMessage) w.postMessage(envelope);
+      else if (w.send) {
+        w.send(envelope, error => {
+          if (error) onSendError(error);
+        });
+      } else {
+        onSendError(new Error('DB worker has no messaging method'));
+      }
+    } catch (error) {
+      onSendError(error);
+    }
   });
+}
+
+async function getInitializedWorker(): Promise<Worker | ChildProcess> {
+  if (!allowRestart && !worker) throw new Error('DB worker not available');
+  await ensureInitialized();
+  if (!worker) throw new Error('DB worker not available');
+  return worker;
+}
+
+async function postMessage(type: string, sql?: string, params?: unknown[]): Promise<unknown> {
+  return await sendToWorker(await getInitializedWorker(), type, sql, params);
+}
+
+export async function connectToWorker(): Promise<{
+  dbRun: typeof dbRun;
+  dbAll: typeof dbAll;
+}> {
+  const session = await getInitializedWorker();
+  return {
+    dbRun: (sql, params) => sendToWorker(session, 'run', sql, params) as Promise<void>,
+    dbAll: (sql, params) => sendToWorker(session, 'all', sql, params) as Promise<unknown[]>,
+  };
 }
 
 export const dbRun = (sql: string, params?: unknown[]): Promise<void> =>
@@ -242,7 +290,8 @@ export const dbAll = (sql: string, params?: unknown[]): Promise<unknown[]> =>
   postMessage('all', sql, params) as Promise<unknown[]>;
 
 export async function closeDb() {
-  if (!worker) return;
+  const session = worker;
+  if (!session) return;
 
   // Send close message to worker
   try {
@@ -258,21 +307,23 @@ export async function closeDb() {
   try {
     await inflightPromise; // Wait for operations to complete first
 
-    if (worker instanceof Worker) {
-      await worker.terminate(); // Now safely terminate the worker
+    if (session instanceof Worker) {
+      await session.terminate(); // Now safely terminate the worker
     } else {
-      worker.kill('SIGTERM'); // Send termination signal to child process
+      session.kill('SIGTERM'); // Send termination signal to child process
       // No arbitrary delay needed - SIGTERM should handle it
     }
   } catch (error) {
     // If inflight operations fail, force terminate anyway
     console.warn('Inflight operations failed during cleanup, force terminating worker:', error);
-    if (worker instanceof Worker) {
-      await worker.terminate();
+    if (session instanceof Worker) {
+      await session.terminate();
     } else {
-      worker.kill('SIGKILL'); // Force kill if SIGTERM didn't work
+      session.kill('SIGKILL'); // Force kill if SIGTERM didn't work
     }
   }
+
+  if (worker !== session) return;
 
   // Reject any remaining inflight operations
   rejectAllInflightOperations();

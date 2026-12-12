@@ -1,8 +1,13 @@
 import { EmbeddingProvider } from './embeddingProvider';
-import { ensureEmbeddingConfig, upsertChunks, similaritySearch } from './store';
+import { replaceChunksForUrl, similaritySearch, type DocumentRow } from './store';
 import type { ContentChunk } from '../content/chunker';
-import type { ChunkRow, SimilarChunkRow } from './store/chunks';
+import type { SimilarChunkRow } from './store/chunks';
 import { createChildLogger, withTiming, generateCorrelationId } from '../../utils/logger';
+
+export interface StoreWithEmbeddingsOptions {
+  correlationId?: string;
+  document?: Omit<DocumentRow, 'url' | 'last_crawled'>;
+}
 
 /**
  * Integration service that connects the embedding provider with vector storage.
@@ -23,10 +28,11 @@ export class EmbeddingIntegrationService {
   async storeWithEmbeddings(
     url: string,
     chunks: ContentChunk[],
-    opts?: { correlationId?: string }
+    opts?: StoreWithEmbeddingsOptions
   ): Promise<void> {
     if (chunks.length === 0) {
       this.log.debug({ url }, 'No chunks to process, skipping embedding generation');
+      await replaceChunksForUrl(url, [], opts);
       return;
     }
 
@@ -65,34 +71,23 @@ export class EmbeddingIntegrationService {
         throw error;
       }
 
-      // Step 2: Ensure embedding configuration is consistent in database
       const modelName = this.embeddingProvider.getModelName();
       const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
 
-      try {
-        await ensureEmbeddingConfig(modelName, dimension, { correlationId });
-        log.debug({ modelName, dimension }, 'Embedding configuration validated in database');
-      } catch (error) {
-        log.error(
-          { error: (error as Error).message, modelName, dimension },
-          'Failed to validate embedding configuration'
-        );
-        throw error;
-      }
-
-      // Step 3: Transform chunks to storage format with embeddings
-      const chunkRows: ChunkRow[] = chunks.map((chunk, index) => ({
+      const chunkRows = chunks.map((chunk, index) => ({
         id: chunk.id,
-        url,
         section_path: chunk.sectionPath.length > 0 ? chunk.sectionPath.join(' > ') : undefined,
         text: chunk.text,
         tokens: chunk.tokens,
         embedding: embeddings[index],
       }));
 
-      // Step 4: Store chunks with embeddings in database
       try {
-        await upsertChunks(chunkRows, { correlationId });
+        await replaceChunksForUrl(url, chunkRows, {
+          ...opts,
+          correlationId,
+          embeddingConfig: { modelName, dimension },
+        });
         log.info(
           {
             url,

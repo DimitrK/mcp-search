@@ -172,22 +172,17 @@ export async function handleReadFromPage(
           if (searchManager) {
             await withTiming(childLogger, 'embedding.store', async () => {
               childLogger.debug({ chunkCount: chunks.length }, 'Storing content with embeddings');
-              await searchManager!.storeWithEmbeddings(normalizedUrl, chunks, { correlationId });
+              await searchManager!.storeWithEmbeddings(normalizedUrl, chunks, {
+                correlationId,
+                document: {
+                  title: metadata.title ?? undefined,
+                  metadata,
+                  etag: fetchResult.etag,
+                  last_modified: fetchResult.lastModified,
+                  content_hash: sha256Hex(extractionResult.textContent),
+                },
+              });
             });
-
-            // Store document metadata in success path
-            await upsertDocument(
-              {
-                url: normalizedUrl,
-                title: metadata.title ?? undefined,
-                metadata,
-                etag: fetchResult.etag,
-                last_modified: fetchResult.lastModified,
-                last_crawled: new Date().toISOString(),
-                content_hash: sha256Hex(extractionResult.textContent), // Real content hash per spec
-              },
-              { correlationId }
-            );
 
             childLogger.debug({}, 'Content processing completed successfully');
           } else {

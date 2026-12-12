@@ -4,6 +4,7 @@ export { ensureEmbeddingConfig, clearEmbeddingConfig } from './meta';
 export { upsertDocument, getDocument, deleteDocument, type DocumentRow } from './documents';
 export {
   upsertChunks,
+  replaceChunksForUrl,
   similaritySearch,
   getAllChunksByUrl,
   deleteChunkById,

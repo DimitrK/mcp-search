@@ -1,4 +1,4 @@
-import { promisifyRunParams, promisifyAll } from './connection';
+import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
 import { getPool } from './pool';
@@ -32,22 +32,24 @@ export async function upsertDocument(
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
   await withTiming(log ?? (console as unknown as pino.Logger), 'db.upsertDocument', async () =>
-    pool.withConnection(async conn => {
-      await promisifyRunParams(
-        conn,
-        `INSERT OR REPLACE INTO documents(url, title, etag, last_modified, last_crawled, content_hash, metadata)
+    pool.withConnection(conn => writeDocument(conn, doc))
+  );
+}
+
+export async function writeDocument(conn: DuckDbConnectionLike, doc: DocumentRow): Promise<void> {
+  await promisifyRunParams(
+    conn,
+    `INSERT OR REPLACE INTO documents(url, title, etag, last_modified, last_crawled, content_hash, metadata)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          doc.url,
-          doc.title ?? null,
-          doc.etag ?? null,
-          doc.last_modified ?? null,
-          doc.last_crawled ?? null,
-          doc.content_hash ?? null,
-          doc.metadata ? JSON.stringify(doc.metadata) : null,
-        ]
-      );
-    })
+    [
+      doc.url,
+      doc.title ?? null,
+      doc.etag ?? null,
+      doc.last_modified ?? null,
+      doc.last_crawled ?? null,
+      doc.content_hash ?? null,
+      doc.metadata ? JSON.stringify(doc.metadata) : null,
+    ]
   );
 }
 export async function getDocument(
