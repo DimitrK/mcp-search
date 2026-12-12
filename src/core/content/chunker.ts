@@ -136,39 +136,26 @@ class SemanticChunker {
       }
 
       // Check for code blocks
-      const codeBlockStart = line.match(/^```(\w+)?$/);
-      if (codeBlockStart) {
+      const codeBlockStart = line.trimEnd().match(/^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$/);
+      const fence = codeBlockStart?.[1] ?? codeBlockStart?.[2];
+      if (fence) {
+        const codeBlockEnd = new RegExp(`^ {0,3}${fence[0]}{${fence.length},}\\s*$`);
         const codeLines = [line];
-        i++; // Move to content after opening ```
 
-        // Collect code block content
-        while (i < lines.length && !lines[i].startsWith('```')) {
+        for (i++; i < lines.length; i++) {
           codeLines.push(lines[i]);
           currentPosition += lines[i].length + 1;
-          i++;
+          if (codeBlockEnd.test(lines[i])) break;
         }
 
-        if (i < lines.length && lines[i].startsWith('```')) {
-          codeLines.push(lines[i]); // Closing ```
-          currentPosition += lines[i].length + 1;
-        } else {
-          // Unclosed code block - treat as regular paragraph to avoid consuming entire document
-          blocks.push({
-            text: codeLines.join('\n'),
-            sectionPath: [...currentSectionPath],
-            type: 'paragraph',
-            position: linePosition,
-            canSplit: true, // Allow splitting since it's malformed
-          });
-          continue;
-        }
-
+        // Let an unterminated fence split across chunks.
+        const closed = i < lines.length;
         blocks.push({
           text: codeLines.join('\n'),
           sectionPath: [...currentSectionPath],
-          type: 'code',
+          type: closed ? 'code' : 'paragraph',
           position: linePosition,
-          canSplit: false, // Keep code blocks intact
+          canSplit: !closed,
         });
         continue;
       }
@@ -204,27 +191,16 @@ class SemanticChunker {
         continue;
       }
 
-      // Check for tables (simplified detection: line with | characters)
-      if (line.includes('|') && line.trim().startsWith('|') && line.trim().endsWith('|')) {
+      // Check for tables
+      if (this.isTableRow(line)) {
         const tableLines = [line];
         let j = i + 1;
 
         // Collect consecutive table rows
-        while (j < lines.length) {
-          const nextLine = lines[j];
-          if (
-            nextLine.includes('|') &&
-            (nextLine.trim().startsWith('|') || nextLine.includes('|'))
-          ) {
-            tableLines.push(nextLine);
-            currentPosition += nextLine.length + 1;
-            j++;
-          } else if (!nextLine.trim()) {
-            j++; // Skip empty line after table
-            break;
-          } else {
-            break;
-          }
+        while (j < lines.length && this.isTableRow(lines[j])) {
+          tableLines.push(lines[j]);
+          currentPosition += lines[j].length + 1;
+          j++;
         }
 
         i = j - 1; // Update outer loop position
@@ -281,6 +257,11 @@ class SemanticChunker {
     }
 
     return blocks;
+  }
+
+  private isTableRow(line: string): boolean {
+    // Require outer pipes and at least one unescaped cell separator inside.
+    return /^\|(?:\\.|[^\\|])*\|(?:\\.|[^\\])*\|$/.test(line.trim());
   }
 
   /**
