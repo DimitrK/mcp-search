@@ -98,7 +98,11 @@ export async function extractContent(
       logger.warn({ cause }, 'Raw extraction failed');
     }
 
-    if (browserError instanceof BrowserFailureError || browserError instanceof TimeoutError) {
+    if (
+      browserError instanceof BrowserFailureError ||
+      browserError instanceof TimeoutError ||
+      browserError instanceof ExtractionError
+    ) {
       throw browserError;
     }
     throw new ExtractionError('No usable page text', url);

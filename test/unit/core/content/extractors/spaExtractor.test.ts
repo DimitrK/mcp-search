@@ -1,5 +1,5 @@
 import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
-import { BrowserFailureError } from '../../../../../src/core/errors';
+import { BrowserFailureError, toToolError } from '../../../../../src/core/errors';
 import { existsSync } from 'fs';
 import { createServer } from 'http';
 import {
@@ -8,12 +8,9 @@ import {
   SPA_CHROME_STABLE_MAJOR_CEILING,
   SPA_EXTRACTION_OPTIONS,
 } from '../../../../../src/core/content/extractors/spaExtractor';
+import { extractContent } from '../../../../../src/core/content/htmlContentExtractor';
 
-type PlaywrightModule = {
-  chromium: {
-    executablePath(): string;
-  };
-};
+type PlaywrightModule = Pick<typeof import('playwright'), 'chromium'>;
 
 // Mock HTML content that would be rendered by JavaScript
 const jsGeneratedContent = `
@@ -105,8 +102,13 @@ describe('SpaExtractor', () => {
 
   const defaultShellThreshold = SPA_EXTRACTION_OPTIONS.shellTextThreshold;
   const defaultNavigationSettleMs = SPA_EXTRACTION_OPTIONS.navigationSettleMs;
-  const emptyPageServer = createServer((_request, response) => {
+  const emptyPageServer = createServer((request, response) => {
     response.setHeader('content-type', 'text/html');
+    if (request.url === '/missing') {
+      response.statusCode = 404;
+      response.end(`<main>${'Page not found. '.repeat(50)}</main>`);
+      return;
+    }
     response.end('<html><body></body></html>');
   });
   let emptyPageUrl: string;
@@ -257,7 +259,7 @@ describe('SpaExtractor', () => {
   );
 
   browserTest(
-    'throws error for empty SPA content',
+    'reports extraction_failed for empty SPA content, including a fallback HTTP 404',
     async () => {
       // This test expects an error because there's no meaningful content
       await expect(
@@ -265,6 +267,18 @@ describe('SpaExtractor', () => {
           url: emptyPageUrl,
         })
       ).rejects.toThrow('SPA extraction produced insufficient content');
+
+      const missingPageUrl = new URL('/missing', emptyPageUrl).href;
+      const cause = await extractContent('<html></html>', missingPageUrl).catch(
+        (error: unknown) => error
+      );
+      expect(cause).toHaveProperty(
+        'message',
+        expect.stringContaining(
+          'insufficient content: 0 < 500 characters (URL navigation returned HTTP 404)'
+        )
+      );
+      expect(toToolError(cause).code).toBe('extraction_failed');
     },
     30000
   );
@@ -351,7 +365,7 @@ describe('SpaExtractor', () => {
   );
 
   browserTest(
-    'throws error when content is insufficient (<500 chars)',
+    'reports the measured length when fallback navigation also yields short text',
     async () => {
       const insufficientContentHtml = `
       <html>
@@ -367,17 +381,20 @@ describe('SpaExtractor', () => {
       </html>
     `;
 
-      await expect(
-        extractWithSpa(insufficientContentHtml, {
-          url: emptyPageUrl,
-        })
-      ).rejects.toThrow('SPA extraction produced insufficient content');
+      const cause = await extractWithSpa(insufficientContentHtml, {
+        url: 'data:text/html,<main>Tiny</main>',
+      }).catch((error: unknown) => error);
+
+      expect(cause).toHaveProperty(
+        'message',
+        expect.stringContaining('insufficient content: 5 < 500 characters')
+      );
+      expect(toToolError(cause).code).toBe('extraction_failed');
     },
     30000
   );
 
-  // Test that always runs - handles both scenarios
-  test('throws error when Playwright is not available', async () => {
+  test('classifies a Chromium launch failure or unavailable browser as browser_failed', async () => {
     if (runBrowserTests) {
       const result = await extractWithSpa(jsGeneratedContent, {
         url: 'https://example.com/available-test',
@@ -385,6 +402,19 @@ describe('SpaExtractor', () => {
 
       expect(result).toBeDefined();
       expect(result.extractionMethod).toBe('browser');
+
+      const { chromium } = jest.requireActual<PlaywrightModule>('playwright');
+      const launch = jest.spyOn(chromium, 'launch').mockRejectedValueOnce(new Error('Chromium exited'));
+      try {
+        const cause = await extractWithSpa(jsGeneratedContent, {
+          url: 'https://example.com/spa',
+        }).catch((error: unknown) => error);
+
+        expect(cause).toBeInstanceOf(BrowserFailureError);
+        expect(toToolError(cause).code).toBe('browser_failed');
+      } finally {
+        launch.mockRestore();
+      }
     } else {
       const previousBrowsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
       process.env.PLAYWRIGHT_BROWSERS_PATH = '/tmp/mcp-search-missing-playwright-browsers';

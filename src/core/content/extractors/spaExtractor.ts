@@ -155,7 +155,11 @@ async function withTimeout<T>(
   }
 }
 
-async function navigate(page: SpaPage, url: string): Promise<void> {
+async function navigate(
+  page: SpaPage,
+  url: string,
+  insufficientContentMessage?: string
+): Promise<void> {
   const response = await withTimeout(
     page.goto(url, {
       waitUntil: 'domcontentloaded',
@@ -166,7 +170,13 @@ async function navigate(page: SpaPage, url: string): Promise<void> {
   );
   const status = response?.status();
   if (status !== undefined && status >= 400) {
-    throw new ExtractionError(`URL navigation returned HTTP ${status}`, url);
+    const navigationMessage = `URL navigation returned HTTP ${status}`;
+    throw new ExtractionError(
+      insufficientContentMessage
+        ? `${insufficientContentMessage} (${navigationMessage})`
+        : navigationMessage,
+      url
+    );
   }
 
   await page.waitForTimeout(SPA_EXTRACTION_OPTIONS.navigationSettleMs);
@@ -433,26 +443,26 @@ export async function extractWithSpa(
         let extractedData = await extractRenderedPage(page);
         let method = navigateFirst ? 'navigation' : 'setContent';
         const minContentThreshold = 500;
-        if (extractedData.contentLength < minContentThreshold && !navigateFirst) {
-          logger.debug(
-            {
-              event: 'spa_insufficient_content',
-              contentLength: extractedData.contentLength,
-              threshold: minContentThreshold,
-              method,
-            },
-            'Insufficient content from setContent, trying URL navigation'
-          );
-          await navigate(page, options.url);
-          browserSettled = true;
-          extractedData = await extractRenderedPage(page);
-          method = 'navigation';
-        }
         if (extractedData.contentLength < minContentThreshold) {
-          throw new ExtractionError(
-            `SPA extraction produced insufficient content: ${extractedData.contentLength} < ${minContentThreshold} characters`,
-            options.url
-          );
+          const insufficientContentMessage = `SPA extraction produced insufficient content: ${extractedData.contentLength} < ${minContentThreshold} characters`;
+          if (!navigateFirst) {
+            logger.debug(
+              {
+                event: 'spa_insufficient_content',
+                contentLength: extractedData.contentLength,
+                threshold: minContentThreshold,
+                method,
+              },
+              'Insufficient content from setContent, trying URL navigation'
+            );
+            await navigate(page, options.url, insufficientContentMessage);
+            browserSettled = true;
+            extractedData = await extractRenderedPage(page);
+            method = 'navigation';
+          }
+          if (extractedData.contentLength < minContentThreshold) {
+            throw new ExtractionError(insufficientContentMessage, options.url);
+          }
         }
 
         logger.debug(

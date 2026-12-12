@@ -8,8 +8,10 @@ describe('HTMLContentExtractor Integration', () => {
   const browserTest = process.env.MCP_SEARCH_RUN_BROWSER_TESTS === 'true' ? test : test.skip;
   const errorPageText = 'This article could not be found.';
   let missingPageRequests = 0;
+  let abortedPageRequests = 0;
   const pageServer = createServer((request, response) => {
     if (request.url === '/aborted') {
+      abortedPageRequests++;
       request.socket.destroy();
       return;
     }
@@ -271,6 +273,7 @@ describe('HTMLContentExtractor Integration', () => {
   browserTest('empty HTML with aborted navigation reports browser_failed', async () => {
     const url = new URL('/aborted', emptyPageUrl).href;
     const cause = await extractContent('<html></html>', url).catch((error: unknown) => error);
+    expect(abortedPageRequests).toBeGreaterThan(0);
     expect(toToolError(cause).code).toBe('browser_failed');
   }, 35000);
 
