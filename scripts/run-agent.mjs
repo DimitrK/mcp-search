@@ -3,27 +3,22 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import OpenAI from 'openai';
 import dotenv from 'dotenv';
+import { Agent, fetch } from 'undici';
 
 // Load environment variables from .env file
 dotenv.config();
 
 // --- Configuration ---
-const LMSTUDIO_URL = 'http://127.0.0.1:2020/v1';
+const LMSTUDIO_URL = process.env.LMSTUDIO_URL ?? 'http://127.0.0.1:2020/v1';
 const MCP_SERVER_COMMAND = 'npm';
 const MCP_SERVER_ARGS = ['run', 'dev'];
 
 // --- Main Agent Logic ---
+/** @returns {Promise<void>} */
 async function main() {
   console.log('🚀 Starting agent...');
 
-  // 1. Initialize OpenAI client for LM Studio
-  const openai = new OpenAI({
-    baseURL: LMSTUDIO_URL,
-    apiKey: 'not-needed-for-lm-studio',
-  });
-  console.log('✅ Connected to LM Studio model.');
-
-  // 2. Initialize the MCP transport, which will spawn the server
+  // Initialize the MCP transport, which will spawn the server.
   /** @type {Record<string, string>} */
   const env = {};
   for (const [name, value] of Object.entries(process.env)) {
@@ -40,16 +35,34 @@ async function main() {
     version: '1.0.0',
   });
 
-  // Log MCP server errors for debugging
-  // mcpProcess.stderr.on('data', data => {
-  //   console.error(`MCP Server stderr: ${data}`);
-  // });
+  const modelSession = new Agent();
+  try {
+    const openai = new OpenAI({
+      baseURL: LMSTUDIO_URL,
+      apiKey: 'not-needed-for-lm-studio',
+      // The SDK sends URLs and fetch options. Pair the dispatcher with its own fetch implementation.
+      fetch: /** @type {NonNullable<import('openai').ClientOptions['fetch']>} */ (fetch),
+      fetchOptions: { dispatcher: modelSession },
+    });
+    console.log('✅ Connected to LM Studio model.');
 
-  // Connect to the MCP server and wait for handshake
-  await mcpClient.connect(mcpTransport);
-  console.log('✅ Connected to MCP server.');
+    await mcpClient.connect(mcpTransport);
+    console.log('✅ Connected to MCP server.');
 
-  // 3. Get the list of available tools from the MCP server
+    await runToolLoop(openai, mcpClient);
+  } finally {
+    await Promise.all([mcpClient.close(), modelSession.close()]);
+  }
+
+  console.log('\n👋 Agent finished.');
+}
+
+/**
+ * @param {OpenAI} openai
+ * @param {Client} mcpClient
+ * @returns {Promise<void>}
+ */
+async function runToolLoop(openai, mcpClient) {
   const { tools } = await mcpClient.listTools();
   const textTools = tools.filter(tool => tool.name !== 'web.screenshot');
   /** @type {OpenAI.ChatCompletionFunctionTool[]} */
@@ -75,21 +88,23 @@ async function main() {
     },
   ];
 
-  // 4. Send the initial prompt and tool definitions to the LLM
+  /** @returns {Promise<OpenAI.ChatCompletionMessage>} */
+  async function complete() {
+    const response = await openai.chat.completions.create({
+      model: 'local-model',
+      messages,
+      tools: openAITools,
+      tool_choice: 'auto',
+    });
+    return response.choices[0].message;
+  }
+
   console.log('\n💬 Sending prompt to LLM...');
-  let response = await openai.chat.completions.create({
-    model: 'local-model', // Model name doesn't matter for LM Studio
-    messages: messages,
-    tools: openAITools,
-    tool_choice: 'auto',
-  });
+  let responseMessage = await complete();
 
-  let responseMessage = response.choices[0].message;
-
-  // 5. Loop to handle tool calls until the LLM provides a final response
   while (responseMessage.tool_calls?.length) {
     console.log('🛠️ LLM requested a tool call...');
-    messages.push(responseMessage); // Add LLM's response to message history
+    messages.push(responseMessage);
 
     for (const toolCall of responseMessage.tool_calls) {
       if (toolCall.type !== 'function') {
@@ -103,7 +118,6 @@ async function main() {
 
       console.log(`📞 Calling tool: ${toolName} with args:`, toolArgs);
 
-      // 6. Execute the tool call on the MCP server
       const { content } = await mcpClient.callTool({ name: toolName, arguments: toolArgs });
       const firstBlock = Array.isArray(content) ? content[0] : undefined;
       if (firstBlock?.type !== 'text') {
@@ -112,7 +126,6 @@ async function main() {
 
       console.log('📄 Got tool result.');
 
-      // 7. Add the tool's result to the message history
       messages.push({
         tool_call_id: toolCall.id,
         role: 'tool',
@@ -120,23 +133,14 @@ async function main() {
       });
     }
 
-    // 8. Send the updated message history (including tool results) back to the LLM
     console.log('💬 Sending tool results back to LLM...');
-    response = await openai.chat.completions.create({
-      model: 'local-model',
-      messages: messages,
-      tools: openAITools,
-      tool_choice: 'auto',
-    });
-    responseMessage = response.choices[0].message;
+    responseMessage = await complete();
   }
 
-  // 9. Print the final response from the LLM
   console.log('\n🎉 Final Response:\n', responseMessage.content);
-
-  // 10. Clean up
-  await mcpClient.close();
-  console.log('\n👋 Agent finished.');
 }
 
-main().catch(console.error);
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
