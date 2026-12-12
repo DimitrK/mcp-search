@@ -1397,6 +1397,26 @@ After blockquote content.`,
   });
 
   describe('sentence splitting', () => {
+    test.each([
+      { maxTokens: 4, expectedTexts: ['Help me.', 'Run now!'] },
+      { maxTokens: 512, expectedTexts: ['They slept well. '.repeat(120) + 'Run!', 'Yes.'] },
+    ])(
+      'keeps split pieces separate at a $maxTokens-token budget',
+      ({ maxTokens, expectedTexts }) => {
+        const markdownContent = expectedTexts.join(' ');
+        const extraction = { ...mockExtractionResult, markdownContent, semanticInfo: undefined };
+
+        const chunks = semanticChunker.chunk(extraction, { maxTokens, overlapPercentage: 0 });
+        const texts = chunks.map(chunk => chunk.text);
+
+        expect(texts).toEqual(expectedTexts);
+        expect(texts.join(' ')).toBe(markdownContent);
+        for (const chunk of chunks) {
+          expect(chunk.tokens).toBeLessThanOrEqual(maxTokens);
+        }
+      }
+    );
+
     test('preserves terminators and spacing when storing consecutive sentences', () => {
       const markdownContent = 'Ready? Go! Stop. More to read.';
       const extraction = { ...mockExtractionResult, markdownContent, semanticInfo: undefined };

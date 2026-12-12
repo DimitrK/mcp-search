@@ -340,7 +340,8 @@ class SemanticChunker {
         for (const splitBlock of splitBlocks) {
           const splitTokens = this.estimateTokens(splitBlock.text, splitBlock.type);
 
-          if (currentChunk.tokens + splitTokens > maxTokens && currentChunk.blocks.length > 0) {
+          // Each split piece starts a new chunk to preserve the sentence boundary.
+          if (currentChunk.blocks.length > 0) {
             chunks.push(this.finalizeChunk(currentChunk));
             currentChunk = {
               blocks: [],
