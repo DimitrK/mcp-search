@@ -1,3 +1,4 @@
+import * as cheerio from 'cheerio';
 import type { ExtractionResult, ExtractorOptions } from '../types/extraction';
 import { ExtractionError } from '../../../mcp/errors';
 import { createChildLogger, withTiming } from '../../../utils/logger';
@@ -11,7 +12,6 @@ import {
 import { cleanRenderedCssFromText } from './textCleaner';
 import { MarkdownConverter } from './markdownConverter';
 
-// Timeout constants for better maintainability
 const TIMEOUTS = {
   BROWSER_LAUNCH: 10000,
   BROWSER_LAUNCH_RACE: 12000,
@@ -23,9 +23,39 @@ const TIMEOUTS = {
   SMALL_WAIT: 200,
   URL_NAVIGATION: 8000,
   URL_NAVIGATION_RACE: 10000,
-  URL_WAIT: 1000,
-  BROWSER_CLEANUP: 5000,
 } as const;
+
+// Browser identity and extraction heuristics can be tuned together without
+// changing the extractWithSpa API.
+export const SPA_EXTRACTION_OPTIONS = {
+  userAgent:
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36',
+  locale: 'en-US',
+  timezoneId: 'America/New_York',
+  viewport: { width: 1920, height: 1080 },
+  deviceScaleFactor: 1,
+  ignoreHTTPSErrors: true,
+  extraHTTPHeaders: {
+    'accept-language': 'en-US,en;q=0.9',
+    'sec-ch-ua': '"Chromium";v="148", "Google Chrome";v="148", "Not=A?Brand";v="24"',
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+  },
+  navigatorLanguages: ['en-US', 'en'],
+  navigatorPlugins: ['Chrome PDF Plugin', 'Chrome PDF Viewer', 'Native Client'],
+  hardwareConcurrency: 8,
+  shellTextThreshold: 800,
+  bodyTextThreshold: 3000,
+  navigationSettleMs: 2500,
+};
+
+// Ignore script payloads and metadata: their bytes can dwarf the visible text
+// in an otherwise empty JavaScript shell.
+export function getVisibleHtmlTextLength(html: string): number {
+  const $ = cheerio.load(html);
+  $('head, script, style, template, noscript').remove();
+  return $('body').text().replace(/\s+/g, ' ').trim().length;
+}
 
 const PLAYWRIGHT_PACKAGE_NAME: string = 'playwright';
 
@@ -40,7 +70,17 @@ interface SpaBrowser {
   close(): Promise<void>;
 }
 
+interface Fingerprint {
+  languages: string[];
+  plugins: string[];
+  hardwareConcurrency: number;
+}
+
 interface SpaBrowserContext {
+  addInitScript(
+    script: (fingerprint: Fingerprint) => void,
+    fingerprint: Fingerprint
+  ): Promise<void>;
   newPage(): Promise<SpaPage>;
   close(): Promise<void>;
 }
@@ -60,6 +100,16 @@ interface SpaPage {
     url: string,
     options: { waitUntil: 'domcontentloaded'; timeout: number }
   ): Promise<{ status(): number } | null>;
+}
+
+interface RenderedPageData {
+  title?: string;
+  textContent: string;
+  excerpt?: string;
+  sectionPaths: string[];
+  lang?: string;
+  contentLength: number;
+  cleanedHtml: string;
 }
 
 function getPlaywrightPackageName(): string {
@@ -98,6 +148,116 @@ async function withTimeout<T>(
   }
 }
 
+async function navigate(page: SpaPage, url: string): Promise<void> {
+  const response = await withTimeout(
+    page.goto(url, {
+      waitUntil: 'domcontentloaded',
+      timeout: TIMEOUTS.URL_NAVIGATION,
+    }),
+    TIMEOUTS.URL_NAVIGATION_RACE,
+    'goto timeout'
+  );
+  const status = response?.status();
+  if (status !== undefined && status >= 400) {
+    throw new Error(`URL navigation returned HTTP ${status}`);
+  }
+
+  await page.waitForTimeout(SPA_EXTRACTION_OPTIONS.navigationSettleMs);
+}
+
+async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
+  return page.evaluate(
+    (selectors: {
+      allNonTextual: string;
+      noise: string;
+      pageHeaders: string;
+      content: string;
+      headings: string;
+      bodyTextThreshold: number;
+    }) => {
+      const title = document.title || undefined;
+      const lang =
+        document.documentElement.lang ||
+        document.querySelector('html')?.getAttribute('lang') ||
+        undefined;
+
+      for (const selectorGroup of [
+        selectors.allNonTextual,
+        selectors.noise,
+        selectors.pageHeaders,
+      ]) {
+        selectorGroup
+          .split(',')
+          .map(selector => selector.trim())
+          .forEach(selector =>
+            document.querySelectorAll(selector).forEach(element => element.remove())
+          );
+      }
+
+      const contentSelectors = [
+        ...selectors.content.split(',').map(selector => selector.trim()),
+        '#app',
+        '#root',
+        '[data-reactroot]',
+        '.app',
+      ];
+      let contentElement: Element = document.body;
+      for (const selector of contentSelectors) {
+        const element = document.querySelector(selector);
+        if (element?.textContent?.trim()) {
+          contentElement = element;
+          break;
+        }
+      }
+
+      const normalize = (text: string) => text.replace(/\s+/g, ' ').trim();
+      let textContent = normalize(contentElement.textContent || '');
+      // Some sites place the useful text outside the first matching content
+      // selector. Use visible body text and its HTML when it is more complete.
+      if (textContent.length < selectors.bodyTextThreshold) {
+        const bodyText = normalize(document.body.innerText || '');
+        if (bodyText.length > textContent.length) {
+          contentElement = document.body;
+          textContent = bodyText;
+        }
+      }
+
+      const sectionPaths: string[] = [];
+      contentElement.querySelectorAll(selectors.headings).forEach(heading => {
+        const text = heading.textContent?.trim();
+        if (text) sectionPaths.push(text);
+      });
+      if (sectionPaths.length === 0) {
+        document.querySelectorAll(selectors.headings).forEach(heading => {
+          const text = heading.textContent?.trim();
+          if (text) sectionPaths.push(text);
+        });
+      }
+
+      return {
+        title,
+        textContent,
+        excerpt:
+          textContent.length > 300
+            ? textContent.substring(0, 300).trim() + '...'
+            : textContent || undefined,
+        sectionPaths,
+        lang,
+        contentLength: textContent.length,
+        cleanedHtml: contentElement.innerHTML,
+      };
+    },
+    {
+      allNonTextual: ALL_NON_TEXTUAL_SELECTORS,
+      noise: NOISE_SELECTORS,
+      pageHeaders: PAGE_HEADER_SELECTORS,
+      content: CONTENT_SELECTORS,
+      headings: HEADING_SELECTORS,
+      bodyTextThreshold: SPA_EXTRACTION_OPTIONS.bodyTextThreshold,
+    }
+  );
+}
+
 export async function extractWithSpa(
   html: string,
   options: ExtractorOptions
@@ -108,7 +268,6 @@ export async function extractWithSpa(
     let browser: SpaBrowser | undefined;
     let context: SpaBrowserContext | undefined;
     try {
-      // Check if Playwright is available
       let playwright: SpaPlaywright;
       try {
         playwright = await loadPlaywright();
@@ -128,15 +287,10 @@ export async function extractWithSpa(
       }
 
       logger.debug(
-        {
-          event: 'spa_browser_launch',
-          url: options.url,
-          htmlLength: html.length,
-        },
+        { event: 'spa_browser_launch', url: options.url, htmlLength: html.length },
         'Launching browser for SPA content extraction'
       );
 
-      // Launch browser with aggressive timeouts and performance optimizations
       browser = await withTimeout(
         playwright.chromium.launch({
           headless: true,
@@ -160,383 +314,135 @@ export async function extractWithSpa(
 
       context = await withTimeout(
         browser.newContext({
-          userAgent:
-            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-          locale: 'en-US',
-          viewport: { width: 1280, height: 720 },
-          ignoreHTTPSErrors: true,
+          userAgent: SPA_EXTRACTION_OPTIONS.userAgent,
+          locale: SPA_EXTRACTION_OPTIONS.locale,
+          timezoneId: SPA_EXTRACTION_OPTIONS.timezoneId,
+          viewport: SPA_EXTRACTION_OPTIONS.viewport,
+          deviceScaleFactor: SPA_EXTRACTION_OPTIONS.deviceScaleFactor,
+          extraHTTPHeaders: SPA_EXTRACTION_OPTIONS.extraHTTPHeaders,
+          ignoreHTTPSErrors: SPA_EXTRACTION_OPTIONS.ignoreHTTPSErrors,
         }),
         TIMEOUTS.CONTEXT_CREATION,
         'Context creation timeout'
       );
 
+      await context.addInitScript(
+        fingerprint => {
+          Object.defineProperty(navigator, 'webdriver', {
+            get: () => undefined,
+            configurable: true,
+          });
+          Object.defineProperty(navigator, 'languages', {
+            get: () => fingerprint.languages,
+            configurable: true,
+          });
+          Object.defineProperty(navigator, 'hardwareConcurrency', {
+            get: () => fingerprint.hardwareConcurrency,
+            configurable: true,
+          });
+          const plugins = fingerprint.plugins.map(name => ({ name }));
+          Object.defineProperty(navigator, 'plugins', {
+            get: () => plugins,
+            configurable: true,
+          });
+          const chromeWindow = window as Window & { chrome?: { runtime?: object } };
+          if (!chromeWindow.chrome) {
+            Object.defineProperty(chromeWindow, 'chrome', {
+              value: { runtime: {} },
+              configurable: true,
+            });
+          } else if (!chromeWindow.chrome.runtime) {
+            Object.defineProperty(chromeWindow.chrome, 'runtime', {
+              value: {},
+              configurable: true,
+            });
+          }
+        },
+        {
+          languages: SPA_EXTRACTION_OPTIONS.navigatorLanguages,
+          plugins: SPA_EXTRACTION_OPTIONS.navigatorPlugins,
+          hardwareConcurrency: SPA_EXTRACTION_OPTIONS.hardwareConcurrency,
+        }
+      );
+
       const page = await context.newPage();
-
       try {
-        logger.debug(
-          { event: 'spa_content_setting' },
-          'Setting HTML content and waiting for JavaScript execution'
-        );
-
-        // Set the HTML content with aggressive timeout
-        await withTimeout(
-          page.setContent(html, {
-            waitUntil: 'domcontentloaded',
-            timeout: TIMEOUTS.SET_CONTENT,
-          }),
-          TIMEOUTS.SET_CONTENT_RACE,
-          'setContent timeout'
-        );
-
-        // Wait for dynamic content with shorter timeout
-        logger.debug({ event: 'spa_wait_content' }, 'Waiting for dynamic content to render');
-
-        try {
-          await withTimeout(
-            page.waitForFunction(
-              () => {
-                const appElement =
-                  document.querySelector('#app') ||
-                  document.querySelector('#root') ||
-                  document.querySelector('[data-reactroot]') ||
-                  document.querySelector('main');
-
-                if (!appElement) return false;
-
-                const content = appElement.textContent?.trim() || '';
-                return content.length > 50;
-              },
-              { timeout: TIMEOUTS.WAIT_FOR_FUNCTION }
-            ),
-            TIMEOUTS.WAIT_FOR_FUNCTION_RACE,
-            'waitForFunction timeout'
-          );
-
-          logger.debug({ event: 'spa_content_ready' }, 'Dynamic content detected');
-        } catch (error) {
+        const visibleTextLength = getVisibleHtmlTextLength(html);
+        const navigateFirst = visibleTextLength < SPA_EXTRACTION_OPTIONS.shellTextThreshold;
+        if (navigateFirst) {
           logger.debug(
-            {
-              event: 'spa_wait_timeout',
-              error: error instanceof Error ? error.message : 'Unknown error',
-            },
-            'Dynamic content wait timed out, proceeding with current content'
+            { event: 'spa_navigate_first', visibleTextLength, url: options.url },
+            'Navigating to URL for thin HTML shell'
           );
+          await navigate(page, options.url);
+        } else {
+          logger.debug(
+            { event: 'spa_content_setting' },
+            'Setting HTML content and waiting for JavaScript execution'
+          );
+          await withTimeout(
+            page.setContent(html, {
+              waitUntil: 'domcontentloaded',
+              timeout: TIMEOUTS.SET_CONTENT,
+            }),
+            TIMEOUTS.SET_CONTENT_RACE,
+            'setContent timeout'
+          );
+
+          logger.debug({ event: 'spa_wait_content' }, 'Waiting for dynamic content to render');
+          try {
+            await withTimeout(
+              page.waitForFunction(
+                () => {
+                  const appElement =
+                    document.querySelector('#app') ||
+                    document.querySelector('#root') ||
+                    document.querySelector('[data-reactroot]') ||
+                    document.querySelector('main');
+                  return !!appElement && (appElement.textContent?.trim().length || 0) > 50;
+                },
+                { timeout: TIMEOUTS.WAIT_FOR_FUNCTION }
+              ),
+              TIMEOUTS.WAIT_FOR_FUNCTION_RACE,
+              'waitForFunction timeout'
+            );
+            logger.debug({ event: 'spa_content_ready' }, 'Dynamic content detected');
+          } catch (error) {
+            logger.debug(
+              {
+                event: 'spa_wait_timeout',
+                error: error instanceof Error ? error.message : 'Unknown error',
+              },
+              'Dynamic content wait timed out, proceeding with current content'
+            );
+          }
+          await page.waitForTimeout(TIMEOUTS.SMALL_WAIT);
         }
 
-        // Short wait for remaining operations
-        await page.waitForTimeout(TIMEOUTS.SMALL_WAIT);
-
         logger.debug({ event: 'spa_content_extraction' }, 'Extracting content from rendered page');
-
-        // Extract content after JavaScript execution
-        const extractedData = await page.evaluate(
-          (selectors: {
-            ALL_NON_TEXTUAL_SELECTORS: string;
-            NOISE_SELECTORS: string;
-            PAGE_HEADER_SELECTORS: string;
-            CONTENT_SELECTORS: string;
-            HEADING_SELECTORS: string;
-          }) => {
-            // Extract title FIRST, before removing any elements (including <head>)
-            const title = document.title || undefined;
-
-            // Remove non-textual elements (similar to other extractors)
-            const nonTextualSelectors = selectors.ALL_NON_TEXTUAL_SELECTORS.split(',').map(
-              (s: string) => s.trim()
-            );
-
-            // Remove multimedia and non-textual elements
-            nonTextualSelectors.forEach((selector: string) => {
-              document.querySelectorAll(selector).forEach(el => el.remove());
-            });
-
-            // Remove noise elements
-            const noiseSelectors = selectors.NOISE_SELECTORS.split(',').map((s: string) =>
-              s.trim()
-            );
-
-            noiseSelectors.forEach((selector: string) => {
-              document.querySelectorAll(selector).forEach(el => el.remove());
-            });
-
-            // Remove page-level headers
-            const pageHeaderSelectors = selectors.PAGE_HEADER_SELECTORS.split(',').map(
-              (s: string) => s.trim()
-            );
-            pageHeaderSelectors.forEach((selector: string) => {
-              document.querySelectorAll(selector).forEach(el => el.remove());
-            });
-
-            // Extract language
-            const lang =
-              document.documentElement.lang ||
-              document.querySelector('html')?.getAttribute('lang') ||
-              undefined;
-
-            // Find content area (prioritize semantic elements)
-            const contentSelectors = selectors.CONTENT_SELECTORS.split(',').map((s: string) =>
-              s.trim()
-            );
-
-            // Add SPA-specific selectors
-            const spaSpecificSelectors = ['#app', '#root', '[data-reactroot]', '.app'];
-            const allContentSelectors = [...contentSelectors, ...spaSpecificSelectors];
-
-            let contentElement: Element = document.body;
-            for (const selector of allContentSelectors) {
-              const element = document.querySelector(selector);
-              if (element && element.textContent && element.textContent.trim().length > 0) {
-                contentElement = element;
-                break;
-              }
-            }
-
-            // Extract text content and fix missing spaces between words
-            const rawText = contentElement.textContent || '';
-
-            const textContent = rawText.replace(/\s+/g, ' ').trim();
-
-            // Extract section paths from headings
-            const sectionPaths: string[] = [];
-            const headings = contentElement.querySelectorAll(selectors.HEADING_SELECTORS);
-
-            headings.forEach(heading => {
-              const text = heading.textContent?.trim();
-              if (text && text.length > 0) {
-                sectionPaths.push(text);
-              }
-            });
-
-            // If no headings in content area, check entire document
-            if (sectionPaths.length === 0) {
-              document.querySelectorAll(selectors.HEADING_SELECTORS).forEach(heading => {
-                const text = heading.textContent?.trim();
-                if (text && text.length > 0) {
-                  sectionPaths.push(text);
-                }
-              });
-            }
-
-            // Generate excerpt from first 300 characters
-            const excerpt =
-              textContent.length > 300
-                ? textContent.substring(0, 300).trim() + '...'
-                : textContent || undefined;
-
-            return {
-              title,
-              textContent,
-              excerpt,
-              sectionPaths,
-              lang,
-              contentLength: textContent.length,
-              cleanedHtml: contentElement.innerHTML, // Capture the cleaned HTML structure
-            };
-          },
-          {
-            ALL_NON_TEXTUAL_SELECTORS,
-            NOISE_SELECTORS,
-            PAGE_HEADER_SELECTORS,
-            CONTENT_SELECTORS,
-            HEADING_SELECTORS,
-          }
-        );
-
-        // Content quality validation completed
-
-        // Check content quality - if insufficient, try URL navigation
-        const contentLength = extractedData.contentLength || 0;
-        const minContentThreshold = 500; // Same threshold as readability
-
-        if (contentLength < minContentThreshold) {
+        let extractedData = await extractRenderedPage(page);
+        let method = navigateFirst ? 'navigation' : 'setContent';
+        const minContentThreshold = 500;
+        if (extractedData.contentLength < minContentThreshold && !navigateFirst) {
           logger.debug(
             {
               event: 'spa_insufficient_content',
-              contentLength,
+              contentLength: extractedData.contentLength,
               threshold: minContentThreshold,
-              method: 'setContent',
+              method,
             },
             'Insufficient content from setContent, trying URL navigation'
           );
-
-          // Try navigating to the actual URL as fallback
-          try {
-            const response = await withTimeout(
-              page.goto(options.url, {
-                waitUntil: 'domcontentloaded',
-                timeout: TIMEOUTS.URL_NAVIGATION,
-              }),
-              TIMEOUTS.URL_NAVIGATION_RACE,
-              'goto timeout'
-            );
-
-            const status = response?.status();
-            if (status !== undefined && status >= 400) {
-              throw new Error(`URL navigation returned HTTP ${status}`);
-            }
-
-            // Wait briefly for any dynamic content
-            await page.waitForTimeout(TIMEOUTS.URL_WAIT);
-
-            // Re-extract content after navigation
-            const urlExtractedData = await page.evaluate(
-              (selectors: {
-                ALL_NON_TEXTUAL_SELECTORS: string;
-                NOISE_SELECTORS: string;
-                PAGE_HEADER_SELECTORS: string;
-                CONTENT_SELECTORS: string;
-                HEADING_SELECTORS: string;
-              }) => {
-                // Same extraction logic as before
-                const nonTextualSelectors = selectors.ALL_NON_TEXTUAL_SELECTORS.split(',').map(
-                  (s: string) => s.trim()
-                );
-                nonTextualSelectors.forEach((selector: string) => {
-                  document.querySelectorAll(selector).forEach(el => el.remove());
-                });
-
-                const noiseSelectors = selectors.NOISE_SELECTORS.split(',').map((s: string) =>
-                  s.trim()
-                );
-                noiseSelectors.forEach((selector: string) => {
-                  document.querySelectorAll(selector).forEach(el => el.remove());
-                });
-
-                const pageHeaderSelectors = selectors.PAGE_HEADER_SELECTORS.split(',').map(
-                  (s: string) => s.trim()
-                );
-                pageHeaderSelectors.forEach((selector: string) => {
-                  document.querySelectorAll(selector).forEach(el => el.remove());
-                });
-
-                const title = document.title || undefined;
-                const lang =
-                  document.documentElement.lang ||
-                  document.querySelector('html')?.getAttribute('lang') ||
-                  undefined;
-
-                const contentSelectors = selectors.CONTENT_SELECTORS.split(',').map((s: string) =>
-                  s.trim()
-                );
-                const spaSpecificSelectors = ['#app', '#root', '[data-reactroot]', '.app'];
-                const allContentSelectors = [...contentSelectors, ...spaSpecificSelectors];
-
-                let contentElement: Element = document.body;
-                for (const selector of allContentSelectors) {
-                  const element = document.querySelector(selector);
-                  if (element && element.textContent && element.textContent.trim().length > 0) {
-                    contentElement = element;
-                    break;
-                  }
-                }
-
-                // Extract text content and fix missing spaces between words
-                const rawText = contentElement.textContent || '';
-                const textContent = rawText.replace(/\s+/g, ' ').trim();
-                const sectionPaths: string[] = [];
-                const headings = contentElement.querySelectorAll(selectors.HEADING_SELECTORS);
-
-                headings.forEach(heading => {
-                  const text = heading.textContent?.trim();
-                  if (text && text.length > 0) {
-                    sectionPaths.push(text);
-                  }
-                });
-
-                if (sectionPaths.length === 0) {
-                  document.querySelectorAll(selectors.HEADING_SELECTORS).forEach(heading => {
-                    const text = heading.textContent?.trim();
-                    if (text && text.length > 0) {
-                      sectionPaths.push(text);
-                    }
-                  });
-                }
-
-                const excerpt =
-                  textContent.length > 300
-                    ? textContent.substring(0, 300).trim() + '...'
-                    : textContent || undefined;
-
-                return {
-                  title,
-                  textContent,
-                  excerpt,
-                  sectionPaths,
-                  lang,
-                  contentLength: textContent.length,
-                  cleanedHtml: contentElement.innerHTML, // Capture the cleaned HTML structure
-                };
-              },
-              {
-                ALL_NON_TEXTUAL_SELECTORS,
-                NOISE_SELECTORS,
-                PAGE_HEADER_SELECTORS,
-                CONTENT_SELECTORS,
-                HEADING_SELECTORS,
-              }
-            );
-
-            // URL navigation content extracted
-
-            // Check if URL navigation produced better content
-            if (urlExtractedData.contentLength >= minContentThreshold) {
-              logger.debug(
-                {
-                  event: 'spa_url_success',
-                  contentLength: urlExtractedData.contentLength,
-                  sectionCount: urlExtractedData.sectionPaths.length,
-                  hasTitle: !!urlExtractedData.title,
-                  language: urlExtractedData.lang,
-                },
-                'URL navigation produced sufficient content'
-              );
-
-              // Apply CSS cleaning to URL extracted content
-              const cleanedUrlContent = cleanRenderedCssFromText(urlExtractedData.textContent);
-              const finalUrlContent = cleanedUrlContent.trim() || urlExtractedData.textContent;
-
-              // Convert the cleaned HTML structure to markdown using MarkdownConverter
-              const markdownConverter = new MarkdownConverter();
-              const markdownContent = markdownConverter.convertToMarkdown(
-                urlExtractedData.cleanedHtml || `<div>${finalUrlContent}</div>`
-              );
-              const semanticInfo = markdownConverter.extractSemanticInfo(markdownContent);
-
-              return {
-                ...urlExtractedData,
-                textContent: finalUrlContent,
-                markdownContent,
-                semanticInfo,
-                extractionMethod: 'browser' as const,
-                note: 'Content extracted using browser navigation after initial setContent failed',
-              };
-            } else {
-              logger.debug(
-                {
-                  event: 'spa_url_insufficient',
-                  contentLength: urlExtractedData.contentLength,
-                  threshold: minContentThreshold,
-                },
-                'URL navigation also produced insufficient content'
-              );
-            }
-          } catch (urlError) {
-            logger.debug(
-              {
-                event: 'spa_url_failed',
-                error: urlError instanceof Error ? urlError.message : 'Unknown error',
-              },
-              'URL navigation failed'
-            );
-          }
-
-          // Both setContent and URL navigation failed to produce quality content
+          await navigate(page, options.url);
+          extractedData = await extractRenderedPage(page);
+          method = 'navigation';
+        }
+        if (extractedData.contentLength < minContentThreshold) {
           throw new Error(
-            `SPA extraction produced insufficient content: ${contentLength} < ${minContentThreshold} characters`
+            `SPA extraction produced insufficient content: ${extractedData.contentLength} < ${minContentThreshold} characters`
           );
         }
 
-        // Content is sufficient from initial setContent approach
         logger.debug(
           {
             event: 'spa_extraction_success',
@@ -544,46 +450,32 @@ export async function extractWithSpa(
             sectionCount: extractedData.sectionPaths.length,
             hasTitle: !!extractedData.title,
             language: extractedData.lang,
-            method: 'setContent',
+            method,
           },
           'SPA content extraction completed successfully'
         );
 
-        // Apply CSS cleaning to the extracted text content in Node.js context
         const cleanedTextContent = cleanRenderedCssFromText(extractedData.textContent);
-
-        // Fallback: if CSS cleaning removed everything, use the original text
         const finalTextContent = cleanedTextContent.trim() || extractedData.textContent;
-
-        // Convert the cleaned HTML structure to markdown using MarkdownConverter
         const markdownConverter = new MarkdownConverter();
         const markdownContent = markdownConverter.convertToMarkdown(
           extractedData.cleanedHtml || `<div>${finalTextContent}</div>`
         );
         const semanticInfo = markdownConverter.extractSemanticInfo(markdownContent);
 
-        const result: ExtractionResult = {
+        return {
           ...extractedData,
           textContent: finalTextContent,
           markdownContent,
           semanticInfo,
-          extractionMethod: 'browser',
-          excerpt: extractedData.excerpt,
+          extractionMethod: 'browser' as const,
           note: 'Content extracted using browser rendering for JavaScript-heavy page',
         };
-
-        return result;
       } finally {
-        // Always clean up browser resources properly
         logger.debug({ event: 'spa_browser_cleanup' }, 'Cleaning up browser resources');
         try {
-          // Clean up browser resources sequentially - context first, then browser
-          if (context) {
-            await context.close();
-          }
-          if (browser) {
-            await browser.close();
-          }
+          if (context) await context.close();
+          if (browser) await browser.close();
         } catch (cleanupError) {
           logger.warn(
             {
@@ -592,11 +484,10 @@ export async function extractWithSpa(
             },
             'Browser cleanup failed - attempting forced cleanup'
           );
-          // Force close if possible
           try {
             await browser?.close();
           } catch {
-            // Ignore final cleanup errors
+            // Ignore final cleanup errors.
           }
         }
       }
@@ -609,7 +500,6 @@ export async function extractWithSpa(
         },
         'SPA extraction failed'
       );
-
       throw new ExtractionError(
         error instanceof Error ? error.message : 'Unknown SPA extraction error',
         options.url
