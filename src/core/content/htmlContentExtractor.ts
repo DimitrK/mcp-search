@@ -1,9 +1,34 @@
 import { extractWithReadability } from './extractors/readabilityExtractor';
 import { extractWithCheerio } from './extractors/cheerioExtractor';
-import { extractWithSpa } from './extractors/spaExtractor';
+import {
+  extractWithSpa,
+  getVisibleHtmlTextLength,
+  SPA_EXTRACTION_OPTIONS,
+} from './extractors/spaExtractor';
 import { extractWithRaw } from './extractors/rawExtractor';
 import type { ExtractionResult, ExtractorOptions } from './types/extraction';
 import { createChildLogger, generateCorrelationId, withTiming } from '../../utils/logger';
+
+export const JS_HEAVY_HOSTS = [
+  'reddit.com',
+  'old.reddit.com',
+  'x.com',
+  'twitter.com',
+  'facebook.com',
+  'instagram.com',
+  'linkedin.com',
+  'tiktok.com',
+  'medium.com',
+] as const;
+
+function isJsHeavyHost(url: string): boolean {
+  try {
+    const hostname = new URL(url).hostname.toLowerCase();
+    return JS_HEAVY_HOSTS.some(host => hostname === host || hostname.endsWith(`.${host}`));
+  } catch {
+    return false;
+  }
+}
 
 export async function extractContent(
   html: string,
@@ -28,6 +53,58 @@ export async function extractContent(
 
   return withTiming(logger, 'content_extraction', async () => {
     try {
+      if (isJsHeavyHost(url)) {
+        const visibleTextLength = getVisibleHtmlTextLength(html);
+        if (visibleTextLength < SPA_EXTRACTION_OPTIONS.shellTextThreshold) {
+          logger.info(
+            {
+              event: 'static_extraction_skipped',
+              url,
+              visibleTextLength,
+              threshold: SPA_EXTRACTION_OPTIONS.shellTextThreshold,
+            },
+            'Skipping readability and cheerio for thin HTML from JavaScript-heavy host'
+          );
+          try {
+            const spaResult = await extractWithSpa(html, extractorOptions);
+            logger.info(
+              {
+                event: 'extraction_success',
+                method: 'browser',
+                contentLength: spaResult.textContent.length,
+                sectionCount: spaResult.sectionPaths.length,
+                hasTitle: !!spaResult.title,
+                language: spaResult.lang,
+              },
+              'Content extracted with SPA/browser method'
+            );
+            return {
+              ...spaResult,
+              note: 'Content extracted using browser rendering for JavaScript-heavy page',
+            };
+          } catch (spaError) {
+            logger.warn(
+              {
+                event: 'spa_failed',
+                error: spaError instanceof Error ? spaError.message : 'Unknown error',
+              },
+              'SPA extraction failed, using raw text extraction'
+            );
+            const rawResult = await extractWithRaw(html, extractorOptions);
+            logger.info(
+              {
+                event: 'extraction_success',
+                method: 'raw',
+                contentLength: rawResult.textContent.length,
+                hasTitle: !!rawResult.title,
+              },
+              'Content extracted with raw text method (severely degraded)'
+            );
+            return rawResult;
+          }
+        }
+      }
+
       // 1. Primary extraction: Try Mozilla Readability first
       logger.debug({ event: 'readability_attempt' }, 'Attempting readability extraction');
       const readabilityResult = await extractWithReadability(html, extractorOptions);

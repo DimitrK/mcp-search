@@ -1,6 +1,12 @@
-import { describe, test, expect, jest } from '@jest/globals';
+import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
 import { existsSync } from 'fs';
-import { extractWithSpa } from '../../../../../src/core/content/extractors/spaExtractor';
+import { createServer } from 'http';
+import {
+  extractWithSpa,
+  getVisibleHtmlTextLength,
+  SPA_CHROME_STABLE_MAJOR_CEILING,
+  SPA_EXTRACTION_OPTIONS,
+} from '../../../../../src/core/content/extractors/spaExtractor';
 
 type PlaywrightModule = {
   chromium: {
@@ -84,6 +90,40 @@ const emptySpaHtml = `
 `;
 
 describe('SpaExtractor', () => {
+  test('keeps the default UA and client hint majors within the stable ceiling', () => {
+    const uaMajor = SPA_EXTRACTION_OPTIONS.userAgent.match(/Chrome\/(\d+)\./);
+    const hintMajor = SPA_EXTRACTION_OPTIONS.extraHTTPHeaders['sec-ch-ua'].match(
+      /"Chromium";v="(\d+)"/
+    );
+
+    expect(uaMajor).not.toBeNull();
+    expect(hintMajor).not.toBeNull();
+    expect(Number(uaMajor?.[1])).toBe(Number(hintMajor?.[1]));
+    expect(Number(uaMajor?.[1])).toBeLessThanOrEqual(SPA_CHROME_STABLE_MAJOR_CEILING);
+  });
+
+  const defaultShellThreshold = SPA_EXTRACTION_OPTIONS.shellTextThreshold;
+  const defaultNavigationSettleMs = SPA_EXTRACTION_OPTIONS.navigationSettleMs;
+  const emptyPageServer = createServer((_request, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end('<html><body></body></html>');
+  });
+  let emptyPageUrl: string;
+  // Synthetic HTML tests intentionally render the provided HTML in place.
+  beforeAll(async () => {
+    SPA_EXTRACTION_OPTIONS.shellTextThreshold = 0;
+    SPA_EXTRACTION_OPTIONS.navigationSettleMs = 0;
+    await new Promise<void>(resolve => emptyPageServer.listen(0, '127.0.0.1', resolve));
+    const address = emptyPageServer.address();
+    if (!address || typeof address === 'string') throw new Error('Missing test port');
+    emptyPageUrl = `http://127.0.0.1:${address.port}/empty`;
+  });
+  afterAll(async () => {
+    SPA_EXTRACTION_OPTIONS.shellTextThreshold = defaultShellThreshold;
+    SPA_EXTRACTION_OPTIONS.navigationSettleMs = defaultNavigationSettleMs;
+    await new Promise<void>(resolve => emptyPageServer.close(() => resolve()));
+  });
+
   const runBrowserTests = process.env.MCP_SEARCH_RUN_BROWSER_TESTS === 'true';
 
   // Browser-backed tests are opt-in so local browser caches do not make the suite flaky.
@@ -110,6 +150,65 @@ describe('SpaExtractor', () => {
   })();
 
   const browserTest = runBrowserTests ? test : test.skip;
+
+  test('counts visible shell text instead of inline script bytes', () => {
+    const html = '<head><title>Shell</title><script>' + 'x'.repeat(8000) +
+      '</script></head><body><main>Loading</main></body>';
+    expect(getVisibleHtmlTextLength(html)).toBe(7);
+  });
+
+  browserTest(
+    'navigates thin shells and uses body text when the first selector is narrow',
+    async () => {
+      const shellHtml = `
+        <html><body><main>Menu</main><section id="article"></section>
+        <script>
+          setTimeout(() => {
+            const article = document.getElementById('article');
+            article.innerHTML = '<h1>Rendered article</h1><p>' +
+              'Browser navigation provides the full article text. '.repeat(100) +
+              '</p><p>webdriver=' + String(navigator.webdriver) +
+              ' plugins=' + navigator.plugins.length +
+              ' languages=' + navigator.languages.join(',') +
+              ' cores=' + navigator.hardwareConcurrency +
+              ' chrome=' + Boolean(window.chrome && window.chrome.runtime) + '</p>';
+          }, 600);
+        </script></body></html>`;
+      let requests = 0;
+      let userAgent: string | undefined;
+      const server = createServer((request, response) => {
+        requests++;
+        userAgent = request.headers['user-agent'];
+        response.setHeader('content-type', 'text/html');
+        response.end(shellHtml);
+      });
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Missing test port');
+        SPA_EXTRACTION_OPTIONS.shellTextThreshold = defaultShellThreshold;
+        SPA_EXTRACTION_OPTIONS.navigationSettleMs = defaultNavigationSettleMs;
+        const result = await extractWithSpa(shellHtml, {
+          url: `http://127.0.0.1:${address.port}/article`,
+        });
+        expect(requests).toBeGreaterThan(0);
+        expect(userAgent).toContain('Windows NT 10.0');
+        expect(result.textContent).toContain('Rendered article');
+        expect(result.textContent).toContain('webdriver=undefined');
+        expect(result.textContent).toContain('plugins=3');
+        expect(result.textContent).toContain('languages=en-US,en');
+        expect(result.textContent).toContain('cores=8');
+        expect(result.textContent).toContain('chrome=true');
+        expect(result.textContent.length).toBeGreaterThan(3000);
+        expect(result.sectionPaths).toContain('Rendered article');
+      } finally {
+        SPA_EXTRACTION_OPTIONS.shellTextThreshold = 0;
+        SPA_EXTRACTION_OPTIONS.navigationSettleMs = 0;
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    },
+    30000
+  );
 
   browserTest(
     'extracts JavaScript-rendered content successfully',
@@ -149,7 +248,7 @@ describe('SpaExtractor', () => {
       // This test expects an error because the content is insufficient (<500 chars)
       await expect(
         extractWithSpa(malformedSpaHtml, {
-          url: 'https://example.com/broken-spa',
+          url: emptyPageUrl,
         })
       ).rejects.toThrow('SPA extraction produced insufficient content');
     },
@@ -162,7 +261,7 @@ describe('SpaExtractor', () => {
       // This test expects an error because there's no meaningful content
       await expect(
         extractWithSpa(emptySpaHtml, {
-          url: 'https://example.com/empty-spa',
+          url: emptyPageUrl,
         })
       ).rejects.toThrow('SPA extraction produced insufficient content');
     },
@@ -189,7 +288,7 @@ describe('SpaExtractor', () => {
       // This test expects an error because the content is too short (<500 chars)
       await expect(
         extractWithSpa(delayedContentHtml, {
-          url: 'https://example.com/delayed',
+          url: emptyPageUrl,
         })
       ).rejects.toThrow('SPA extraction produced insufficient content');
     },
@@ -229,7 +328,7 @@ describe('SpaExtractor', () => {
       // very little text content remains (<500 chars)
       await expect(
         extractWithSpa(multimediaSpaHtml, {
-          url: 'https://example.com/multimedia-spa',
+          url: emptyPageUrl,
         })
       ).rejects.toThrow('SPA extraction produced insufficient content');
     },
@@ -269,7 +368,7 @@ describe('SpaExtractor', () => {
 
       await expect(
         extractWithSpa(insufficientContentHtml, {
-          url: 'https://example.com/insufficient-content',
+          url: emptyPageUrl,
         })
       ).rejects.toThrow('SPA extraction produced insufficient content');
     },

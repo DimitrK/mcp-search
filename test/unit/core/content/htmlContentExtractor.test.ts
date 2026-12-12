@@ -1,7 +1,34 @@
-import { describe, test, expect } from '@jest/globals';
+import { describe, test, expect, beforeAll, afterAll } from '@jest/globals';
+import { createServer } from 'http';
 import { extractContent } from '../../../../src/core/content/htmlContentExtractor';
 
 describe('HTMLContentExtractor Integration', () => {
+  const browserTest = process.env.MCP_SEARCH_RUN_BROWSER_TESTS === 'true' ? test : test.skip;
+  const errorPageText = 'This article could not be found.';
+  let missingPageRequests = 0;
+  const pageServer = createServer((request, response) => {
+    response.setHeader('content-type', 'text/html');
+    if (request.url === '/missing') {
+      missingPageRequests++;
+      response.statusCode = 404;
+      response.end(`<html><body><main>${(errorPageText + ' ').repeat(25)}</main></body></html>`);
+      return;
+    }
+
+    response.end('<html><body></body></html>');
+  });
+  let emptyPageUrl: string;
+
+  beforeAll(async () => {
+    await new Promise<void>(resolve => pageServer.listen(0, '127.0.0.1', resolve));
+    const address = pageServer.address();
+    if (!address || typeof address === 'string') throw new Error('Missing test port');
+    emptyPageUrl = `http://127.0.0.1:${address.port}/empty`;
+  });
+  afterAll(async () => {
+    await new Promise<void>(resolve => pageServer.close(() => resolve()));
+  });
+
   const goodArticleHTML = `
     <!DOCTYPE html>
     <html lang="en">
@@ -108,7 +135,7 @@ describe('HTMLContentExtractor Integration', () => {
   test('falls back through extraction chain for skeleton pages', async () => {
     const result = await extractContent(
       skeletonPageHTML,
-      'https://example.com/skeleton'
+      emptyPageUrl
     );
 
     expect(result).toBeDefined();
@@ -117,6 +144,16 @@ describe('HTMLContentExtractor Integration', () => {
     expect(result.textContent).toContain('Loading');
     expect(result.textContent).not.toContain('loadDynamicContent');
     expect(result.note).toContain('severely degraded');
+  }, 35000);
+
+  browserTest('falls back to raw extraction when browser navigation returns 404', async () => {
+    const missingPageUrl = new URL('/missing', emptyPageUrl).href;
+    const result = await extractContent(skeletonPageHTML, missingPageUrl);
+
+    expect(missingPageRequests).toBeGreaterThan(0);
+    expect(result.extractionMethod).toBe('raw');
+    expect(result.textContent).toContain('Loading');
+    expect(result.textContent).not.toContain(errorPageText);
   }, 35000);
 
   test('uses readability despite noise when content is substantial', async () => {
@@ -139,7 +176,7 @@ describe('HTMLContentExtractor Integration', () => {
   test('falls back through extraction chain for short content', async () => {
     const result = await extractContent(
       cheerioFallbackHTML,
-      'https://example.com/short'
+      emptyPageUrl
     );
 
     expect(result).toBeDefined();
@@ -183,7 +220,7 @@ describe('HTMLContentExtractor Integration', () => {
   test('handles completely empty or invalid HTML gracefully', async () => {
     const emptyHTML = '<html></html>';
 
-    const result = await extractContent(emptyHTML, 'https://example.com/empty');
+    const result = await extractContent(emptyHTML, emptyPageUrl);
 
     expect(result).toBeDefined();
     // SPA extraction should fail due to insufficient content and fall back to raw
