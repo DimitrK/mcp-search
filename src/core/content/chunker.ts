@@ -468,30 +468,28 @@ class SemanticChunker {
     const sentences = this.smartSentenceSplit(block.text);
     const splitBlocks: ContentBlock[] = [];
     let currentText = '';
-    let currentTokens = 0;
 
     for (const sentence of sentences) {
-      const sentenceTokens = this.estimateTokens(sentence, block.type);
+      const nextText = (currentText + sentence).trim();
+      const nextTokens = this.estimateTokens(nextText, block.type);
 
-      if (currentTokens + sentenceTokens > maxTokens && currentText) {
+      if (nextTokens > maxTokens && currentText) {
         // Finalize current split
         splitBlocks.push({
           ...block,
-          text: currentText.trim(),
+          text: currentText,
         });
-        currentText = '';
-        currentTokens = 0;
+        currentText = sentence.trim();
+      } else {
+        currentText = nextText;
       }
-
-      currentText += sentence;
-      currentTokens += sentenceTokens;
     }
 
     // Add final split
-    if (currentText.trim()) {
+    if (currentText) {
       splitBlocks.push({
         ...block,
-        text: currentText.trim(),
+        text: currentText,
       });
     }
 
@@ -570,31 +568,28 @@ class SemanticChunker {
     if (sentences.length > 0) {
       const targetChars = targetTokens * this.CHARS_PER_TOKEN;
       let overlapText = '';
-      let currentLength = 0;
 
       // Work backwards from the end, adding complete sentences
       for (let i = sentences.length - 1; i >= 0; i--) {
-        const sentence = sentences[i];
-        const sentenceWithSpace = sentence + (overlapText ? '. ' : '');
-        const newLength = currentLength + sentenceWithSpace.length;
+        const sentence = sentences[i].trim();
+        const candidate = overlapText ? `${sentence} ${overlapText}` : sentence;
 
         // If adding this sentence would exceed target significantly, try word-level
-        if (newLength > targetChars * 1.3) {
+        if (candidate.length > targetChars * 1.3) {
           break;
         }
 
-        overlapText = sentence + (overlapText ? '. ' + overlapText : '');
-        currentLength = newLength;
+        overlapText = candidate;
 
-        const currentTokens = Math.ceil(currentLength / this.CHARS_PER_TOKEN);
+        const currentTokens = this.estimateTokens(overlapText);
         if (currentTokens >= targetTokens) {
-          return overlapText.trim();
+          return overlapText;
         }
       }
 
       // If sentence-based overlap is reasonable, return it
-      if (overlapText.trim()) {
-        return overlapText.trim();
+      if (overlapText) {
+        return overlapText;
       }
     }
 
@@ -663,8 +658,8 @@ class SemanticChunker {
       return placeholder;
     });
 
-    // Split on sentence endings followed by whitespace and capital letter
-    const sentences = tempText.split(/[.!?]+(?=\s+[A-Z])/);
+    // Split after the terminator, leaving the following whitespace with the next sentence.
+    const sentences = tempText.split(/(?<=[.!?])(?=\s+[A-Z])/);
 
     // Restore abbreviations
     return sentences
@@ -673,9 +668,9 @@ class SemanticChunker {
         while (restored.includes(placeholder) && abbreviationMap.length > 0) {
           restored = restored.replace(placeholder, abbreviationMap.shift()!);
         }
-        return restored.trim();
+        return restored;
       })
-      .filter(s => s.length > 0);
+      .filter(sentence => sentence.trim().length > 0);
   }
 
   /**

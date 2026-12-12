@@ -1397,6 +1397,53 @@ After blockquote content.`,
   });
 
   describe('sentence splitting', () => {
+    test('preserves terminators and spacing when storing consecutive sentences', () => {
+      const markdownContent = 'Ready? Go! Stop. More to read.';
+      const extraction = { ...mockExtractionResult, markdownContent, semanticInfo: undefined };
+
+      const groupedChunks = semanticChunker.chunk(extraction, { maxTokens: 4, overlapPercentage: 0 });
+      expect(groupedChunks.map(chunk => chunk.text)).toEqual(['Ready? Go! Stop.', 'More to read.']);
+      expect(groupedChunks.map(chunk => chunk.text).join(' ')).toBe(markdownContent);
+
+      const separateChunks = semanticChunker.chunk(extraction, {
+        maxTokens: 2,
+        overlapPercentage: 0,
+      });
+      expect(separateChunks.map(chunk => chunk.text)).toEqual([
+        'Ready?',
+        'Go!',
+        'Stop.',
+        'More to read.',
+      ]);
+    });
+
+    test('keeps a run of terminators attached to its sentence', () => {
+      const extraction = {
+        ...mockExtractionResult,
+        markdownContent: 'What?! Yes.',
+        semanticInfo: undefined,
+      };
+
+      const chunks = semanticChunker.chunk(extraction, { maxTokens: 2, overlapPercentage: 0 });
+
+      expect(chunks.map(chunk => chunk.text)).toEqual(['What?!', 'Yes.']);
+    });
+
+    test('preserves an ellipsis, an abbreviation, and the original spacing', () => {
+      const extraction = {
+        ...mockExtractionResult,
+        markdownContent: 'Dr. King paused...  Then he left. Another sentence follows.',
+        semanticInfo: undefined,
+      };
+
+      const chunks = semanticChunker.chunk(extraction, { maxTokens: 9, overlapPercentage: 0 });
+
+      expect(chunks.map(chunk => chunk.text)).toEqual([
+        'Dr. King paused...  Then he left.',
+        'Another sentence follows.',
+      ]);
+    });
+
     describe('when text contains abbreviations', () => {
       test('should not split on common abbreviations', () => {
         const mockExtractionResult: ExtractionResult = {
@@ -1439,6 +1486,34 @@ This should be a separate sentence after proper abbreviation handling.`,
   });
 
   describe('overlap boundaries', () => {
+    test('keeps mid-sentence overlap free of synthetic punctuation and measures its length', () => {
+      const extraction: ExtractionResult = {
+        markdownContent: '# Run\n\nThe runners took their places. Hold! Keep going\nuntil you reach the last gate.',
+        textContent: 'The runners took their places. Hold! Keep going until you reach the last gate.',
+        sectionPaths: ['Run'],
+        extractionMethod: 'raw',
+        semanticInfo: {
+          headings: [{ level: 1, text: 'Run', position: 0 }],
+          codeBlocks: [],
+          lists: [],
+          wordCount: 15,
+          characterCount: 77,
+        },
+      };
+
+      const chunks = semanticChunker.chunk(extraction, { maxTokens: 16, overlapPercentage: 40 });
+
+      expect(chunks).toHaveLength(2);
+      const [first, second] = chunks;
+      const [, firstBody] = first.text.split('\n\n');
+      const [overlap, , continuation] = second.text.split('\n\n');
+      expect(second.overlapTokens).toBe(4);
+      expect(overlap).toBe('Hold! Keep going');
+      expect(`${firstBody.slice(0, -overlap.length)}${overlap} ${continuation}`).toBe(
+        extraction.textContent
+      );
+    });
+
     describe('when creating overlaps', () => {
       test('should prefer sentence boundaries over word boundaries', () => {
         const mockExtractionResult: ExtractionResult = {
