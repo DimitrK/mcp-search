@@ -27,7 +27,7 @@ export const PLAYWRIGHT_WORKER_POOL = {
 export const EMBEDDING_BATCH_SIZE = 32;
 
 const ERROR_DESCRIPTION =
-  'Tool failures return isError: true with the same {error} JSON object in text content and structuredContent. Error codes: invalid_url, unsupported_scheme, invalid_input, auth_required, forbidden, not_found, rate_limited, http_error, timeout, network_error, extraction_failed, browser_failed, all_queries_failed, internal_error. status and retryAfterMs appear only when supplied. Degraded successes retain note and add warnings: embedding_unavailable or raw_fallback.';
+  'Tool failures return isError: true with the same {error} JSON object in text content and structuredContent. Error codes: invalid_url, unsupported_scheme, blocked_address, invalid_input, auth_required, forbidden, not_found, rate_limited, http_error, timeout, network_error, extraction_failed, browser_failed, all_queries_failed, internal_error. status and retryAfterMs appear only when supplied. Degraded successes retain note and add warnings: embedding_unavailable or raw_fallback.';
 
 export const MCP_TOOL_DESCRIPTIONS = {
   WEB_SEARCH:
@@ -36,4 +36,6 @@ export const MCP_TOOL_DESCRIPTIONS = {
   READ_FROM_PAGE:
     'Extract and retrieve web page content. Two modes: (1) With query - semantic search returns relevant chunks with similarity scores. Use specific terms (e.g., "ZK rollup advantages"), combine 2-4 related queries for best results. Avoid single words. (2) Without query (omit/empty) - returns ALL chunks in document order, no scoring. Supports caching and forceRefresh. Structured metadata is included by default, with title, siteName, byline, publishedAt, modifiedAt, lang, canonicalUrl, wordCount, truncated, and per-field sources for the seven declared fields. Set includeMetadata: false to omit it. Old stored documents return metadata: null. ' +
     ERROR_DESCRIPTION,
+  SCREENSHOT:
+    'Capture a rendered HTTP(S) page as a JPEG image without indexing it. Choose viewport (default), content, or fullPage. Full-page capture stops at 4000 CSS pixels. Width, height, quality and image payload are bounded. Consent overlays are dismissed only by reject or close controls when dismissOverlays is true. Returns text metadata followed by an image block; success has no structuredContent. Private addresses are blocked.',
 } as const;
