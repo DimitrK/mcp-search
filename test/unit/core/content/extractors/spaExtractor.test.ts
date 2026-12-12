@@ -4,6 +4,7 @@ import { createServer } from 'http';
 import {
   extractWithSpa,
   getVisibleHtmlTextLength,
+  SPA_CHROME_STABLE_MAJOR_CEILING,
   SPA_EXTRACTION_OPTIONS,
 } from '../../../../../src/core/content/extractors/spaExtractor';
 
@@ -89,6 +90,18 @@ const emptySpaHtml = `
 `;
 
 describe('SpaExtractor', () => {
+  test('keeps the default UA and client hint majors within the stable ceiling', () => {
+    const uaMajor = SPA_EXTRACTION_OPTIONS.userAgent.match(/Chrome\/(\d+)\./);
+    const hintMajor = SPA_EXTRACTION_OPTIONS.extraHTTPHeaders['sec-ch-ua'].match(
+      /"Chromium";v="(\d+)"/
+    );
+
+    expect(uaMajor).not.toBeNull();
+    expect(hintMajor).not.toBeNull();
+    expect(Number(uaMajor?.[1])).toBe(Number(hintMajor?.[1]));
+    expect(Number(uaMajor?.[1])).toBeLessThanOrEqual(SPA_CHROME_STABLE_MAJOR_CEILING);
+  });
+
   const defaultShellThreshold = SPA_EXTRACTION_OPTIONS.shellTextThreshold;
   const defaultNavigationSettleMs = SPA_EXTRACTION_OPTIONS.navigationSettleMs;
   const emptyPageServer = createServer((_request, response) => {

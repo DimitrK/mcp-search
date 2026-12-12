@@ -27,9 +27,13 @@ const TIMEOUTS = {
 
 // Browser identity and extraction heuristics can be tuned together without
 // changing the extractWithSpa API.
+// The UA must not claim a Chrome major newer than the shipped stable channel:
+// sites fingerprint that mismatch as a bot. Bump this ceiling, UA, and client hints deliberately together.
+export const SPA_CHROME_STABLE_MAJOR_CEILING = 131;
+
 export const SPA_EXTRACTION_OPTIONS = {
   userAgent:
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   locale: 'en-US',
   timezoneId: 'America/New_York',
   viewport: { width: 1920, height: 1080 },
@@ -37,7 +41,7 @@ export const SPA_EXTRACTION_OPTIONS = {
   ignoreHTTPSErrors: true,
   extraHTTPHeaders: {
     'accept-language': 'en-US,en;q=0.9',
-    'sec-ch-ua': '"Chromium";v="148", "Google Chrome";v="148", "Not=A?Brand";v="24"',
+    'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24"',
     'sec-ch-ua-mobile': '?0',
     'sec-ch-ua-platform': '"Windows"',
   },
