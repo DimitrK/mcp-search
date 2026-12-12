@@ -90,6 +90,7 @@ interface SpaBrowserContext {
 }
 
 interface SpaPage {
+  content(): Promise<string>;
   setContent(
     html: string,
     options: { waitUntil: 'domcontentloaded'; timeout: number }
@@ -114,6 +115,7 @@ interface RenderedPageData {
   lang?: string;
   contentLength: number;
   cleanedHtml: string;
+  renderedHtml: string;
 }
 
 function getPlaywrightPackageName(): string {
@@ -170,7 +172,9 @@ async function navigate(page: SpaPage, url: string): Promise<void> {
 }
 
 async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
-  return page.evaluate(
+  // Keep the rendered metadata before the text extractor removes head and scripts.
+  const renderedHtml = await page.content();
+  const extractedData = await page.evaluate(
     (selectors: {
       allNonTextual: string;
       noise: string;
@@ -260,6 +264,7 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
       bodyTextThreshold: SPA_EXTRACTION_OPTIONS.bodyTextThreshold,
     }
   );
+  return { ...extractedData, renderedHtml };
 }
 
 export async function extractWithSpa(
@@ -373,12 +378,14 @@ export async function extractWithSpa(
       try {
         const visibleTextLength = getVisibleHtmlTextLength(html);
         const navigateFirst = visibleTextLength < SPA_EXTRACTION_OPTIONS.shellTextThreshold;
+        let browserSettled = false;
         if (navigateFirst) {
           logger.debug(
             { event: 'spa_navigate_first', visibleTextLength, url: options.url },
             'Navigating to URL for thin HTML shell'
           );
           await navigate(page, options.url);
+          browserSettled = true;
         } else {
           logger.debug(
             { event: 'spa_content_setting' },
@@ -411,6 +418,7 @@ export async function extractWithSpa(
               'waitForFunction timeout'
             );
             logger.debug({ event: 'spa_content_ready' }, 'Dynamic content detected');
+            browserSettled = true;
           } catch (error) {
             logger.debug(
               {
@@ -438,6 +446,7 @@ export async function extractWithSpa(
             'Insufficient content from setContent, trying URL navigation'
           );
           await navigate(page, options.url);
+          browserSettled = true;
           extractedData = await extractRenderedPage(page);
           method = 'navigation';
         }
@@ -473,6 +482,7 @@ export async function extractWithSpa(
           markdownContent,
           semanticInfo,
           extractionMethod: 'browser' as const,
+          browserSettled,
           note: 'Content extracted using browser rendering for JavaScript-heavy page',
         };
       } finally {

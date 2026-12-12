@@ -31,9 +31,16 @@ export async function runSchema(db: DuckDbDatabaseLike): Promise<void> {
          etag TEXT,
          last_modified TEXT,
          last_crawled TIMESTAMP,
-         content_hash TEXT
+         content_hash TEXT,
+         metadata JSON
        );`
     );
+    const metadataColumn = await promisifyAll(
+      conn,
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'documents' AND column_name = 'metadata'`
+    );
+    if (metadataColumn.length === 0)
+      await promisifyRun(conn, `ALTER TABLE documents ADD COLUMN metadata JSON`);
     // Get embedding dimension from meta table, default to 1536 for backward compatibility
     let embeddingDim = 1536;
     try {

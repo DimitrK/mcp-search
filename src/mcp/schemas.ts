@@ -21,6 +21,12 @@ export const SearchInput = z.object({
     .describe(
       'Return minimal result data structure (default: true). It is recommended to leave this option to true.'
     ),
+  includeMetadata: z
+    .boolean()
+    .default(false)
+    .describe(
+      'Attach structured metadata to crawled results when minimal is false (default: false). minimal: true always omits metadata.'
+    ),
   enableSimilaritySearch: z
     .boolean()
     .default(true)
@@ -200,15 +206,25 @@ export const ReadFromPageInput = z.object({
     .describe('Maximum number of relevant content chunks to return per query (1-50, default: 8)'),
   includeMetadata: z
     .boolean()
-    .default(false)
+    .default(true)
     .describe(
-      'Include additional metadata like section paths and content statistics (default: false)'
+      'Include structured page metadata and per-field sources (default: true). Set false to omit metadata.'
     ),
 });
 
 export const ReadFromPageOutput = z.object({
   url: z.string().url().describe('The URL that was processed'),
-  title: z.string().optional().describe('Title of the web page if available'),
+  title: z
+    .string()
+    .nullable()
+    .describe('Title of the web page, equal to metadata.title when metadata is present'),
+  metadata: z
+    .unknown()
+    .nullable()
+    .optional()
+    .describe(
+      'Structured page metadata, or null for old documents; omitted only when includeMetadata is false'
+    ),
   lastCrawled: z
     .string()
     .describe('ISO timestamp when the page was last successfully crawled and processed'),

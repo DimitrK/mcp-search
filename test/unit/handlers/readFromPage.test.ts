@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeAll } from '@jest/globals';
 import { handleReadFromPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
+import { extractContent } from '../../../src/core/content/htmlContentExtractor';
 
 // Mock all external dependencies for unit testing
 jest.mock('../../../src/core/content/httpContentFetcher', () => ({
@@ -95,6 +96,41 @@ describe('Read From Page Handler', () => {
     process.env.EMBEDDING_SERVER_API_KEY = 'test-key';
     process.env.EMBEDDING_MODEL_NAME = 'test-model';
     process.env.SIMILARITY_THRESHOLD = '0.7';
+  });
+
+  test('8 browser rendered document supplies runtime JSON-LD, title and lang', async () => {
+    const mocked = extractContent as jest.MockedFunction<typeof extractContent>;
+    mocked.mockResolvedValueOnce({
+      title: 'Extractor title',
+      textContent: 'long rendered content',
+      markdownContent: 'long rendered content',
+      sectionPaths: [],
+      extractionMethod: 'browser',
+      browserSettled: true,
+      renderedHtml:
+        '<html lang="fr"><head><title>Rendered</title><script type="application/ld+json">{"@type":"NewsArticle","mainEntityOfPage":"https://example.com/","headline":"Runtime headline","datePublished":"2026-03-04"}</script></head><body>Rendered</body></html>',
+    });
+    const response = JSON.parse(
+      (await handleReadFromPage({ url: 'https://example.com' }, mockLogger)).content[0].text
+    );
+    expect(response.title).toBe('Runtime headline');
+    expect(response.metadata.title).toBe('Runtime headline');
+    expect(response.metadata.lang).toBe('fr');
+    expect(response.metadata.publishedAt).toBe('2026-03-04T00:00:00Z');
+    expect(response.metadata.truncated).toBe(false);
+  });
+
+  test('includeMetadata defaults true and false omits the object', async () => {
+    const included = JSON.parse(
+      (await handleReadFromPage({ url: 'https://example.com' }, mockLogger)).content[0].text
+    );
+    expect(included.metadata).toBeDefined();
+    expect(included.title).toBe(included.metadata.title);
+    const omitted = JSON.parse(
+      (await handleReadFromPage({ url: 'https://example.com', includeMetadata: false }, mockLogger))
+        .content[0].text
+    );
+    expect(omitted).not.toHaveProperty('metadata');
   });
 
   test('should parse valid readFromPage input and return structured response', async () => {

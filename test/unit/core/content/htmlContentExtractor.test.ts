@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll } from '@jest/globals';
 import { createServer } from 'http';
 import { extractContent } from '../../../../src/core/content/htmlContentExtractor';
+import { extractMetadata } from '../../../../src/core/content/metadata';
 
 describe('HTMLContentExtractor Integration', () => {
   const browserTest = process.env.MCP_SEARCH_RUN_BROWSER_TESTS === 'true' ? test : test.skip;
@@ -12,6 +13,27 @@ describe('HTMLContentExtractor Integration', () => {
       missingPageRequests++;
       response.statusCode = 404;
       response.end(`<html><body><main>${(errorPageText + ' ').repeat(25)}</main></body></html>`);
+      return;
+    }
+    if (request.url === '/rendered') {
+      response.end(`
+        <html lang="en"><head><title>Rendered Article</title></head><body>
+          <main>Loading...</main>
+          <script>
+            document.querySelector('main').textContent =
+              'This article text was populated by JavaScript. '.repeat(30);
+            const metadata = document.createElement('script');
+            metadata.type = 'application/ld+json';
+            metadata.textContent = JSON.stringify({
+              '@type': 'NewsArticle',
+              headline: 'Rendered Article',
+              author: { name: 'Rendered Author' },
+              datePublished: '2024-06-01T10:00:00Z',
+            });
+            document.head.append(metadata);
+          </script>
+        </body></html>
+      `);
       return;
     }
 
@@ -154,6 +176,25 @@ describe('HTMLContentExtractor Integration', () => {
     expect(result.extractionMethod).toBe('raw');
     expect(result.textContent).toContain('Loading');
     expect(result.textContent).not.toContain(errorPageText);
+  }, 35000);
+
+  browserTest('harvests metadata populated by JavaScript during browser navigation', async () => {
+    const url = new URL('/rendered', emptyPageUrl).href;
+    const result = await extractContent(skeletonPageHTML, url);
+    const metadata = extractMetadata(result.renderedHtml ?? skeletonPageHTML, {
+      url,
+      extraction: result,
+    });
+
+    expect(result.extractionMethod).toBe('browser');
+    expect(result.textContent).toContain('This article text was populated by JavaScript.');
+    expect(metadata).toMatchObject({
+      title: 'Rendered Article',
+      byline: 'Rendered Author',
+      publishedAt: '2024-06-01T10:00:00Z',
+      truncated: false,
+      sources: { title: 'json-ld', byline: 'json-ld', publishedAt: 'json-ld' },
+    });
   }, 35000);
 
   test('uses readability despite noise when content is substantial', async () => {

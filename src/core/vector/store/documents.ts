@@ -2,6 +2,7 @@ import { promisifyRunParams, promisifyAll } from './connection';
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
 import { getPool } from './pool';
+import type { PageMetadata } from '../../content/metadata';
 
 export interface DocumentRow {
   url: string;
@@ -10,6 +11,18 @@ export interface DocumentRow {
   last_modified?: string;
   last_crawled?: string; // ISO string
   content_hash?: string;
+  metadata?: PageMetadata | null;
+}
+
+function parseMetadata(value: unknown): PageMetadata | null {
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value) as PageMetadata;
+    } catch {
+      return null;
+    }
+  }
+  return value && typeof value === 'object' ? (value as PageMetadata) : null;
 }
 
 export async function upsertDocument(
@@ -22,8 +35,8 @@ export async function upsertDocument(
     pool.withConnection(async conn => {
       await promisifyRunParams(
         conn,
-        `INSERT OR REPLACE INTO documents(url, title, etag, last_modified, last_crawled, content_hash)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO documents(url, title, etag, last_modified, last_crawled, content_hash, metadata)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [
           doc.url,
           doc.title ?? null,
@@ -31,6 +44,7 @@ export async function upsertDocument(
           doc.last_modified ?? null,
           doc.last_crawled ?? null,
           doc.content_hash ?? null,
+          doc.metadata ? JSON.stringify(doc.metadata) : null,
         ]
       );
     })
@@ -44,7 +58,7 @@ export async function getDocument(
   return await pool.withConnection(async conn => {
     const rows = await promisifyAll<unknown>(
       conn,
-      `SELECT url, title, etag, last_modified, last_crawled, content_hash FROM documents WHERE url = ?`,
+      `SELECT url, title, etag, last_modified, last_crawled, content_hash, metadata FROM documents WHERE url = ?`,
       [url]
     );
     if (!rows || rows.length === 0) return null;
@@ -57,6 +71,7 @@ export async function getDocument(
         last_modified: row[3] as string | undefined,
         last_crawled: row[4] as string | undefined,
         content_hash: row[5] as string | undefined,
+        metadata: parseMetadata(row[6]),
       };
     } else {
       const o = row as Record<string, unknown>;
@@ -67,6 +82,7 @@ export async function getDocument(
         last_modified: o.last_modified as string | undefined,
         last_crawled: o.last_crawled as string | undefined,
         content_hash: o.content_hash as string | undefined,
+        metadata: parseMetadata(o.metadata),
       };
     }
   });

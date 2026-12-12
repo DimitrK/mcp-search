@@ -2,6 +2,7 @@ import type pino from 'pino';
 import { ReadFromPageInput, ReadFromPageOutputType, RelevantChunkType } from '../mcp/schemas';
 import { FetchOptions, FetchResult, fetchUrl } from '../core/content/httpContentFetcher';
 import { extractContent } from '../core/content/htmlContentExtractor';
+import { extractMetadata } from '../core/content/metadata';
 import { semanticChunker } from '../core/content/chunker';
 import { upsertDocument, getDocument, DocumentRow } from '../core/vector/store/documents';
 import { similaritySearch, getAllChunksByUrl } from '../core/vector/store/chunks';
@@ -115,6 +116,10 @@ export async function handleReadFromPage(
           childLogger.debug({ contentLength: fetchResult.bodyText.length }, 'Extracting content');
           return await extractContent(fetchResult.bodyText, normalizedUrl);
         });
+        const metadata = extractMetadata(extractionResult.renderedHtml ?? fetchResult.bodyText, {
+          url: normalizedUrl,
+          extraction: extractionResult,
+        });
 
         await context?.sendProgress(40, 100, 'Chunking content...');
         const chunks = await withTiming(childLogger, 'content.chunk', async () => {
@@ -151,7 +156,8 @@ export async function handleReadFromPage(
             await upsertDocument(
               {
                 url: normalizedUrl,
-                title: extractionResult.title || undefined,
+                title: metadata.title ?? undefined,
+                metadata,
                 etag: fetchResult.etag,
                 last_modified: fetchResult.lastModified,
                 last_crawled: new Date().toISOString(),
@@ -167,7 +173,8 @@ export async function handleReadFromPage(
             await upsertDocument(
               {
                 url: normalizedUrl,
-                title: extractionResult.title || undefined,
+                title: metadata.title ?? undefined,
+                metadata,
                 etag: fetchResult.etag,
                 last_crawled: new Date().toISOString(),
                 content_hash: sha256Hex(extractionResult.textContent), // Real content hash per spec
@@ -191,7 +198,8 @@ export async function handleReadFromPage(
             await upsertDocument(
               {
                 url: normalizedUrl,
-                title: extractionResult.title || undefined,
+                title: metadata.title ?? undefined,
+                metadata,
                 etag: fetchResult.etag,
                 last_crawled: new Date().toISOString(),
                 content_hash: sha256Hex(extractionResult.textContent), // Real content hash per spec
@@ -210,7 +218,8 @@ export async function handleReadFromPage(
         const contentHash = sha256Hex(extractionResult.textContent);
         documentMetadata = {
           url: normalizedUrl,
-          title: extractionResult.title || undefined,
+          title: metadata.title ?? undefined,
+          metadata,
           etag: fetchResult.etag,
           last_modified: fetchResult.lastModified,
           last_crawled: new Date().toISOString(),
@@ -399,7 +408,10 @@ export async function handleReadFromPage(
 
     const response: ReadFromPageOutputType = {
       url: input.url,
-      title: documentMetadata.title,
+      title: documentMetadata.metadata
+        ? documentMetadata.metadata.title
+        : documentMetadata.title ?? null,
+      ...(input.includeMetadata && { metadata: documentMetadata.metadata ?? null }),
       lastCrawled: documentMetadata.last_crawled || new Date().toISOString(),
       queries: queryResults,
       note,

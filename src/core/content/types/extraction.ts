@@ -10,6 +10,8 @@ export interface ExtractionResult {
   byline?: string;
   lang?: string;
   extractionMethod: 'readability' | 'cheerio' | 'browser' | 'raw';
+  renderedHtml?: string;
+  browserSettled?: boolean;
   note?: string;
 }
 

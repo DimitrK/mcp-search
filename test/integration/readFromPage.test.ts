@@ -213,7 +213,7 @@ describe('readFromPage Integration', () => {
       });
 
       // Title extraction result varies by extractor method - cheerio often returns undefined
-      expect(typeof parsedContent.title === 'string' || parsedContent.title === undefined).toBe(
+      expect(typeof parsedContent.title === 'string' || parsedContent.title === null).toBe(
         true
       );
 
