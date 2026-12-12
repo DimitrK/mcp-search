@@ -3,6 +3,7 @@ import { parseRetryAfter } from '../../content/retryAfter';
 import { request } from 'undici';
 import type pino from 'pino';
 import { z } from 'zod';
+import { urlString } from '../../../utils/urlString';
 import {
   BatchedSearchProvider,
   boundedResultsPerQuery,
@@ -12,19 +13,21 @@ import {
 } from '../searchProvider';
 
 const TAVILY_API_URL = 'https://api.tavily.com/search';
-const TavilyResponseTimeSchema = z.preprocess(
-  value => (typeof value === 'string' ? Number(value) : value),
-  z.number()
-);
+const TavilyResponseTimeSchema = z.preprocess(value => {
+  // Overflow serialized as null with Zod 3, while an explicit null failed validation.
+  if (value === null) return undefined;
+  const seconds = typeof value === 'string' ? Number(value) : value;
+  return seconds === Infinity || seconds === -Infinity ? null : seconds;
+}, z.number().nullable());
 
 const TavilyResultSchema = z
   .object({
     title: z.string().optional(),
-    url: z.string().url().optional(),
+    url: urlString().optional(),
     content: z.string().optional(),
     score: z.number().optional(),
     raw_content: z.string().nullable().optional(),
-    favicon: z.string().url().optional(),
+    favicon: urlString().optional(),
     published_date: z.string().optional(),
   })
   .passthrough();

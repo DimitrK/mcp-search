@@ -27,6 +27,17 @@ describe('Environment Configuration', () => {
     expect(() => validateEnvironment()).not.toThrow();
   });
 
+  test('preserves whitespace in accepted embedding URLs', () => {
+    const url = ' https://test.embed\tding.server/ ';
+    process.env.EMBEDDING_SERVER_URL = url;
+    expect(getEnvironment().EMBEDDING_SERVER_URL).toBe(url);
+  });
+
+  test('rejects embedding URLs prefixed with a non-breaking space', () => {
+    process.env.EMBEDDING_SERVER_URL = '\u00a0https://test.embedding.server';
+    expect(() => getEnvironment()).toThrow('Valid embedding server URL is required');
+  });
+
   test('should use default values for optional variables', () => {
     const env = getEnvironment();
 

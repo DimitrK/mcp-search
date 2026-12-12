@@ -103,6 +103,28 @@ describe('TavilySearchProvider', () => {
     });
   });
 
+  test('preserves URL text and serializes overflowing response time as null', async () => {
+    const item = {
+      title: 'Result',
+      url: ' https://example.com/pa\tge ',
+      favicon: 'https://example.com/icon.png\n',
+    };
+    mockedRequest.mockResolvedValue({
+      statusCode: 200,
+      body: { json: async () => ({ results: [item], response_time: '1e309' }) },
+    });
+
+    const provider = new TavilySearchProvider('tavily-key', 2);
+    const response = await provider.search('overflow');
+
+    expect(response.queries[0].error).toBeUndefined();
+    expect(response.queries[0].result).toMatchObject({
+      items: [{ link: item.url, favicon: item.favicon, raw: item }],
+      responseTime: null,
+      raw: { results: [item], response_time: null },
+    });
+  });
+
   test('filters incomplete Tavily results and uses safe fallback fields', async () => {
     mockedRequest.mockResolvedValue({
       statusCode: 200,

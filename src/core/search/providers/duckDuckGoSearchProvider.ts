@@ -3,6 +3,7 @@ import { parseRetryAfter } from '../../content/retryAfter';
 import { request } from 'undici';
 import type pino from 'pino';
 import { z } from 'zod';
+import { urlString } from '../../../utils/urlString';
 import {
   BatchedSearchProvider,
   boundedResultsPerQuery,
@@ -21,7 +22,7 @@ const DuckDuckGoTopicSchema: z.ZodType<{
 }> = z.lazy(() =>
   z
     .object({
-      FirstURL: z.string().url().optional(),
+      FirstURL: urlString().optional(),
       Text: z.string().optional(),
       Result: z.string().optional(),
       Topics: z.array(DuckDuckGoTopicSchema).optional(),
@@ -31,7 +32,7 @@ const DuckDuckGoTopicSchema: z.ZodType<{
 
 const DuckDuckGoResponseSchema = z
   .object({
-    AbstractURL: z.string().url().optional(),
+    AbstractURL: urlString().optional(),
     AbstractText: z.string().optional(),
     Heading: z.string().optional(),
     Results: z.array(DuckDuckGoTopicSchema).optional(),
