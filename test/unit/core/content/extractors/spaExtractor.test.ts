@@ -1,4 +1,5 @@
 import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
+import { BrowserFailureError } from '../../../../../src/core/errors';
 import { existsSync } from 'fs';
 import { createServer } from 'http';
 import {
@@ -393,7 +394,7 @@ describe('SpaExtractor', () => {
           extractWithSpa(jsGeneratedContent, {
             url: 'https://example.com/unavailable-test',
           })
-        ).rejects.toThrow(/Playwright is required|Executable doesn't exist|playwright install/i);
+        ).rejects.toBeInstanceOf(BrowserFailureError);
       } finally {
         if (previousBrowsersPath === undefined) {
           delete process.env.PLAYWRIGHT_BROWSERS_PATH;

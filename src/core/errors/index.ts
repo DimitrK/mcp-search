@@ -1,9 +1,26 @@
-import { DatabaseError, EmbeddingError, ExtractionError, NetworkError, TimeoutError } from '../../mcp/errors';
+import {
+  DatabaseError,
+  EmbeddingError,
+  ExtractionError,
+  NetworkError,
+  TimeoutError,
+} from '../../mcp/errors';
 
 export const toolErrorCodes = [
-  'invalid_url', 'unsupported_scheme', 'invalid_input', 'auth_required', 'forbidden',
-  'not_found', 'rate_limited', 'http_error', 'timeout', 'network_error',
-  'extraction_failed', 'browser_failed', 'all_queries_failed', 'internal_error',
+  'invalid_url',
+  'unsupported_scheme',
+  'invalid_input',
+  'auth_required',
+  'forbidden',
+  'not_found',
+  'rate_limited',
+  'http_error',
+  'timeout',
+  'network_error',
+  'extraction_failed',
+  'browser_failed',
+  'all_queries_failed',
+  'internal_error',
 ] as const;
 export type ToolErrorCode = (typeof toolErrorCodes)[number];
 export const warningCodes = ['embedding_unavailable', 'raw_fallback'] as const;
@@ -28,7 +45,11 @@ export interface ToolResult {
 }
 
 export class HttpStatusError extends Error {
-  constructor(public readonly status: number, public readonly authMarker = false, public readonly retryAfterMs?: number) {
+  constructor(
+    public readonly status: number,
+    public readonly authMarker = false,
+    public readonly retryAfterMs?: number
+  ) {
     super(`HTTP ${status}`);
     this.name = 'HttpStatusError';
   }
@@ -63,8 +84,43 @@ const messages: Record<ToolErrorCode, string> = {
   internal_error: 'The tool could not complete the request.',
 };
 
+const timeoutCodes = new Set([
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+const networkCodes = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ECONNABORTED',
+  'UND_ERR_SOCKET',
+  'CERT_HAS_EXPIRED',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+]);
+
+function transportCode(cause: unknown): string | undefined {
+  if (!cause || typeof cause !== 'object') return undefined;
+  const candidate = cause as { code?: unknown; cause?: unknown };
+  if (typeof candidate.code === 'string') return candidate.code;
+  return candidate.cause && candidate.cause !== cause ? transportCode(candidate.cause) : undefined;
+}
+
 export function toToolError(cause: unknown, ctx: ToolErrorContext = {}): ToolError {
-  const status = ctx.status ?? (cause instanceof HttpStatusError ? cause.status : undefined);
+  const status =
+    ctx.status ??
+    (cause instanceof HttpStatusError
+      ? cause.status
+      : cause instanceof NetworkError
+        ? cause.statusCode
+        : undefined);
   const authMarker = ctx.authMarker ?? (cause instanceof HttpStatusError && cause.authMarker);
   let code: ToolErrorCode = ctx.code ?? 'internal_error';
   if (!ctx.code) {
@@ -78,11 +134,13 @@ export function toToolError(cause: unknown, ctx: ToolErrorContext = {}): ToolErr
     else if (cause instanceof BrowserFailureError) code = 'browser_failed';
     else if (cause instanceof ExtractionError) code = 'extraction_failed';
     else if (cause instanceof NetworkError) code = 'network_error';
-    else if (cause instanceof DatabaseError || cause instanceof EmbeddingError) code = 'internal_error';
-    else if (cause instanceof Error && (cause as NodeJS.ErrnoException).code &&
-      ['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'CERT_HAS_EXPIRED'].includes((cause as NodeJS.ErrnoException).code!)) code = 'network_error';
+    else if (cause instanceof DatabaseError || cause instanceof EmbeddingError)
+      code = 'internal_error';
+    else if (timeoutCodes.has(transportCode(cause) ?? '')) code = 'timeout';
+    else if (networkCodes.has(transportCode(cause) ?? '')) code = 'network_error';
   }
-  const retryAfterMs = ctx.retryAfterMs ?? (cause instanceof HttpStatusError ? cause.retryAfterMs : undefined);
+  const retryAfterMs =
+    ctx.retryAfterMs ?? (cause instanceof HttpStatusError ? cause.retryAfterMs : undefined);
   return {
     code,
     message: messages[code],
@@ -91,7 +149,11 @@ export function toToolError(cause: unknown, ctx: ToolErrorContext = {}): ToolErr
   };
 }
 
-export function toolErrorResult(cause: unknown, ctx: ToolErrorContext = {}, queries?: unknown[]): ToolResult {
+export function toolErrorResult(
+  cause: unknown,
+  ctx: ToolErrorContext = {},
+  queries?: unknown[]
+): ToolResult {
   const payload = { error: toToolError(cause, ctx), ...(queries && { queries }) };
   return {
     isError: true,

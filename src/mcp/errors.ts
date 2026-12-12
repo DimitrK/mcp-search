@@ -7,7 +7,10 @@ export class TimeoutError extends McpError {
 }
 
 export class NetworkError extends McpError {
-  constructor(message: string, statusCode?: number) {
+  constructor(
+    message: string,
+    public readonly statusCode?: number
+  ) {
     const statusInfo = statusCode ? ` (status: ${statusCode})` : '';
     super(ErrorCode.InternalError, `Network error: ${message}${statusInfo}`);
   }
