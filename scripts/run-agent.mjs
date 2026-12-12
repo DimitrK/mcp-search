@@ -51,8 +51,9 @@ async function main() {
 
   // 3. Get the list of available tools from the MCP server
   const { tools } = await mcpClient.listTools();
+  const textTools = tools.filter(tool => tool.name !== 'web.screenshot');
   /** @type {OpenAI.ChatCompletionFunctionTool[]} */
-  const openAITools = tools.map(tool => ({
+  const openAITools = textTools.map(tool => ({
     type: 'function',
     function: {
       name: tool.name,
@@ -95,6 +96,9 @@ async function main() {
         throw new Error(`Unsupported tool call type: ${toolCall.type}`);
       }
       const toolName = toolCall.function.name;
+      if (!textTools.some(tool => tool.name === toolName)) {
+        throw new Error(`Unknown text tool: ${toolName}`);
+      }
       const toolArgs = JSON.parse(toolCall.function.arguments);
 
       console.log(`📞 Calling tool: ${toolName} with args:`, toolArgs);
@@ -117,10 +121,12 @@ async function main() {
     }
 
     // 8. Send the updated message history (including tool results) back to the LLM
-    console.log('💬 Sending tool results back to LLM for final answer...');
+    console.log('💬 Sending tool results back to LLM...');
     response = await openai.chat.completions.create({
       model: 'local-model',
       messages: messages,
+      tools: openAITools,
+      tool_choice: 'auto',
     });
     responseMessage = response.choices[0].message;
   }

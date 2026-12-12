@@ -44,7 +44,7 @@
     "test:unit": "jest --testPathPattern=unit",
     "test:debug": "node --inspect-brk ./node_modules/.bin/jest",
     "test:performance": "jest --testTimeout=30000 --testPathPattern=performance",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json",
     "clean": "rimraf dist",
     "fetch:once": "node scripts/run-fetch-once.mjs",
     "version:patch": "npm version patch --no-git-tag-version",
