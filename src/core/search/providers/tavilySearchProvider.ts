@@ -13,19 +13,28 @@ import {
 } from '../searchProvider';
 
 const TAVILY_API_URL = 'https://api.tavily.com/search';
-const TavilyResponseTimeSchema = z.preprocess(value => {
-  // Overflow serialized as null with Zod 3, while an explicit null failed validation.
-  if (value === null) return undefined;
-  const seconds = typeof value === 'string' ? Number(value) : value;
-  return seconds === Infinity || seconds === -Infinity ? null : seconds;
+// Both fields map Infinity and -Infinity to null and reject explicit null and NaN.
+// response_time converts strings with Number first, so string infinities also become null.
+// score rejects strings, and "NaN" is invalid for either field.
+const TavilyNumberSchema = z.preprocess((value, ctx) => {
+  if (value === null) {
+    ctx.addIssue({ code: 'invalid_type', expected: 'number', input: value });
+    return z.NEVER;
+  }
+  return value === Infinity || value === -Infinity ? null : value;
 }, z.number().nullable());
+
+const TavilyResponseTimeSchema = z.preprocess(
+  value => (typeof value === 'string' ? Number(value) : value),
+  TavilyNumberSchema
+);
 
 const TavilyResultSchema = z
   .object({
     title: z.string().optional(),
     url: urlString().optional(),
     content: z.string().optional(),
-    score: z.number().optional(),
+    score: TavilyNumberSchema.optional(),
     raw_content: z.string().nullable().optional(),
     favicon: urlString().optional(),
     published_date: z.string().optional(),
