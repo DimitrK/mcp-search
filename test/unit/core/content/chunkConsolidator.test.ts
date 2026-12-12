@@ -82,6 +82,70 @@ describe('ChunkConsolidator', () => {
       expect(result[0].score).toBeCloseTo(0.9, 1); // Weighted average
     });
 
+    test('should count repeated overlapping words in the original comparison order', () => {
+      const left = `Leading ${'RECOMMENDATIONS '.repeat(32)}finish`;
+      const right = `Opening recommendations ${'other '.repeat(12)}recommendations closing`;
+      const chunks = [
+        { id: 'left', text: left, score: 0.9 },
+        { id: 'right', text: right, score: 0.8 },
+      ];
+
+      const forward = consolidateOverlappingChunks(chunks);
+      expect(forward).toHaveLength(1);
+      expect(forward[0].sourceChunkIds).toEqual(['left', 'right']);
+      expect(forward[0].text).toBe(`${left} ${right}`);
+
+      const reverse = consolidateOverlappingChunks([chunks[1], chunks[0]]);
+      expect(reverse.map(chunk => chunk.sourceChunkIds)).toEqual([['left'], ['right']]);
+    });
+
+    test.each([
+      ['two empty chunks', '', ''],
+      ['an empty chunk and a blank chunk', '', ' \t\n '],
+      ['two whitespace-only chunks', ' \t\n ', '\n\t'],
+      ['chunks with only short words and whitespace', '  a \t an ', '  to \n be  '],
+    ])('should keep %s separate', (_description, left, right) => {
+      const chunks = [
+        { id: 'left', text: left, score: 0.9 },
+        { id: 'right', text: right, score: 0.8 },
+      ];
+
+      expect(consolidateOverlappingChunks(chunks)).toEqual([
+        { ...chunks[0], sourceChunkIds: ['left'] },
+        { ...chunks[1], sourceChunkIds: ['right'] },
+      ]);
+    });
+
+    test('should preserve character overlap with a whitespace-only chunk', () => {
+      const blank = ' '.repeat(30);
+      const result = consolidateOverlappingChunks([
+        { id: 'left', text: blank, score: 0.9 },
+        { id: 'right', text: `${blank}Content after the whitespace.`, score: 0.8 },
+      ]);
+
+      expect(result).toHaveLength(1);
+      expect(result[0].sourceChunkIds).toEqual(['left', 'right']);
+      expect(result[0].text).toBe('Content after the whitespace.');
+    });
+
+    test.each([
+      [339, [['left', 'right']]],
+      [340, [['left'], ['right']]],
+    ])(
+      'should measure partial word overlap at exactly 34 characters against %i characters',
+      (shorterLength, expectedSources) => {
+        // The three shared words total 34 characters with spaces. Merging requires over 10%.
+        const left = 'Start ALGORITHMS transformers\t embeddings Finish'.padEnd(341);
+        const right = 'Origin embeddings Transformers algorithms End'.padEnd(shorterLength);
+        const result = consolidateOverlappingChunks([
+          { id: 'left', text: left, score: 0.9 },
+          { id: 'right', text: right, score: 0.8 },
+        ]);
+
+        expect(result.map(chunk => chunk.sourceChunkIds)).toEqual(expectedSources);
+      }
+    );
+
     test('should group chunks by section path before consolidation', () => {
       const chunks: ConsolidatableChunk[] = [
         {
