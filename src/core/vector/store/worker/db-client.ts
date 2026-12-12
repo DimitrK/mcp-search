@@ -1,17 +1,18 @@
 import { Worker } from 'worker_threads';
 import { spawn, ChildProcess } from 'child_process';
+import { once } from 'node:events';
 import { getDatabasePath, getEnvironment } from '../../../../config/environment';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { existsSync } from 'fs';
 import { logger } from '../../../../utils/logger';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+const workerDirectory = dirname(fileURLToPath(import.meta.url));
 
 let worker: Worker | ChildProcess | null;
 let isInitialized = false;
 let initPromise: Promise<boolean> | null = null;
+let retiringWorker: Promise<void> | undefined;
 type WorkerMessage = {
   id: number | null | undefined;
   type: string;
@@ -44,7 +45,7 @@ function resolveWorkerPath() {
   }
 
   // The worker file should be in the same directory as this file
-  const workerJs = join(__dirname, 'db-worker.js');
+  const workerJs = join(workerDirectory, 'db-worker.js');
   logger.debug(`Checking same directory: ${workerJs}`);
   if (existsSync(workerJs)) {
     logger.info(`Worker path resolved from same directory: ${workerJs}`);
@@ -52,7 +53,7 @@ function resolveWorkerPath() {
   }
 
   // Fallback: check in the dist subdirectory structure
-  const distJs = join(__dirname, 'core', 'vector', 'store', 'worker', 'db-worker.js');
+  const distJs = join(workerDirectory, 'core', 'vector', 'store', 'worker', 'db-worker.js');
   logger.debug(`Checking dist subdirectory: ${distJs}`);
   if (existsSync(distJs)) {
     logger.info(`Worker path resolved from dist subdirectory: ${distJs}`);
@@ -99,7 +100,7 @@ function resolveWorkerPath() {
   logger.error(`Worker path not found. Searched paths: ${searchedPaths.join(', ')}`);
   throw new Error(
     `Worker path not found. Searched in: ${workerJs}, ${distJs}, ${mainModuleWorkerPath || 'N/A'}, ${sourceJs || 'N/A'}. ` +
-      `Current working directory: ${process.cwd()}. __dirname: ${__dirname}. ` +
+      `Current working directory: ${process.cwd()}. Worker directory: ${workerDirectory}. ` +
       `Set VECTOR_DB_WORKER_PATH environment variable to specify the correct path.`
   );
 }
@@ -263,6 +264,7 @@ function sendToWorker(
 }
 
 async function getInitializedWorker(): Promise<Worker | ChildProcess> {
+  if (retiringWorker) await retiringWorker;
   if (!allowRestart && !worker) throw new Error('DB worker not available');
   await ensureInitialized();
   if (!worker) throw new Error('DB worker not available');
@@ -276,11 +278,13 @@ async function postMessage(type: string, sql?: string, params?: unknown[]): Prom
 export async function connectToWorker(): Promise<{
   dbRun: typeof dbRun;
   dbAll: typeof dbAll;
+  retire: () => Promise<void>;
 }> {
   const session = await getInitializedWorker();
   return {
     dbRun: (sql, params) => sendToWorker(session, 'run', sql, params) as Promise<void>,
     dbAll: (sql, params) => sendToWorker(session, 'all', sql, params) as Promise<unknown[]>,
+    retire: () => retireWorker(session),
   };
 }
 
@@ -289,7 +293,29 @@ export const dbRun = (sql: string, params?: unknown[]): Promise<void> =>
 export const dbAll = (sql: string, params?: unknown[]): Promise<unknown[]> =>
   postMessage('all', sql, params) as Promise<unknown[]>;
 
+async function retireWorker(session: Worker | ChildProcess): Promise<void> {
+  if (worker !== session) return;
+
+  // Invalidate the session immediately and wait for it to release the database file.
+  worker = null;
+  isInitialized = false;
+  initPromise = null;
+  rejectAllInflightOperations();
+  retiringWorker = (async () => {
+    if (session instanceof Worker) {
+      await session.terminate();
+    } else if (session.exitCode === null && session.signalCode === null) {
+      const exited = once(session, 'exit');
+      session.kill('SIGKILL');
+      await exited;
+    }
+  })();
+  await retiringWorker;
+  retiringWorker = undefined;
+}
+
 export async function closeDb() {
+  if (retiringWorker) await retiringWorker;
   const session = worker;
   if (!session) return;
 

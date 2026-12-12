@@ -72,7 +72,7 @@ export class WorkerDuckDbPool {
   private readonly conn: WorkerConnShape;
   private readonly acquireTimeoutMs: number;
   private readonly ops: DbOps;
-  private readonly connectForTransaction: () => Promise<QueryOps>;
+  private readonly connectForTransaction: typeof connectToWorker;
   private connectionAvailable = Promise.resolve();
   private releaseConnection?: () => void;
   private log = logger;
@@ -92,7 +92,9 @@ export class WorkerDuckDbPool {
       ...overrides,
     };
     this.connectForTransaction =
-      overrides?.dbRun || overrides?.dbAll ? async () => this.ops : connectToWorker;
+      overrides?.dbRun || overrides?.dbAll
+        ? async () => ({ ...this.ops, retire: this.ops.closeDb })
+        : connectToWorker;
     if (opts?.correlationId) this.log = createChildLogger(opts.correlationId);
     this.log.info({ acquireTimeoutMs: this.acquireTimeoutMs }, 'WorkerDuckDbPool created');
     this.conn = makeFakeConnection(this.ops, this.log, this.acquireTimeoutMs);
@@ -132,8 +134,7 @@ export class WorkerDuckDbPool {
     return await this.withConnection(async () => {
       const ops = await this.connectForTransaction();
       const conn = makeFakeConnection(ops, this.log, this.acquireTimeoutMs);
-      // Wait for the worker to acknowledge transaction boundaries. In particular, a
-      // timed-out statement must finish and roll back before the next lease begins.
+      // Wait for commit acknowledgement before releasing the lease.
       const transaction = makeFakeConnection(ops, this.log);
       await this.runSql(transaction, 'BEGIN');
       try {
@@ -141,7 +142,15 @@ export class WorkerDuckDbPool {
         await this.runSql(transaction, 'COMMIT');
         return result;
       } catch (e) {
-        await this.runSql(transaction, 'ROLLBACK').catch(() => undefined);
+        try {
+          // A timed-out statement may still be running. Reuse requires an acknowledged rollback.
+          await this.runSql(conn, 'ROLLBACK');
+        } catch (error) {
+          this.log.warn({ error }, 'Worker rollback could not be confirmed, retiring session');
+          await ops.retire().catch(error => {
+            this.log.error({ error }, 'Worker session retirement failed');
+          });
+        }
         throw e;
       }
     });

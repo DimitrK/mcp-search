@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import { DuckDBInstance } from '@duckdb/node-api';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { clearEnvironmentCache } from '../../src/config/environment';
 import type { ContentChunk } from '../../src/core/content/chunker';
 import type { EmbeddingProvider } from '../../src/core/vector/embeddingProvider';
 import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
 import { getAllChunksByUrl, getDocument } from '../../src/core/vector/store';
 import * as connection from '../../src/core/vector/store/connection';
 import { closeGlobalPool } from '../../src/core/vector/store/pool';
+import * as worker from '../../src/core/vector/store/worker/db-client';
 import { EmbeddingError } from '../../src/mcp/errors';
 import { stableChunkId } from '../../src/utils/contentHash';
 
@@ -191,4 +196,114 @@ describe('Chunk reconciliation', () => {
       'Final paragraph.',
     ]);
   });
+});
+
+describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => {
+  let directory: string;
+  const service = new EmbeddingIntegrationService({
+    embed: async texts => texts.map(() => [0.1, 0.2, 0.3]),
+    getModelName: () => 'worker-reconciliation-test',
+    getDimension: () => 3,
+    close: async () => {},
+  });
+
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), 'mcp-reconciliation-'));
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      DATA_DIR: directory,
+      VECTOR_DB_MODE: mode,
+      VECTOR_DB_RESTART_ON_CRASH: 'true',
+      VECTOR_DB_WORKER_PATH: resolve('src/core/vector/store/worker/db-worker.js'),
+      REQUEST_TIMEOUT_MS: '2000',
+      SKIP_VSS_INSTALL: '1',
+    });
+    clearEnvironmentCache();
+  });
+
+  afterEach(async () => {
+    await closeGlobalPool();
+    jest.restoreAllMocks();
+    clearEnvironmentCache();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  test('replaces the old index and rolls back a failed later batch on the real worker', async () => {
+    await service.storeWithEmbeddings(url, makeChunks(url, 'Original.'), {
+      document: { title: 'Original' },
+    });
+    const texts = Array.from({ length: 101 }, (_, index) => `Indexed paragraph ${index}.`);
+    await service.storeWithEmbeddings(url, makeChunks(url, ...texts), {
+      document: { title: 'Indexed', etag: '"indexed"' },
+    });
+    expect((await getAllChunksByUrl(url)).map(chunk => chunk.text)).toEqual(texts);
+    const indexed = await getDocument(url);
+    expect(indexed).toMatchObject({ title: 'Indexed', etag: '"indexed"' });
+
+    const badChunks = makeChunks(url, ...texts.map(text => `Replacement for ${text}`));
+    badChunks[100].tokens = Number.NaN;
+    await expect(
+      service.storeWithEmbeddings(url, badChunks, {
+        document: { title: 'Rejected' },
+      })
+    ).rejects.toThrow(/out of range|NOT NULL constraint failed: chunks\.tokens/i);
+    expect(await getDocument(url)).toEqual(indexed);
+    expect((await getAllChunksByUrl(url)).map(chunk => chunk.text)).toEqual(texts);
+  });
+
+  test.each(['rollback rejection', 'rollback timeout'])(
+    'retires the worker after %s and gives the next lease a clean connection',
+    async rollbackFailure => {
+      const connect = jest.spyOn(worker, 'connectToWorker');
+      await service.storeWithEmbeddings(url, makeChunks(url, 'Original.'), {
+        document: { title: 'Original' },
+      });
+      const oldSession = await worker.connectToWorker();
+      const run = connection.promisifyRunParams;
+      const failure = new Error('Injected document write failure');
+      const documentWrite = jest
+        .spyOn(connection, 'promisifyRunParams')
+        .mockImplementation((conn, sql, params) => {
+          if (sql.includes('INTO documents(')) return Promise.reject(failure);
+          return run(conn, sql, params);
+        });
+      let markRollbackAttempted!: () => void;
+      const rollbackAttempted = new Promise<void>(resolve => {
+        markRollbackAttempted = resolve;
+      });
+      connect.mockResolvedValueOnce({
+        ...oldSession,
+        dbRun: async (sql, params) => {
+          if (sql !== 'ROLLBACK') return oldSession.dbRun(sql, params);
+          markRollbackAttempted();
+          if (rollbackFailure === 'rollback rejection')
+            throw new Error('Injected rollback failure');
+          return new Promise<void>(() => {});
+        },
+      });
+
+      const write = service.storeWithEmbeddings(
+        url,
+        makeChunks(url, 'Uncommitted.', 'Also uncommitted.'),
+        {
+          document: { title: 'Uncommitted' },
+        }
+      );
+      const failed = expect(write).rejects.toBe(failure);
+      const nextRead = Promise.race([rollbackAttempted, failed]).then(() => getAllChunksByUrl(url));
+      const [chunks] = await Promise.all([nextRead, failed]);
+      expect(chunks.map(chunk => chunk.text)).toEqual(['Original.']);
+      expect((await getDocument(url))?.title).toBe('Original');
+      await expect(oldSession.dbAll('SELECT 1')).rejects.toThrow('worker terminated');
+
+      documentWrite.mockRestore();
+      await service.storeWithEmbeddings(url, makeChunks(url, 'Next committed index.'), {
+        document: { title: 'Next committed title' },
+      });
+      expect((await getAllChunksByUrl(url)).map(chunk => chunk.text)).toEqual([
+        'Next committed index.',
+      ]);
+      expect((await getDocument(url))?.title).toBe('Next committed title');
+    }
+  );
 });
