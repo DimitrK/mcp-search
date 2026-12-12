@@ -37,7 +37,7 @@ jest.mock('../../../src/core/content/chunker', () => ({
         id: 'test-chunk-1',
         text: 'Test content for embedding',
         tokens: 4,
-        sectionPath: 'Test',
+        sectionPath: ['Test'],
         overlapTokens: 0,
       },
     ]),
@@ -372,6 +372,7 @@ describe('Read From Page Handler', () => {
       expect(result).not.toHaveProperty('isError');
       expect(payload.warnings).toContain('embedding_unavailable');
       expect(payload.note).toContain('Embedding service unavailable');
+      expect(payload.queries[0].results[0].text).toBe('Test content for embedding');
     } finally { spy.mockRestore(); }
   });
 
