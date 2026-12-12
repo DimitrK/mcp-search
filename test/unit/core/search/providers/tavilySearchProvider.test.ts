@@ -1,8 +1,12 @@
-import { describe, expect, jest, test, afterEach } from '@jest/globals';
+import { describe, expect, jest, test, afterEach, beforeEach } from '@jest/globals';
+import pino from 'pino';
 import { request } from 'undici';
+import { clearEnvironmentCache } from '../../../../../src/config/environment';
 import { TavilySearchProvider } from '../../../../../src/core/search/providers/tavilySearchProvider';
+import { handleWebSearch } from '../../../../../src/handlers/webSearch';
 
 jest.mock('undici', () => ({
+  ...jest.requireActual<typeof import('undici')>('undici'),
   request: jest.fn(),
 }));
 
@@ -175,6 +179,98 @@ describe('TavilySearchProvider', () => {
     });
 
     const provider = new TavilySearchProvider('tavily-key', 2);
-    expect((await provider.search('test query')).queries[0].error).toMatchObject({ code: 'auth_required', status: 401 });
+    expect((await provider.search('test query')).queries[0].error).toMatchObject({
+      code: 'auth_required',
+      status: 401,
+    });
+  });
+});
+
+describe('web.search with a Tavily HTTP response', () => {
+  const logger = pino({ level: 'silent' });
+
+  beforeEach(() => {
+    jest.replaceProperty(process.env, 'SEARCH_PROVIDER', 'tavily');
+    clearEnvironmentCache();
+  });
+
+  afterEach(() => {
+    mockedRequest.mockReset();
+    jest.restoreAllMocks();
+    clearEnvironmentCache();
+  });
+
+  test.each([
+    ['1e309', '"1e309"'],
+    ['-1e309', '"-Infinity"'],
+    ['1e309', '1e309'],
+  ])('returns one usable result for score %s and response_time %s', async (score, responseTime) => {
+    const url = ' https://example.com/pa\tge ';
+    const favicon = 'https://example.com/icon.png\n';
+    const item = { title: 'Result', url, favicon, score: null };
+    mockedRequest.mockResolvedValue({
+      statusCode: 200,
+      body: {
+        json: async () => ({
+          results: [{ ...item, score: JSON.parse(score) }],
+          response_time: JSON.parse(responseTime),
+        }),
+      },
+    });
+
+    const response = await handleWebSearch(
+      { query: 'overflow', enableSimilaritySearch: false },
+      logger
+    );
+
+    expect(response).not.toHaveProperty('isError');
+    expect(JSON.parse(response.content[0].text)).toEqual({
+      queries: [
+        {
+          query: 'overflow',
+          result: {
+            provider: 'tavily',
+            items: [
+              {
+                title: item.title,
+                link: url,
+                displayLink: 'example.com',
+                snippet: '',
+                formattedUrl: url,
+                score: null,
+                favicon,
+                raw: item,
+              },
+            ],
+            responseTime: null,
+            raw: { results: [item], response_time: null },
+          },
+        },
+      ],
+    });
+  });
+
+  test.each([
+    [null, 1],
+    ['NaN', 1],
+    [1, null],
+    [1, 'NaN'],
+  ])('rejects score %p and response_time %p', async (score, responseTime) => {
+    mockedRequest.mockResolvedValue({
+      statusCode: 200,
+      body: {
+        json: async () => ({
+          results: [{ title: 'Result', url: 'https://example.com/rejected-score', score }],
+          response_time: responseTime,
+        }),
+      },
+    });
+
+    await expect(
+      handleWebSearch({ query: 'invalid number', enableSimilaritySearch: false }, logger)
+    ).resolves.toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: 'all_queries_failed' } },
+    });
   });
 });

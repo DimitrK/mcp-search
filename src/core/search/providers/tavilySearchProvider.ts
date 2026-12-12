@@ -3,6 +3,7 @@ import { parseRetryAfter } from '../../content/retryAfter';
 import { request } from 'undici';
 import type pino from 'pino';
 import { z } from 'zod';
+import { urlString } from '../../../utils/urlString';
 import {
   BatchedSearchProvider,
   boundedResultsPerQuery,
@@ -12,19 +13,30 @@ import {
 } from '../searchProvider';
 
 const TAVILY_API_URL = 'https://api.tavily.com/search';
+// Both fields map Infinity and -Infinity to null and reject explicit null and NaN.
+// response_time converts strings with Number first, so string infinities also become null.
+// score rejects strings, and "NaN" is invalid for either field.
+const TavilyNumberSchema = z.preprocess((value, ctx) => {
+  if (value === null) {
+    ctx.addIssue({ code: 'invalid_type', expected: 'number', input: value });
+    return z.NEVER;
+  }
+  return value === Infinity || value === -Infinity ? null : value;
+}, z.number().nullable());
+
 const TavilyResponseTimeSchema = z.preprocess(
   value => (typeof value === 'string' ? Number(value) : value),
-  z.number()
+  TavilyNumberSchema
 );
 
 const TavilyResultSchema = z
   .object({
     title: z.string().optional(),
-    url: z.string().url().optional(),
+    url: urlString().optional(),
     content: z.string().optional(),
-    score: z.number().optional(),
+    score: TavilyNumberSchema.optional(),
     raw_content: z.string().nullable().optional(),
-    favicon: z.string().url().optional(),
+    favicon: urlString().optional(),
     published_date: z.string().optional(),
   })
   .passthrough();

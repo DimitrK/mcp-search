@@ -2,15 +2,16 @@ import { z } from 'zod';
 import envPaths from 'env-paths';
 import { join } from 'path';
 import fs from 'fs';
+import { urlString } from '../utils/urlString';
 
 const EnvironmentSchema = z
   .object({
     // Required environment variables
     SEARCH_ENGINE_API_KEY: z.string().optional(),
     GOOGLE_SEARCH_ENGINE_ID: z.string().optional(),
-    EMBEDDING_SERVER_URL: z.string().url('Valid embedding server URL is required'),
-    EMBEDDING_SERVER_API_KEY: z.string().min(1, 'Embedding server API key is required'),
-    EMBEDDING_MODEL_NAME: z.string().min(1, 'Embedding model name is required'),
+    EMBEDDING_SERVER_URL: urlString('Valid embedding server URL is required'),
+    EMBEDDING_SERVER_API_KEY: z.string().min(1, { error: 'Embedding server API key is required' }),
+    EMBEDDING_MODEL_NAME: z.string().min(1, { error: 'Embedding model name is required' }),
 
     // Optional environment variables with defaults
     DATA_DIR: z.string().optional(),
@@ -24,13 +25,10 @@ const EnvironmentSchema = z
 
     // Search integration configuration
     SEARCH_PROVIDER: z.enum(['google', 'brave', 'duckduckgo', 'tavily']).default('google'),
-    ENABLE_SIMILARITY_SEARCH: z
-      .union([z.literal('true'), z.literal('false')])
-      .default('true')
-      .optional(),
+    ENABLE_SIMILARITY_SEARCH: z.union([z.literal('true'), z.literal('false')]).optional(),
 
     // Vector DB execution mode
-    VECTOR_DB_MODE: z.enum(['inline', 'thread', 'process']).default('inline').optional(),
+    VECTOR_DB_MODE: z.enum(['inline', 'thread', 'process']).optional(),
     VECTOR_DB_RESTART_ON_CRASH: z.union([z.literal('true'), z.literal('false')]).optional(),
 
     // Node environment

@@ -21,6 +21,7 @@ describe('BraveSearchProvider', () => {
   });
 
   test('maps Brave web and news results into canonical search items', async () => {
+    const url = ' https://example.com/pa\tge ';
     mockedRequest.mockResolvedValue({
       statusCode: 200,
       body: {
@@ -30,7 +31,7 @@ describe('BraveSearchProvider', () => {
               results: [
                 {
                   title: 'Brave Result',
-                  url: 'https://example.com/page',
+                  url,
                   description: 'Result description',
                   profile: { name: 'Example' },
                   extra: 'provider specific',
@@ -67,10 +68,11 @@ describe('BraveSearchProvider', () => {
       items: [
         {
           title: 'Brave Result',
-          link: 'https://example.com/page',
+          link: url,
           displayLink: 'Example',
           snippet: 'Result description',
-          formattedUrl: 'https://example.com/page',
+          formattedUrl: url,
+          raw: { url },
           resultType: 'web',
         },
         {

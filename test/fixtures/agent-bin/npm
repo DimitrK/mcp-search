@@ -1,0 +1,20 @@
+#!/usr/bin/env node
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+
+const server = new Server({ name: 'stub-mcp', version: '1.0.0' }, { capabilities: { tools: {} } });
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: [
+    {
+      name: 'web.search',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+    },
+    { name: 'web.screenshot', inputSchema: { type: 'object' } },
+  ],
+}));
+server.setRequestHandler(CallToolRequestSchema, async ({ params }) => ({
+  content: [{ type: 'text', text: `Stub result for ${params.arguments?.query}` }],
+}));
+
+await server.connect(new StdioServerTransport());

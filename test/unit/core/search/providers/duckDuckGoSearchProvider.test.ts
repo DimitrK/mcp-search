@@ -17,19 +17,21 @@ describe('DuckDuckGoSearchProvider', () => {
   });
 
   test('maps DuckDuckGo instant answer topics into canonical search items', async () => {
+    const abstractUrl = ' https://example.com/abstract ';
+    const topicUrl = 'https://example.com/to\npic';
     mockedRequest.mockResolvedValue({
       statusCode: 200,
       body: {
         json: () =>
           Promise.resolve({
             Heading: 'Duck Result',
-            AbstractURL: 'https://example.com/abstract',
+            AbstractURL: abstractUrl,
             AbstractText: 'Abstract summary.',
             RelatedTopics: [
               {
                 Topics: [
                   {
-                    FirstURL: 'https://example.com/topic',
+                    FirstURL: topicUrl,
                     Text: 'Topic summary. More detail.',
                   },
                 ],
@@ -51,17 +53,19 @@ describe('DuckDuckGoSearchProvider', () => {
       items: [
         {
           title: 'Duck Result',
-          link: 'https://example.com/abstract',
+          link: abstractUrl,
           displayLink: 'example.com',
           snippet: 'Abstract summary.',
-          formattedUrl: 'https://example.com/abstract',
+          formattedUrl: abstractUrl,
+          raw: { AbstractURL: abstractUrl },
         },
         {
           title: 'Topic summary.',
-          link: 'https://example.com/topic',
+          link: topicUrl,
           displayLink: 'example.com',
           snippet: 'Topic summary. More detail.',
-          formattedUrl: 'https://example.com/topic',
+          formattedUrl: topicUrl,
+          raw: { FirstURL: topicUrl },
         },
       ],
     });

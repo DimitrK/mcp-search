@@ -65,18 +65,27 @@ VECTOR_DB_MODE                # default inline; one of inline, thread, process
 VECTOR_DB_RESTART_ON_CRASH    # default false
 ```
 
+With Zod 4, `EMBEDDING_TOKENS_SIZE` and `REQUEST_TIMEOUT_MS` must be positive safe
+integers. For example, `9007199254740992` is rejected for either setting. When
+`CONCURRENCY` is fractional and Google credentials are missing, validation reports
+the integer error first. The credential errors appear after the integer is corrected.
+
 ### Tool Contracts (Zod)
+
+For optional search fields, `.meta({ default: ... })` advertises a default in
+`tools/list` and leaves the parsed field absent when omitted. In particular,
+omitting `minimal` returns full results. Pass `minimal: true` for minimal results.
 
 ```ts
 // web.search
 export const SearchInput = z.object({
   query: z.union([z.string(), z.array(z.string())]),
   resultsPerQuery: z.number().int().min(1).max(50).default(5),
-  minimal: z.boolean().default(true).optional(),
+  minimal: z.boolean().optional().meta({ default: true }),
   includeMetadata: z.boolean().default(false),
-  enableSimilaritySearch: z.boolean().default(true).optional(),
-  topic: z.enum(['general', 'news', 'finance']).default('general').optional(),
-  searchDepth: z.enum(['basic', 'advanced', 'fast', 'ultra-fast']).default('basic').optional(),
+  enableSimilaritySearch: z.boolean().optional().meta({ default: true }),
+  topic: z.enum(['general', 'news', 'finance']).optional().meta({ default: 'general' }),
+  searchDepth: z.enum(['basic', 'advanced', 'fast', 'ultra-fast']).optional().meta({ default: 'basic' }),
   timeRange: z.enum(['day', 'week', 'month', 'year']).optional(),
 });
 
@@ -94,8 +103,8 @@ export const SearchOutput = z.object({
 export const ReadFromPageInput = z.object({
   url: z.string(), // syntactically valid string; URL validation returns a tool error
   query: z.union([z.string(), z.array(z.string())]).optional(),
-  forceRefresh: z.boolean().default(false).optional(),
-  maxResults: z.number().int().min(1).max(50).default(8).optional(),
+  forceRefresh: z.boolean().default(false),
+  maxResults: z.number().int().min(1).max(50).default(8),
   includeMetadata: z.boolean().default(true),
 });
 
@@ -107,7 +116,7 @@ export const RelevantChunk = z.object({
 });
 
 export const ReadFromPageOutput = z.object({
-  url: z.string().url(),
+  url: urlString(),
   title: z.string().nullable(),
   metadata: z.unknown().nullable().optional(),
   lastCrawled: z.string(),
@@ -259,7 +268,15 @@ The browser uses reduced motion, disabled screenshot animations, hidden caret, f
 
 ### Error Handling
 
-Tool-level failures are normal MCP tool results with `isError: true`. `content[0].text` is a JSON object identical to `structuredContent`:
+The stable validation message format applies only to schema-invalid tool
+arguments, which return JSON-RPC `-32602`. The message lists the invalid fields
+in deterministic order. `error.data.issues` contains the same issues with a
+`path` array, a stable `code`, and a `message` for each one. Array positions are
+numeric path segments.
+
+Tool-level failures return an MCP tool result with `isError: true` and use the
+error envelope and codes below. `content[0].text` is a JSON object identical to
+`structuredContent`.
 
 ```json
 { "error": { "code": "rate_limited", "message": "The server rate limited the request.", "status": 429, "retryAfterMs": 30000 } }

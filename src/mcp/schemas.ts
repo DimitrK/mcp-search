@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { urlString } from '../utils/urlString';
 
 // web.search tool schemas
 export const SearchInput = z.object({
@@ -14,10 +15,11 @@ export const SearchInput = z.object({
     .max(50)
     .default(5)
     .describe('Number of search results to return per query (1-50, default: 5)'),
+  // Zod 4 applies nested defaults even inside .optional(). Keep these defaults in the schema metadata.
   minimal: z
     .boolean()
-    .default(true)
     .optional()
+    .meta({ default: true })
     .describe(
       'Return minimal result data structure (default: true). It is recommended to leave this option to true.'
     ),
@@ -29,22 +31,22 @@ export const SearchInput = z.object({
     ),
   enableSimilaritySearch: z
     .boolean()
-    .default(true)
     .optional()
+    .meta({ default: true })
     .describe(
       'Enable semantic similarity search on discovered pages to return relevant content chunks (default: true). When disabled, returns only provider search results without content extraction.'
     ),
   topic: z
     .enum(['general', 'news', 'finance'])
-    .default('general')
     .optional()
+    .meta({ default: 'general' })
     .describe(
       'Provider topic hint. Tavily supports general, news, and finance; Brave supports news filtering; unsupported providers ignore it.'
     ),
   searchDepth: z
     .enum(['basic', 'advanced', 'fast', 'ultra-fast'])
-    .default('basic')
     .optional()
+    .meta({ default: 'basic' })
     .describe(
       'Provider search depth hint. Used by Tavily; ignored by providers that do not support it.'
     ),
@@ -84,7 +86,7 @@ const SearchProviderName = z.enum(['google', 'brave', 'duckduckgo', 'tavily']);
 export const SearchProviderItemMinimal = z
   .object({
     title: z.string().describe('Title of the search result'),
-    link: z.string().url().describe('URL of the search result'),
+    link: urlString().describe('URL of the search result'),
     displayLink: z.string().describe('Display domain of the search result'),
     snippet: z.string().describe('Text snippet from the search result'),
     formattedUrl: z.string().describe('Formatted URL of the search result'),
@@ -98,8 +100,8 @@ export const SearchProviderItemFull = SearchProviderItemMinimal.extend({
   kind: z.string().optional(),
   htmlTitle: z.string().optional(),
   htmlSnippet: z.string().optional(),
-  pagemap: z.record(z.unknown()).optional(),
-  raw: z.record(z.unknown()).optional(),
+  pagemap: z.record(z.string(), z.unknown()).optional(),
+  raw: z.record(z.string(), z.unknown()).optional(),
 }).passthrough();
 
 export const SearchProviderResultMinimal = z
@@ -226,7 +228,7 @@ export const ReadFromPageInput = z.object({
 });
 
 export const ReadFromPageOutput = z.object({
-  url: z.string().url().describe('The URL that was processed'),
+  url: urlString().describe('The URL that was processed'),
   title: z
     .string()
     .nullable()

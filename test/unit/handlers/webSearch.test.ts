@@ -88,6 +88,33 @@ describe('Web Search Handler', () => {
     });
   });
 
+  test('omitted minimal returns full results just like explicit false', async () => {
+    const item = {
+      title: 'Article',
+      link: 'https://example.com',
+      displayLink: 'example.com',
+      snippet: 'snippet',
+      formattedUrl: 'https://example.com',
+    };
+    const raw = { providerField: 'raw payload' };
+    mockSearchProvider.search.mockResolvedValue(
+      mockProviderResponse('test', { raw, items: [{ ...item, raw }] })
+    );
+
+    const args = { query: 'test', enableSimilaritySearch: false };
+    const omitted = await handleWebSearch(args, mockLogger);
+    const full = await handleWebSearch({ ...args, minimal: false }, mockLogger);
+    const minimal = await handleWebSearch({ ...args, minimal: true }, mockLogger);
+
+    expect(omitted).toEqual(full);
+    expect(JSON.parse(omitted.content[0].text)).toEqual({
+      queries: [{ query: 'test', result: { provider: 'google', raw, items: [{ ...item, raw }] } }],
+    });
+    expect(JSON.parse(minimal.content[0].text)).toEqual({
+      queries: [{ query: 'test', result: { provider: 'google', items: [item] } }],
+    });
+  });
+
   test('11 includeMetadata joins crawled URL even without chunks and minimal wins', async () => {
     const metadata = {
       title: 'Article',

@@ -3,6 +3,7 @@ import { parseRetryAfter } from '../../content/retryAfter';
 import { request } from 'undici';
 import type pino from 'pino';
 import { z } from 'zod';
+import { urlString } from '../../../utils/urlString';
 import {
   BatchedSearchProvider,
   boundedResultsPerQuery,
@@ -19,7 +20,7 @@ const BRAVE_API_BASE_URL = 'https://api.search.brave.com';
 const BraveResultSchema = z
   .object({
     title: z.string().optional(),
-    url: z.string().url().optional(),
+    url: urlString().optional(),
     description: z.string().optional(),
     source: z.string().optional(),
     age: z.string().optional(),
@@ -44,7 +45,7 @@ const BraveSearchResponseSchema = z
         results: z.array(BraveResultSchema).optional(),
       })
       .optional(),
-    query: z.record(z.unknown()).optional(),
+    query: z.record(z.string(), z.unknown()).optional(),
   })
   .passthrough();
 
