@@ -18,6 +18,7 @@ import { stableChunkId } from '../../src/utils/contentHash';
 
 const url = 'https://example.com/article';
 const otherUrl = 'https://example.com/another-article';
+const retirementTimeout = 'Database worker retirement timed out after 500ms';
 
 async function runRetirementFixture(timeout: number, scenario: string): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'mcp-busy-worker-'));
@@ -35,6 +36,7 @@ async function runRetirementFixture(timeout: number, scenario: string): Promise<
     );
     expect(stderr.match(/"msg":"Worker operation timeout"/g)).toHaveLength(2);
     expect(stderr).toContain('Worker rollback could not be confirmed, retiring session');
+    expect(stdout).toContain('committed rows after retirement=[1]; after next write=[1,2]');
     return stdout;
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -46,7 +48,6 @@ test.each([400, 2000])(
   async timeout => {
     const trace = await runRetirementFixture(timeout, 'interrupt');
     expect(trace).toContain('DuckDB query rejected: INTERRUPT Error: Interrupted!');
-    expect(trace).toContain('committed rows after retirement=[1]; after next write=[1,2]');
   }
 );
 
@@ -55,9 +56,8 @@ testWithNamedPipe(
   'retirement releases leases before blocked native I/O ends and recovers after exit',
   async () => {
     const trace = await runRetirementFixture(400, 'blocked');
-    expect(trace).toContain('reader 8 rejected: Database worker retirement timed out after 500ms');
+    expect(trace).toContain(`reader 8 rejected: ${retirementTimeout}`);
     expect(trace).toContain('fresh acquisition rejected before exit');
-    expect(trace).toContain('committed rows after retirement=[1]; after next write=[1,2]');
   }
 );
 
@@ -66,6 +66,9 @@ test.each(['thread', 'process'])(
   async mode => {
     const trace = await runRetirementFixture(400, `shutdown-${mode}`);
     expect(trace).toContain(`shutdown ${mode}: 8 readers rejected; 0 workers alive`);
+    if (mode === 'thread') {
+      expect(trace).toContain('DuckDB query rejected: INTERRUPT Error: Interrupted!');
+    }
   }
 );
 
@@ -83,10 +86,7 @@ testWithNamedPipe.each(['thread', 'process'])(
     const trace = await runRetirementFixture(400, `shutdown-before-retirement-blocked-${mode}`);
     expect(trace).toContain(`shutdown ${mode}: 8 readers rejected; 0 workers alive`);
     if (mode === 'thread') {
-      expect(trace).toContain(
-        'third close rejected: Database worker retirement timed out after 500ms'
-      );
-      expect(trace).toContain('reopened pool read committed rows=[1]');
+      expect(trace).toContain(`third close rejected: ${retirementTimeout}`);
     }
   }
 );

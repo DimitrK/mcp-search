@@ -8,7 +8,7 @@ import { existsSync } from 'fs';
 import { logger } from '../../../../utils/logger';
 
 const workerDirectory = dirname(fileURLToPath(import.meta.url));
-const SHUTDOWN_GRACE_MS = 500;
+const CLOSE_GRACE_MS = 500;
 
 let worker: Worker | ChildProcess | null;
 let isInitialized = false;
@@ -342,8 +342,8 @@ function withShutdownDeadline(
   let timer: NodeJS.Timeout;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(new Error(`Database worker ${action} timed out after ${SHUTDOWN_GRACE_MS}ms`));
-    }, SHUTDOWN_GRACE_MS);
+      reject(new Error(`Database worker ${action} timed out after ${CLOSE_GRACE_MS}ms`));
+    }, CLOSE_GRACE_MS);
     timer.unref();
   });
   return Promise.race([stopped, deadline]).finally(() => clearTimeout(timer));
