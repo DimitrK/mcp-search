@@ -797,7 +797,8 @@ interface SearchInput {
 interface SearchOutput {
   queries: Array<{
     query: string;
-    result: unknown; // Normalized provider result with raw provider payload when available
+    result?: unknown; // Normalized provider result with raw provider payload when available
+    error?: ToolError; // Present when this provider query failed
   }>;
 }
 ```
@@ -827,9 +828,39 @@ interface ReadFromPageOutput {
       sectionPath?: string[]; // Document structure
     }>;
   }>;
+  warnings?: Array<'embedding_unavailable' | 'raw_fallback'>;
   note?: string; // Degradation notices
 }
 ```
+
+### Tool failures and warnings
+
+A tool-level failure returns `isError: true`. `content[0].text` is JSON containing the same object as `structuredContent`:
+
+```json
+{ "error": { "code": "rate_limited", "message": "The server rate limited the request.", "status": 429, "retryAfterMs": 30000 } }
+```
+
+`code` and the server-authored `message` are required. `status` appears only when there is an HTTP status. `retryAfterMs` appears only when the server supplies a positive `Retry-After` delay; HTTP dates and delta-seconds are supported, and delays are capped at 24 hours. Unknown fields are omitted. The error carries no `url` or `hint`.
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_url` | URL cannot be parsed or is not HTTP(S) |
+| `unsupported_scheme` | Unsupported URL scheme such as `file:`, `data:`, `javascript:`, or `ftp:` |
+| `invalid_input` | Non-schema input validation failure |
+| `auth_required` | HTTP 401 or a 403 page with a login or paywall marker |
+| `forbidden` | HTTP 403 without a login marker |
+| `not_found` | HTTP 404 or 410 |
+| `rate_limited` | HTTP 429 or provider rate limit |
+| `http_error` | Other non-success HTTP response |
+| `timeout` | Request, navigation, or extraction deadline |
+| `network_error` | Network or TLS failure |
+| `extraction_failed` | No extractor produced usable text |
+| `browser_failed` | Browser launch, crash, or navigation failure |
+| `all_queries_failed` | Every provider query failed |
+| `internal_error` | Storage, embedding wiring, or unexpected failure |
+
+`web.search` retains failed crawls as provider items with an `error` field. Failed provider queries remain as ordered `{ query, error }` entries. If every query fails, the whole call has `all_queries_failed` and includes those query entries. With `minimal: true`, per-item and per-query errors omit `message` while retaining `code`, `status`, and `retryAfterMs` when present. Successful degraded page reads keep `note` and add `warnings: ["embedding_unavailable"]` or `["raw_fallback"]`. Unknown tools and schema-invalid arguments remain protocol errors.
 
 `PageMetadata` contains nullable `title`, `siteName`, `byline`, `publishedAt`, `modifiedAt`, `lang`, and `canonicalUrl`; nullable `wordCount` and `truncated`; and `sources` for the seven declared fields. A source is `json-ld`, `meta`, `inferred`, or `null`. Dates are UTC ISO-8601 strings. The metadata title equals the response title. Search adds the same object to each crawled result when `includeMetadata: true` and `minimal: false`, even when no chunks match. `minimal: true` always omits metadata. Old stored rows return `metadata: null`.
 
