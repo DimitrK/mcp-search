@@ -367,15 +367,18 @@ browserDescribe('screenshot browser lane', () => {
   it('does not write documents, chunks or embeddings on a default call', async () => {
     const documentWrite = jest.spyOn(documents, 'upsertDocument');
     const chunkWrite = jest.spyOn(chunks, 'upsertChunks');
+    const chunkReplace = jest.spyOn(chunks, 'replaceChunksForUrl');
     const embedWrite = jest.spyOn(EmbeddingIntegrationService.prototype, 'storeWithEmbeddings');
     try {
       success(await capture('css'));
       expect(documentWrite).not.toHaveBeenCalled();
       expect(chunkWrite).not.toHaveBeenCalled();
+      expect(chunkReplace).not.toHaveBeenCalled();
       expect(embedWrite).not.toHaveBeenCalled();
     } finally {
       documentWrite.mockRestore();
       chunkWrite.mockRestore();
+      chunkReplace.mockRestore();
       embedWrite.mockRestore();
     }
   });

@@ -1,17 +1,19 @@
 import { Worker } from 'worker_threads';
 import { spawn, ChildProcess } from 'child_process';
+import { once } from 'node:events';
 import { getDatabasePath, getEnvironment } from '../../../../config/environment';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { existsSync } from 'fs';
 import { logger } from '../../../../utils/logger';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+const workerDirectory = dirname(fileURLToPath(import.meta.url));
+const SHUTDOWN_GRACE_MS = 500;
 
 let worker: Worker | ChildProcess | null;
 let isInitialized = false;
 let initPromise: Promise<boolean> | null = null;
+let stoppingWorker: Promise<void> | undefined;
 type WorkerMessage = {
   id: number | null | undefined;
   type: string;
@@ -30,7 +32,7 @@ type MinimalMessenger = {
   on: (event: 'message', listener: (msg: WorkerMessage) => void) => void;
   off?: (event: 'message', listener: (msg: WorkerMessage) => void) => void;
   postMessage?: (msg: WorkerEnvelope) => void;
-  send?: (msg: WorkerEnvelope) => boolean;
+  send?: (msg: WorkerEnvelope, callback: (err: Error | null) => void) => boolean;
 };
 
 function resolveWorkerPath() {
@@ -44,7 +46,7 @@ function resolveWorkerPath() {
   }
 
   // The worker file should be in the same directory as this file
-  const workerJs = join(__dirname, 'db-worker.js');
+  const workerJs = join(workerDirectory, 'db-worker.js');
   logger.debug(`Checking same directory: ${workerJs}`);
   if (existsSync(workerJs)) {
     logger.info(`Worker path resolved from same directory: ${workerJs}`);
@@ -52,7 +54,7 @@ function resolveWorkerPath() {
   }
 
   // Fallback: check in the dist subdirectory structure
-  const distJs = join(__dirname, 'core', 'vector', 'store', 'worker', 'db-worker.js');
+  const distJs = join(workerDirectory, 'core', 'vector', 'store', 'worker', 'db-worker.js');
   logger.debug(`Checking dist subdirectory: ${distJs}`);
   if (existsSync(distJs)) {
     logger.info(`Worker path resolved from dist subdirectory: ${distJs}`);
@@ -99,7 +101,7 @@ function resolveWorkerPath() {
   logger.error(`Worker path not found. Searched paths: ${searchedPaths.join(', ')}`);
   throw new Error(
     `Worker path not found. Searched in: ${workerJs}, ${distJs}, ${mainModuleWorkerPath || 'N/A'}, ${sourceJs || 'N/A'}. ` +
-      `Current working directory: ${process.cwd()}. __dirname: ${__dirname}. ` +
+      `Current working directory: ${process.cwd()}. Worker directory: ${workerDirectory}. ` +
       `Set VECTOR_DB_WORKER_PATH environment variable to specify the correct path.`
   );
 }
@@ -126,13 +128,20 @@ function getWorker() {
     });
     worker = cp;
     cp.on('message', (msg: WorkerMessage) => {
-      const { id, result, error } = msg || ({} as WorkerMessage);
+      const { id, result, error, type } = msg || ({} as WorkerMessage);
       if (id === null || id === undefined) return;
       const promise = inflight.get(id);
       if (promise) {
-        if (error) promise.reject(new Error(error));
-        else promise.resolve(result);
         inflight.delete(id);
+        try {
+          if (error) throw new Error(error);
+          // The process worker encodes rows as JSON to support BIGINT values over IPC.
+          promise.resolve(
+            type === 'all-success' && typeof result === 'string' ? JSON.parse(result) : result
+          );
+        } catch (error) {
+          promise.reject(error as Error);
+        }
       }
     });
     if (!debugProc) {
@@ -140,9 +149,11 @@ function getWorker() {
       cp.stderr?.on('data', d => process.stderr.write(`[db-proc][err] ${d}`));
     }
     cp.on('exit', code => {
+      if (worker !== cp) return;
       if (code !== 0) {
         console.error(`DB process worker stopped with exit code ${code}`);
       }
+      rejectAllInflightOperations();
       worker = null;
       isInitialized = false;
       initPromise = null;
@@ -150,7 +161,7 @@ function getWorker() {
       allowRestart = restart;
     });
   } else {
-    const wt = new Worker(workerPath, { workerData: { dbPath } });
+    const wt = new Worker(workerPath, { workerData: { dbPath }, env: { ...process.env } });
     worker = wt;
     wt.on('message', (msg: WorkerMessage) => {
       const { id, result, error } = msg;
@@ -162,10 +173,13 @@ function getWorker() {
         inflight.delete(id);
       }
     });
+    wt.on('error', error => logger.error({ error }, 'DB worker thread failed'));
     wt.on('exit', code => {
+      if (worker !== wt) return;
       if (code !== 0) {
         console.error(`DB worker thread stopped with exit code ${code}`);
       }
+      rejectAllInflightOperations();
       worker = null;
       isInitialized = false;
       initPromise = null;
@@ -216,24 +230,64 @@ async function ensureInitialized() {
   return initPromise;
 }
 
-function postMessage(type: string, sql?: string, params?: unknown[]): Promise<unknown> {
+function sendToWorker(
+  session: Worker | ChildProcess,
+  type: string,
+  sql?: string,
+  params?: unknown[]
+): Promise<unknown> {
   return new Promise<unknown>((resolve, reject) => {
-    if (!allowRestart && !worker) {
-      reject(new Error('DB worker not available'));
+    if (worker !== session) {
+      reject(new Error('Database worker terminated during operation'));
       return;
     }
-    void ensureInitialized()
-      .then(() => {
-        const id = nextId++;
-        inflight.set(id, { resolve, reject });
-        const w = getWorker() as unknown as MinimalMessenger;
-        const envelope: WorkerEnvelope = { id, type, sql, params };
-        if (w.postMessage) w.postMessage(envelope);
-        else if (w.send) w.send(envelope);
-        else reject(new Error('DB worker has no messaging method'));
-      })
-      .catch(err => reject(err as Error));
+
+    const id = nextId++;
+    const envelope: WorkerEnvelope = { id, type, sql, params };
+    const w = session as unknown as MinimalMessenger;
+    const onSendError = (error: unknown) => {
+      inflight.delete(id);
+      reject(error);
+    };
+    inflight.set(id, { resolve, reject });
+    try {
+      if (w.postMessage) w.postMessage(envelope);
+      else if (w.send) {
+        w.send(envelope, error => {
+          if (error) onSendError(error);
+        });
+      } else {
+        onSendError(new Error('DB worker has no messaging method'));
+      }
+    } catch (error) {
+      onSendError(error);
+    }
   });
+}
+
+async function getInitializedWorker(): Promise<Worker | ChildProcess> {
+  if (stoppingWorker) await stoppingWorker;
+  if (!allowRestart && !worker) throw new Error('DB worker not available');
+  await ensureInitialized();
+  if (!worker) throw new Error('DB worker not available');
+  return worker;
+}
+
+async function postMessage(type: string, sql?: string, params?: unknown[]): Promise<unknown> {
+  return await sendToWorker(await getInitializedWorker(), type, sql, params);
+}
+
+export async function connectToWorker(): Promise<{
+  dbRun: typeof dbRun;
+  dbAll: typeof dbAll;
+  retire: () => Promise<void>;
+}> {
+  const session = await getInitializedWorker();
+  return {
+    dbRun: (sql, params) => sendToWorker(session, 'run', sql, params) as Promise<void>,
+    dbAll: (sql, params) => sendToWorker(session, 'all', sql, params) as Promise<unknown[]>,
+    retire: () => retireWorker(session),
+  };
 }
 
 export const dbRun = (sql: string, params?: unknown[]): Promise<void> =>
@@ -241,62 +295,70 @@ export const dbRun = (sql: string, params?: unknown[]): Promise<void> =>
 export const dbAll = (sql: string, params?: unknown[]): Promise<unknown[]> =>
   postMessage('all', sql, params) as Promise<unknown[]>;
 
-export async function closeDb() {
-  if (!worker) return;
+async function stopWorker(session: Worker | ChildProcess, retire: boolean): Promise<void> {
+  if (worker !== session) return stoppingWorker;
 
-  // Send close message to worker
-  try {
-    await postMessage('close');
-  } catch {
-    // Worker might already be dead, continue with cleanup
-  }
-
-  // Wait for inflight operations to complete (no timeout needed with sequential logic)
-  const inflightPromise = waitForInflightOperations();
-
-  // Wait for inflight operations to complete, THEN terminate worker
-  try {
-    await inflightPromise; // Wait for operations to complete first
-
-    if (worker instanceof Worker) {
-      await worker.terminate(); // Now safely terminate the worker
-    } else {
-      worker.kill('SIGTERM'); // Send termination signal to child process
-      // No arbitrary delay needed - SIGTERM should handle it
-    }
-  } catch (error) {
-    // If inflight operations fail, force terminate anyway
-    console.warn('Inflight operations failed during cleanup, force terminating worker:', error);
-    if (worker instanceof Worker) {
-      await worker.terminate();
-    } else {
-      worker.kill('SIGKILL'); // Force kill if SIGTERM didn't work
-    }
-  }
-
-  // Reject any remaining inflight operations
-  rejectAllInflightOperations();
-
-  // Clean up state
+  // Invalidate the session immediately and wait for it to release the database file.
   worker = null;
   isInitialized = false;
   initPromise = null;
+  if (retire) rejectAllInflightOperations();
+  const exited = new Promise<void>(resolve => {
+    if (session instanceof Worker || (session.exitCode === null && session.signalCode === null)) {
+      session.once('exit', () => resolve());
+    } else {
+      resolve();
+    }
+  }).then(() => {
+    rejectAllInflightOperations();
+    stoppingWorker = undefined;
+  });
+  const stopped = (async () => {
+    const message = { id: nextId++, type: retire ? 'retire' : 'close' };
+    if (session instanceof Worker) {
+      session.postMessage(message);
+    } else if (session.exitCode === null && session.signalCode === null) {
+      const exitOrError = once(session, 'exit');
+      if (retire) session.kill('SIGKILL');
+      else {
+        session.send(message, error => {
+          if (error) session.kill('SIGTERM');
+        });
+      }
+      await exitOrError;
+    }
+    await exited;
+  })();
+
+  // Keep the failed promise as the connection gate until the worker actually exits.
+  stoppingWorker = withShutdownDeadline(stopped, retire ? 'retirement' : 'close');
+  return stoppingWorker;
 }
 
-async function waitForInflightOperations(): Promise<void> {
-  if (inflight.size === 0) return;
-
-  return new Promise<void>(resolve => {
-    const checkInterval = setInterval(() => {
-      if (inflight.size === 0) {
-        clearInterval(checkInterval);
-        resolve();
-      }
-    }, 100);
-    checkInterval.unref();
-    // No timeout needed - operations will complete naturally
-    // If they don't, that's a different bug to investigate
+function withShutdownDeadline(
+  stopped: Promise<void>,
+  action: 'retirement' | 'close'
+): Promise<void> {
+  let timer: NodeJS.Timeout;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Database worker ${action} timed out after ${SHUTDOWN_GRACE_MS}ms`));
+    }, SHUTDOWN_GRACE_MS);
+    timer.unref();
   });
+  return Promise.race([stopped, deadline]).finally(() => clearTimeout(timer));
+}
+
+function retireWorker(session: Worker | ChildProcess): Promise<void> {
+  return stopWorker(session, true);
+}
+
+export async function closeDb(): Promise<void> {
+  if (stoppingWorker) return stoppingWorker;
+  const session = worker;
+  if (!session) return;
+  await initPromise?.catch(() => {});
+  await stopWorker(session, false);
 }
 
 function rejectAllInflightOperations(): void {

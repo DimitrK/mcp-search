@@ -4,12 +4,12 @@ import { FetchOptions, FetchResult, fetchUrl } from '../core/content/httpContent
 import { extractContent } from '../core/content/htmlContentExtractor';
 import { extractMetadata } from '../core/content/metadata';
 import { semanticChunker } from '../core/content/chunker';
-import { upsertDocument, getDocument, DocumentRow } from '../core/vector/store/documents';
+import { getDocument, type DocumentRow } from '../core/vector/store/documents';
 import { similaritySearch, getAllChunksByUrl } from '../core/vector/store/chunks';
 import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId, withTiming } from '../utils/logger';
 import { getEnvironment } from '../config/environment';
-import { EmbeddingError } from '../mcp/errors';
+import { DatabaseError, EmbeddingError } from '../mcp/errors';
 import { toolErrorResult, UrlInputError, type WarningCode, type ToolResult } from '../core/errors';
 import { sha256Hex } from '../utils/contentHash';
 import { SimilaritySearchManager } from '../core/similarity/similaritySearchManager';
@@ -29,7 +29,22 @@ function isQueryEmpty(query: string | string[] | undefined): boolean {
   return false;
 }
 
-// Use singleton instance from import
+const pendingReadsByUrl = new Map<string, Promise<void>>();
+
+async function acquirePageRead(url: string, log: pino.Logger): Promise<() => void> {
+  const previous = pendingReadsByUrl.get(url);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  pendingReadsByUrl.set(url, pending);
+  if (previous) log.debug({ url }, 'Waiting for page read');
+  await previous;
+  return () => {
+    if (pendingReadsByUrl.get(url) === pending) pendingReadsByUrl.delete(url);
+    release();
+  };
+}
 
 export async function handleReadFromPage(
   args: unknown,
@@ -70,9 +85,12 @@ export async function handleReadFromPage(
     return toolErrorResult(cause);
   }
   let searchManager: SimilaritySearchManager | null = null;
+  let unindexedChunks: RelevantChunkType[] | undefined;
   let note: string | undefined;
   const warnings: WarningCode[] = [];
 
+  // Keep the conditional request, index replacement and all queries on the same page version.
+  const releasePageRead = await acquirePageRead(normalizedUrl, childLogger);
   try {
     // Phase 1: Content Fetching & Caching Logic
     await context?.sendProgress(0, 100, 'Checking cache...');
@@ -164,6 +182,14 @@ export async function handleReadFromPage(
 
         // Phase 3: Embedding Integration
         await context?.sendProgress(50, 100, 'Generating embeddings...');
+        const document = {
+          title: metadata.title ?? undefined,
+          metadata,
+          etag: fetchResult.etag,
+          last_modified: fetchResult.lastModified,
+          content_hash: sha256Hex(extractionResult.textContent),
+        };
+        let indexed = false;
         try {
           searchManager = await SimilaritySearchManager.create(childLogger, {
             correlationId,
@@ -172,83 +198,35 @@ export async function handleReadFromPage(
           if (searchManager) {
             await withTiming(childLogger, 'embedding.store', async () => {
               childLogger.debug({ chunkCount: chunks.length }, 'Storing content with embeddings');
-              await searchManager!.storeWithEmbeddings(normalizedUrl, chunks, { correlationId });
+              await searchManager!.storeWithEmbeddings(normalizedUrl, chunks, {
+                correlationId,
+                document,
+              });
             });
 
-            // Store document metadata in success path
-            await upsertDocument(
-              {
-                url: normalizedUrl,
-                title: metadata.title ?? undefined,
-                metadata,
-                etag: fetchResult.etag,
-                last_modified: fetchResult.lastModified,
-                last_crawled: new Date().toISOString(),
-                content_hash: sha256Hex(extractionResult.textContent), // Real content hash per spec
-              },
-              { correlationId }
-            );
-
+            indexed = true;
             childLogger.debug({}, 'Content processing completed successfully');
-          } else {
-            // Store content without embeddings as fallback
-            note = 'Embedding service unavailable; returning content without semantic search';
-            if (!warnings.includes('embedding_unavailable')) warnings.push('embedding_unavailable');
-            await upsertDocument(
-              {
-                url: normalizedUrl,
-                title: metadata.title ?? undefined,
-                metadata,
-                etag: fetchResult.etag,
-                last_crawled: new Date().toISOString(),
-                content_hash: sha256Hex(extractionResult.textContent), // Real content hash per spec
-              },
-              { correlationId }
-            );
-            childLogger.debug(
-              {},
-              'Content stored without embeddings due to manager initialization failure'
-            );
           }
         } catch (embeddingError) {
           childLogger.warn(
             { error: embeddingError },
             'Embedding service failed - continuing with degraded functionality'
           );
+        }
+        if (!indexed) {
           note = 'Embedding service unavailable; returning content without semantic search';
-          if (!warnings.includes('embedding_unavailable')) warnings.push('embedding_unavailable');
-
-          // Store content without embeddings as fallback
-          try {
-            await upsertDocument(
-              {
-                url: normalizedUrl,
-                title: metadata.title ?? undefined,
-                metadata,
-                etag: fetchResult.etag,
-                last_crawled: new Date().toISOString(),
-                content_hash: sha256Hex(extractionResult.textContent), // Real content hash per spec
-              },
-              { correlationId }
-            );
-          } catch (upsertError) {
-            childLogger.warn(
-              { error: upsertError },
-              'Failed to store document metadata after embedding failure - continuing'
-            );
-          }
+          warnings.push('embedding_unavailable');
+          unindexedChunks = chunks.map(chunk => ({
+            id: chunk.id,
+            text: chunk.text,
+            sectionPath: chunk.sectionPath.length > 0 ? [chunk.sectionPath.join(' > ')] : undefined,
+          }));
         }
 
-        // Update document metadata
-        const contentHash = sha256Hex(extractionResult.textContent);
         documentMetadata = {
+          ...document,
           url: normalizedUrl,
-          title: metadata.title ?? undefined,
-          metadata,
-          etag: fetchResult.etag,
-          last_modified: fetchResult.lastModified,
           last_crawled: new Date().toISOString(),
-          content_hash: contentHash, // Real content hash per spec
         };
       }
     }
@@ -264,6 +242,7 @@ export async function handleReadFromPage(
       childLogger.debug({}, 'No query provided - returning all chunks in document order');
 
       queryResults = await withTiming(childLogger, 'query.getAllChunks', async () => {
+        if (unindexedChunks) return [{ query: '', results: unindexedChunks }];
         try {
           const allChunks = await getAllChunksByUrl(normalizedUrl, { correlationId });
 
@@ -299,7 +278,21 @@ export async function handleReadFromPage(
         queryResults = await withTiming(childLogger, 'query.process', async () => {
           const results: { query: string; results: RelevantChunkType[] }[] = [];
 
-          if (searchManager && !warnings.includes('embedding_unavailable')) {
+          if (unindexedChunks) {
+            const chunks = unindexedChunks;
+            return queries.map(query => {
+              const terms = query.trim().toLowerCase().split(/\s+/);
+              return {
+                query,
+                results: chunks
+                  .filter(chunk => terms.some(term => chunk.text.toLowerCase().includes(term)))
+                  .slice(0, input.maxResults)
+                  .map(chunk => ({ ...chunk, score: 0.5 })),
+              };
+            });
+          }
+
+          if (searchManager) {
             // Use manager for parallel query processing
             const similarityResults = await searchManager.searchMultiple(
               queries,
@@ -398,6 +391,11 @@ export async function handleReadFromPage(
       throw new Error('Internal error: documentMetadata was not set during processing');
     }
 
+    // Another URL may have reset this model's index while we were retrieving results.
+    if (!unindexedChunks && !(await getDocument(normalizedUrl, { correlationId }))) {
+      throw new DatabaseError('Stored page index was invalidated during retrieval');
+    }
+
     const response: ReadFromPageOutputType = {
       url: input.url,
       title: documentMetadata.metadata
@@ -438,6 +436,7 @@ export async function handleReadFromPage(
 
     return toolErrorResult(error);
   } finally {
+    releasePageRead();
     // Cleanup resources
     if (searchManager) {
       await searchManager.close();

@@ -12,6 +12,14 @@ export default {
   roots: ['<rootDir>/src', '<rootDir>/test'],
   testMatch: ['**/__tests__/**/*.ts', '**/?(*.)+(spec|test).ts'],
   transform: {
+    // The real worker client uses import.meta under a CommonJS Jest runtime.
+    '^.+/worker/db-client\\.ts$': [
+      'babel-jest',
+      {
+        presets: [...nodeBabelTransform[1].presets, '@babel/preset-typescript'],
+        plugins: ['babel-plugin-transform-import-meta'],
+      },
+    ],
     '^.+\\.ts$': [
       'ts-jest',
       {
