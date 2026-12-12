@@ -1,6 +1,7 @@
 import type pino from 'pino';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
 import { withTiming } from '../../utils/logger';
+import { toToolError, type ToolError } from '../errors';
 
 export type SearchProviderName = 'google' | 'brave' | 'duckduckgo' | 'tavily';
 export type SearchTopic = 'general' | 'news' | 'finance';
@@ -33,7 +34,8 @@ export interface SearchProviderResult {
 
 export interface SearchQueryResult {
   query: string;
-  result: SearchProviderResult;
+  result?: SearchProviderResult;
+  error?: ToolError;
 }
 
 export interface SearchProviderResponse {
@@ -73,7 +75,6 @@ export abstract class BatchedSearchProvider implements SearchProvider {
     );
 
     const results: SearchQueryResult[] = [];
-    let lastFailure: unknown = null;
 
     for (let i = 0; i < queries.length; i += this.concurrency) {
       const batch = queries.slice(i, i + this.concurrency);
@@ -85,11 +86,11 @@ export abstract class BatchedSearchProvider implements SearchProvider {
         { batchNumber, batchSize: batch.length, provider: this.name }
       );
 
-      for (const result of settled) {
+      for (const [index, result] of settled.entries()) {
         if (result.status === 'fulfilled') {
           results.push(result.value);
         } else {
-          lastFailure = result.reason;
+          results.push({ query: batch[index], error: toToolError(result.reason) });
           this.logger?.error(
             {
               provider: this.name,
@@ -100,10 +101,6 @@ export abstract class BatchedSearchProvider implements SearchProvider {
           );
         }
       }
-    }
-
-    if (results.length === 0 && lastFailure) {
-      throw lastFailure instanceof Error ? lastFailure : new Error(String(lastFailure));
     }
 
     return { queries: results };

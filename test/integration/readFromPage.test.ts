@@ -393,7 +393,7 @@ describe('readFromPage Integration', () => {
 
   describe('Error Handling', () => {
     it('should handle HTTP errors gracefully', async () => {
-      mockClientRequest.mockRejectedValueOnce(new Error('Network error'));
+      mockClientRequest.mockRejectedValueOnce(Object.assign(new Error('Connection refused'), { code: 'ECONNREFUSED' }));
 
       const input = {
         url: testUrl,
@@ -401,7 +401,8 @@ describe('readFromPage Integration', () => {
         maxResults: 3,
       };
 
-      await expect(handleReadFromPage(input, logger)).rejects.toThrow();
+      const result = await handleReadFromPage(input, logger);
+      expect(JSON.parse(result.content[0].text).error.code).toBe('network_error');
     });
 
     it('should handle embedding service errors gracefully', async () => {

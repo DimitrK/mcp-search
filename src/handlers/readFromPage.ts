@@ -55,9 +55,20 @@ export async function handleReadFromPage(
     normalizedUrl = normalizeUrl(input.url);
   } catch {
     const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(input.url)?.[0].toLowerCase();
-    return toolErrorResult(new UrlInputError(scheme && ['file:', 'data:', 'javascript:', 'ftp:'].includes(scheme) ? 'unsupported_scheme' : 'invalid_url'));
+    return toolErrorResult(
+      new UrlInputError(
+        scheme && ['file:', 'data:', 'javascript:', 'ftp:'].includes(scheme)
+          ? 'unsupported_scheme'
+          : 'invalid_url'
+      )
+    );
   }
-  const env = getEnvironment();
+  let env: ReturnType<typeof getEnvironment>;
+  try {
+    env = getEnvironment();
+  } catch (cause) {
+    return toolErrorResult(cause);
+  }
   let searchManager: SimilaritySearchManager | null = null;
   let note: string | undefined;
   const warnings: WarningCode[] = [];
@@ -124,7 +135,10 @@ export async function handleReadFromPage(
           childLogger.debug({ contentLength: fetchResult.bodyText.length }, 'Extracting content');
           return await extractContent(fetchResult.bodyText, normalizedUrl);
         });
-        if (extractionResult.extractionMethod === 'raw') warnings.push('raw_fallback');
+        if (extractionResult.extractionMethod === 'raw') {
+          warnings.push('raw_fallback');
+          note = extractionResult.note;
+        }
         const metadata = extractMetadata(extractionResult.renderedHtml ?? fetchResult.bodyText, {
           url: normalizedUrl,
           extraction: extractionResult,
@@ -270,13 +284,8 @@ export async function handleReadFromPage(
             },
           ];
         } catch (error) {
-          childLogger.warn({ error }, 'Failed to retrieve all chunks - returning empty results');
-          return [
-            {
-              query: '',
-              results: [],
-            },
-          ];
+          childLogger.warn({ error }, 'Failed to retrieve all chunks');
+          throw error;
         }
       });
     } else {
@@ -290,7 +299,7 @@ export async function handleReadFromPage(
         queryResults = await withTiming(childLogger, 'query.process', async () => {
           const results: { query: string; results: RelevantChunkType[] }[] = [];
 
-          if (searchManager && !note) {
+          if (searchManager && !warnings.includes('embedding_unavailable')) {
             // Use manager for parallel query processing
             const similarityResults = await searchManager.searchMultiple(
               queries,
@@ -343,11 +352,7 @@ export async function handleReadFromPage(
                 });
               } catch (searchError) {
                 childLogger.warn({ error: searchError }, 'Fallback search also failed');
-                // Return empty results for this query
-                results.push({
-                  query,
-                  results: [],
-                });
+                throw searchError;
               }
             }
           }
@@ -355,7 +360,10 @@ export async function handleReadFromPage(
           return results;
         });
       } catch (queryError) {
-        if (queryError instanceof EmbeddingError || (queryError instanceof Error && 'type' in queryError && queryError.type === 'embedding')) {
+        if (
+          queryError instanceof EmbeddingError ||
+          (queryError instanceof Error && 'type' in queryError && queryError.type === 'embedding')
+        ) {
           note = 'Embedding service unavailable; returning content without semantic search';
           if (!warnings.includes('embedding_unavailable')) warnings.push('embedding_unavailable');
         }
@@ -377,14 +385,8 @@ export async function handleReadFromPage(
               results: RelevantChunkMapper.mapChunksToRelevant(matchingChunks),
             });
           } catch (fallbackError) {
-            childLogger.warn(
-              { error: fallbackError, query },
-              'Fallback search also failed - returning empty results'
-            );
-            queryResults.push({
-              query,
-              results: [],
-            });
+            childLogger.warn({ error: fallbackError, query }, 'Fallback search also failed');
+            throw fallbackError;
           }
         }
       }
@@ -414,7 +416,7 @@ export async function handleReadFromPage(
       {
         totalQueries: queryResults.length,
         totalResults: queryResults.reduce((sum, q) => sum + q.results.length, 0),
-        hasEmbeddings: !note,
+        hasEmbeddings: !warnings.includes('embedding_unavailable'),
       },
       'Read from page completed successfully'
     );

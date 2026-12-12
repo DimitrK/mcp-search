@@ -1,3 +1,5 @@
+import { HttpStatusError } from '../../errors';
+import { parseRetryAfter } from '../../content/retryAfter';
 import { request } from 'undici';
 import type pino from 'pino';
 import { z } from 'zod';
@@ -59,14 +61,20 @@ export class DuckDuckGoSearchProvider extends BatchedSearchProvider {
     });
     const url = `${DUCKDUCKGO_API_BASE_URL}?${searchParams}`;
 
-    const { statusCode, body } = await request(url, {
+    const { statusCode, body, headers } = await request(url, {
       method: 'GET',
       headers: { Accept: 'application/json' },
     });
     const responseBody = await body.json();
 
     if (statusCode < 200 || statusCode >= 300) {
-      throw new Error(`DuckDuckGo API request failed with status ${statusCode}`);
+      throw new HttpStatusError(
+        statusCode,
+        false,
+        statusCode === 429 || statusCode === 503
+          ? parseRetryAfter(headers?.['retry-after'] as string | string[] | undefined)
+          : undefined
+      );
     }
 
     const parsed = DuckDuckGoResponseSchema.parse(responseBody);

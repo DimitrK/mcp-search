@@ -1,3 +1,5 @@
+import { HttpStatusError } from '../errors';
+import { parseRetryAfter } from '../content/retryAfter';
 import { request } from 'undici';
 import type pino from 'pino';
 import { getEnvironment } from '../../config/environment';
@@ -59,23 +61,33 @@ export class GoogleClient extends BatchedSearchProvider {
     const attemptRequest = async (): Promise<{
       statusCode: number;
       responseBody: GoogleApiResponse;
+      retryAfterMs?: number;
     }> => {
       this.logger?.debug({ query, url }, 'Issuing Google Custom Search request');
-      const { statusCode, body } = await request(url, { method: 'GET' });
+      const { statusCode, body, headers } = await request(url, { method: 'GET' });
       const responseBody = (await body.json()) as GoogleApiResponse;
       this.logger?.debug({ query, statusCode }, 'Google Custom Search response received');
-      return { statusCode, responseBody };
+      return {
+        statusCode,
+        responseBody,
+        retryAfterMs:
+          statusCode === 429 || statusCode === 503
+            ? parseRetryAfter(headers?.['retry-after'] as string | string[] | undefined)
+            : undefined,
+      };
     };
 
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       let statusCode: number | null = null;
       let responseBody: GoogleApiResponse | null = null;
+      let retryAfterMs: number | undefined;
 
       try {
         const res = await attemptRequest();
         statusCode = res.statusCode;
         responseBody = res.responseBody;
+        retryAfterMs = res.retryAfterMs;
       } catch (networkErr) {
         lastError = networkErr as Error;
         this.logger?.warn(
@@ -97,7 +109,7 @@ export class GoogleClient extends BatchedSearchProvider {
 
       if (statusCode >= 500) {
         const message = responseBody.error?.message || 'An unknown error occurred';
-        lastError = new Error(`Google API request failed with status ${statusCode}: ${message}`);
+        lastError = new HttpStatusError(statusCode, false, retryAfterMs);
         this.logger?.warn({ query, statusCode, message }, 'Google Custom Search server error');
         if (attempt === 0) {
           const jitter = 100 + Math.floor(Math.random() * 200) + attempt * 100;
@@ -109,7 +121,7 @@ export class GoogleClient extends BatchedSearchProvider {
 
       if (statusCode >= 400) {
         const message = responseBody.error?.message || 'An unknown error occurred';
-        lastError = new Error(`Google API request failed with status ${statusCode}: ${message}`);
+        lastError = new HttpStatusError(statusCode, false, retryAfterMs);
         this.logger?.info({ query, statusCode, message }, 'Google Custom Search client error');
         break; // Do not retry 4xx including 429
       }

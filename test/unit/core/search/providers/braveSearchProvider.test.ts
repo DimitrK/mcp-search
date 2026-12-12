@@ -117,7 +117,7 @@ describe('BraveSearchProvider', () => {
     const provider = new BraveSearchProvider('brave-key', 2);
     const result = await provider.search('fallbacks');
 
-    expect(result.queries[0].result.items).toEqual([
+    expect(result.queries[0].result!.items).toEqual([
       expect.objectContaining({
         title: 'Complete Result',
         link: 'https://fallback.example.com/page',
@@ -177,8 +177,6 @@ describe('BraveSearchProvider', () => {
     });
 
     const provider = new BraveSearchProvider('brave-key', 2);
-    await expect(provider.search('test query')).rejects.toThrow(
-      'Brave Search API request failed with status 401'
-    );
+    expect((await provider.search('test query')).queries[0].error).toMatchObject({ code: 'auth_required', status: 401 });
   });
 });

@@ -177,7 +177,9 @@ export const SearchResultWithSimilarity = z.object({
   query: z.string(),
   result: z
     .union([SearchProviderResultMinimal, SearchProviderResultFull])
+    .optional()
     .describe('Normalized provider result with optional inPageMatchingReferences added to items'),
+  error: z.unknown().optional(),
 });
 
 export const SearchOutput = z.object({

@@ -93,7 +93,7 @@ describe('GoogleClient', () => {
 
     const result = await googleClient.search('fallback query');
 
-    expect(result.queries[0].result.items).toEqual([
+    expect(result.queries[0].result!.items).toEqual([
       expect.objectContaining({
         title: 'Fallback Result',
         link: 'https://fallback.example.com/result',
@@ -168,7 +168,7 @@ describe('GoogleClient', () => {
   test('should throw when all network attempts fail', async () => {
     mockedRequest.mockRejectedValue(new Error('socket hang up'));
 
-    await expect(googleClient.search('network failure')).rejects.toThrow('socket hang up');
+    expect((await googleClient.search('network failure')).queries[0].error).toMatchObject({ code: 'internal_error' });
     expect(mockedRequest).toHaveBeenCalledTimes(2);
   });
 
@@ -250,8 +250,9 @@ describe('GoogleClient', () => {
     });
 
     const result = await googleClient.search(queries);
-    expect(result.queries).toHaveLength(1);
+    expect(result.queries).toHaveLength(2);
     expect(result.queries[0].query).toBe('ok');
+    expect(result.queries[1].error).toMatchObject({ code: 'http_error', status: 500 });
     expect(result.queries[0].result).toMatchObject({ ...okResponse, provider: 'google' });
   });
 
@@ -263,9 +264,7 @@ describe('GoogleClient', () => {
       body: { json: () => Promise.resolve({ error: { message: 'Internal Server Error' } }) },
     });
 
-    await expect(googleClient.search(queries)).rejects.toThrow(
-      'Google API request failed with status 500: Internal Server Error'
-    );
+    expect((await googleClient.search(queries)).queries.map(q => q.error?.code)).toEqual(['http_error', 'http_error']);
   });
 
   test('should throw an error for API failures', async () => {
@@ -279,9 +278,7 @@ describe('GoogleClient', () => {
       },
     });
 
-    await expect(googleClient.search(query)).rejects.toThrow(
-      'Google API request failed with status 500: Internal Server Error'
-    );
+    expect((await googleClient.search(query)).queries[0].error).toMatchObject({ code: 'http_error', status: 500 });
   });
 
   test('should handle invalid API key or credentials', async () => {
@@ -295,9 +292,7 @@ describe('GoogleClient', () => {
       },
     });
 
-    await expect(googleClient.search(query)).rejects.toThrow(
-      'Google API request failed with status 403: Permission denied'
-    );
+    expect((await googleClient.search(query)).queries[0].error).toMatchObject({ code: 'forbidden', status: 403 });
   });
 
   test('should retry once on 5xx and succeed on second attempt', async () => {
@@ -344,9 +339,7 @@ describe('GoogleClient', () => {
       body: { json: () => Promise.resolve(errorResponse) },
     });
 
-    await expect(googleClient.search(query)).rejects.toThrow(
-      'Google API request failed with status 429: Too Many Requests'
-    );
+    expect((await googleClient.search(query)).queries[0].error).toMatchObject({ code: 'rate_limited', status: 429 });
     expect(mockedRequest).toHaveBeenCalledTimes(1);
   });
 });

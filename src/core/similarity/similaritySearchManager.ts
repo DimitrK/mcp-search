@@ -1,3 +1,5 @@
+import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
+import { HttpStatusError } from '../errors';
 import type pino from 'pino';
 import { getEnvironment } from '../../config/environment';
 import { EmbeddingIntegrationService } from '../vector/embeddingIntegrationService';
@@ -303,39 +305,25 @@ export class SimilaritySearchManager {
       );
     }
 
-    // Network/timeout errors
-    if (error.message.includes('timeout') || error.message.includes('ECONNRESET')) {
+    if (error instanceof TimeoutError || error instanceof NetworkError) {
       return new NetworkTimeoutError(
-        `Network timeout during similarity search for ${url}`,
+        `Network failure during similarity search for ${url}`,
         30000,
         error
       );
     }
-
-    // HTTP status errors from embedding service
-    if (error.message.includes('status') && error.message.match(/\d{3}/)) {
-      const statusMatch = error.message.match(/status (\d+)/);
-      const statusCode = statusMatch ? parseInt(statusMatch[1]) : undefined;
-      return new EmbeddingServiceError(
-        `Embedding service error for ${url}: ${error.message}`,
-        statusCode,
-        error
-      );
+    if (error instanceof HttpStatusError) {
+      if (error.status === 429)
+        return new RateLimitError(
+          `Rate limit during similarity search for ${url}`,
+          error.retryAfterMs ?? 0,
+          error
+        );
+      return new EmbeddingServiceError(`Embedding service error for ${url}`, error.status, error);
     }
-
-    // Database connection issues
-    if (error.message.includes('database') || error.message.includes('connection')) {
+    if (error instanceof DatabaseError) {
       return new DatabaseConnectionError(
         `Database error during similarity search for ${url}`,
-        error
-      );
-    }
-
-    // Rate limiting
-    if (error.message.includes('rate') || error.message.includes('429')) {
-      return new RateLimitError(
-        `Rate limit exceeded during similarity search for ${url}`,
-        60000,
         error
       );
     }
