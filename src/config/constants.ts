@@ -27,7 +27,7 @@ export const PLAYWRIGHT_WORKER_POOL = {
 export const EMBEDDING_BATCH_SIZE = 32;
 
 const ERROR_DESCRIPTION =
-  'Tool failures return isError: true with the same {error} JSON object in text content and structuredContent. Error codes: invalid_url, unsupported_scheme, invalid_input, auth_required, forbidden, not_found, rate_limited, http_error, timeout, network_error, extraction_failed, browser_failed, all_queries_failed, internal_error. status and retryAfterMs appear only when supplied. Degraded successes retain note and add warnings: embedding_unavailable or raw_fallback.';
+  'Tool failures return isError: true with the same {error} JSON object in text content and structuredContent. Error codes: invalid_url, unsupported_scheme, blocked_address, invalid_input, auth_required, forbidden, not_found, rate_limited, http_error, timeout, network_error, extraction_failed, browser_failed, all_queries_failed, internal_error. status and retryAfterMs appear only when supplied. Degraded successes retain note and add warnings: embedding_unavailable or raw_fallback.';
 
 export const MCP_TOOL_DESCRIPTIONS = {
   WEB_SEARCH:

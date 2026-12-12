@@ -5,6 +5,7 @@ import { BrowserFailureError, toolErrorResult, UrlInputError, type ToolResult } 
 import { browserContextOptions } from '../core/content/extractors/browserContext';
 import { CONTENT_SELECTORS } from '../core/content/extractors/selectors';
 import { dismissConsentOverlay } from './screenshotOverlays';
+import { assertPublicHttpUrl, BlockedAddressError } from './screenshotAddresses';
 
 interface ScreenshotMetadata {
   url: string;
@@ -21,17 +22,6 @@ interface ScreenshotMetadata {
 interface ScreenshotSuccess {
   [key: string]: unknown;
   content: [{ type: 'text'; text: string }, { type: 'image'; mimeType: 'image/jpeg'; data: string }];
-}
-
-function inputUrl(value: string): string {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new UrlInputError('unsupported_scheme');
-    return url.href;
-  } catch (error) {
-    if (error instanceof UrlInputError) throw error;
-    throw new UrlInputError('invalid_url');
-  }
 }
 
 async function settle(page: Page): Promise<void> {
@@ -83,7 +73,7 @@ export async function handleScreenshot(args: unknown, logger: pino.Logger): Prom
   let context: BrowserContext | undefined;
   let deadline: NodeJS.Timeout | undefined;
   try {
-    const requestedUrl = inputUrl(input.url);
+    const requestedUrl = assertPublicHttpUrl(input.url);
     const work = async (): Promise<ScreenshotSuccess> => {
       let playwright: typeof import('playwright');
       try {
@@ -93,11 +83,28 @@ export async function handleScreenshot(args: unknown, logger: pino.Logger): Prom
         throw new BrowserFailureError();
       }
       context = await browser.newContext(browserContextOptions({ width: input.width, height: input.height }));
+      let blockedRequest = false;
+      await context.route('**/*', async route => {
+        try {
+          assertPublicHttpUrl(route.request().url());
+          await route.continue();
+        } catch {
+          blockedRequest = true;
+          await route.abort();
+        }
+      });
       const page = await context.newPage();
-      await page.goto(requestedUrl, { waitUntil: 'domcontentloaded', timeout: 12000 });
+      try {
+        await page.goto(requestedUrl, { waitUntil: 'domcontentloaded', timeout: 12000 });
+      } catch (cause) {
+        if (blockedRequest) throw new BlockedAddressError();
+        throw cause;
+      }
       await settle(page);
+      if (blockedRequest) throw new BlockedAddressError();
       const warnings = input.dismissOverlays ? await dismissConsentOverlay(page) : [];
       const captured = await frame(page, input.capture, input.quality);
+      if (blockedRequest) throw new BlockedAddressError();
       const finalUrl = page.url();
       const metadata: ScreenshotMetadata = {
         url: finalUrl,
@@ -120,7 +127,7 @@ export async function handleScreenshot(args: unknown, logger: pino.Logger): Prom
   } catch (cause) {
     logger.warn({ cause }, 'Screenshot failed');
     if (cause instanceof Error && cause.message === 'screenshot_deadline') return toolErrorResult(cause, { code: 'timeout' });
-    return toolErrorResult(cause instanceof UrlInputError || cause instanceof BrowserFailureError ? cause : new BrowserFailureError());
+    return toolErrorResult(cause instanceof UrlInputError || cause instanceof BlockedAddressError || cause instanceof BrowserFailureError ? cause : new BrowserFailureError());
   } finally {
     if (deadline) clearTimeout(deadline);
     await context?.close().catch(() => undefined);
