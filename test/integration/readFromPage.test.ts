@@ -199,6 +199,55 @@ describe('readFromPage Integration', () => {
     await rm(directory, { recursive: true, force: true });
   });
 
+  describe('Query term fallback', () => {
+    const alphaResult = {
+      query: 'alpha',
+      results: [
+        { id: 'alpha', text: 'An Alpha match', sectionPath: ['Body', 'Details'], score: 0.5 },
+      ],
+    };
+
+    it.each([
+      { name: 'finds a match beyond the result limit', dimension: 1024, expected: [alphaResult] },
+      {
+        name: 'filters cached chunks from a 3-dimensional index with one read for multiple queries',
+        dimension: 3,
+        expected: [alphaResult, { query: 'missing', results: [] }],
+      },
+    ])('$name', async ({ dimension, expected }) => {
+      const chunks = [
+        { id: 'beta', text: 'Beta content', tokens: 2 },
+        { id: 'gamma', text: 'Gamma content', tokens: 2 },
+        { id: 'alpha', text: 'An Alpha match', tokens: 3, section_path: 'Body|Details' },
+      ];
+      await chunkStore.replaceChunksForUrl(
+        normalizedTestUrl,
+        chunks.map((chunk, index) => ({
+          ...chunk,
+          // Keep the third chunk furthest from zero, the previous fallback's sort order.
+          embedding: [(index + 1) / 10, ...Array(dimension - 1).fill(0)],
+        })),
+        {
+          embeddingConfig: { modelName: 'test-model', dimension },
+          document: { etag: '"cached"' },
+        }
+      );
+      mockClientRequest.mockResolvedValueOnce(notModified('"cached"'));
+      const readChunks = jest.spyOn(chunkStore, 'getAllChunksByUrl');
+      try {
+        const result = await handleReadFromPage(
+          { url: testUrl, query: expected.map(({ query }) => query), maxResults: 1 },
+          logger
+        );
+
+        expect(parseReadFromPageResult(result)).toMatchObject({ queries: expected });
+        expect(readChunks).toHaveBeenCalledTimes(1);
+      } finally {
+        readChunks.mockRestore();
+      }
+    });
+  });
+
   describe('Index refresh consistency', () => {
     beforeEach(() => {
       mockUndiciRequest.mockResolvedValue({

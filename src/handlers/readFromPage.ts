@@ -5,7 +5,7 @@ import { extractContent } from '../core/content/htmlContentExtractor';
 import { extractMetadata } from '../core/content/metadata';
 import { semanticChunker } from '../core/content/chunker';
 import { getDocument, type DocumentRow } from '../core/vector/store/documents';
-import { similaritySearch, getAllChunksByUrl } from '../core/vector/store/chunks';
+import { getAllChunksByUrl } from '../core/vector/store/chunks';
 import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId, withTiming } from '../utils/logger';
 import { getEnvironment } from '../config/environment';
@@ -27,6 +27,33 @@ function isQueryEmpty(query: string | string[] | undefined): boolean {
     return query.length === 0 || query.every(q => !q || (typeof q === 'string' && q.trim() === ''));
   }
   return false;
+}
+
+function filterChunksByQuery<T extends { text: string }>(chunks: T[], query: string): T[] {
+  const terms = query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(term => term.length > 0);
+
+  return chunks.filter(chunk => {
+    const text = chunk.text.toLowerCase();
+    return terms.some(term => text.includes(term));
+  });
+}
+
+async function searchFallbackChunks(
+  url: string,
+  queries: string[],
+  maxResults: number,
+  correlationId: string
+): Promise<{ query: string; results: RelevantChunkType[] }[]> {
+  const chunks = await getAllChunksByUrl(url, { correlationId });
+  return queries.map(query => {
+    const matches = filterChunksByQuery(chunks, query)
+      .slice(0, maxResults)
+      .map(chunk => ({ ...chunk, score: 0.5 }));
+    return { query, results: RelevantChunkMapper.mapChunksToRelevant(matches) };
+  });
 }
 
 const pendingReadsByUrl = new Map<string, Promise<void>>();
@@ -274,26 +301,19 @@ export async function handleReadFromPage(
       // Filter out any null/undefined/empty queries that might have slipped through
       const queries = rawQueries.filter(q => q && typeof q === 'string' && q.trim() !== '');
 
-      try {
-        queryResults = await withTiming(childLogger, 'query.process', async () => {
-          const results: { query: string; results: RelevantChunkType[] }[] = [];
+      queryResults = await withTiming(childLogger, 'query.process', async () => {
+        if (unindexedChunks) {
+          const chunks = unindexedChunks;
+          return queries.map(query => ({
+            query,
+            results: filterChunksByQuery(chunks, query)
+              .slice(0, input.maxResults)
+              .map(chunk => ({ ...chunk, score: 0.5 })),
+          }));
+        }
 
-          if (unindexedChunks) {
-            const chunks = unindexedChunks;
-            return queries.map(query => {
-              const terms = query.trim().toLowerCase().split(/\s+/);
-              return {
-                query,
-                results: chunks
-                  .filter(chunk => terms.some(term => chunk.text.toLowerCase().includes(term)))
-                  .slice(0, input.maxResults)
-                  .map(chunk => ({ ...chunk, score: 0.5 })),
-              };
-            });
-          }
-
-          if (searchManager) {
-            // Use manager for parallel query processing
+        if (searchManager) {
+          try {
             const similarityResults = await searchManager.searchMultiple(
               queries,
               normalizedUrl,
@@ -301,88 +321,38 @@ export async function handleReadFromPage(
               { correlationId }
             );
 
-            // Map results to expected format
-            for (const query of queries) {
-              const chunks = similarityResults.get(query) || [];
-              results.push({
-                query,
-                results: RelevantChunkMapper.mapChunksToRelevant(chunks),
-              });
-            }
-          } else {
-            // Fallback: Return raw chunks without semantic scoring
-            childLogger.debug({}, 'Using fallback content retrieval without embeddings');
-
-            for (const query of queries) {
-              // Simple text matching fallback - get chunks that contain query terms
-              const queryTerms = query.toLowerCase().split(/\s+/);
-
-              try {
-                // Try to get any existing chunks for basic content return
-                const rawResults = await similaritySearch(
-                  normalizedUrl,
-                  Array(1024).fill(0), // Dummy embedding
-                  input.maxResults,
-                  1024 // dummy dimension
-                );
-
-                const matchingChunks = rawResults
-                  .filter(chunk => {
-                    const chunkText = chunk.text.toLowerCase();
-                    return queryTerms.some(term => chunkText.includes(term));
-                  })
-                  .slice(0, input.maxResults)
-                  .map(chunk => ({
-                    id: chunk.id,
-                    text: chunk.text,
-                    score: 0.5, // Default score for fallback
-                    sectionPath: chunk.section_path ? chunk.section_path.split('|') : undefined,
-                  }));
-
-                results.push({
-                  query,
-                  results: matchingChunks,
-                });
-              } catch (searchError) {
-                childLogger.warn({ error: searchError }, 'Fallback search also failed');
-                throw searchError;
-              }
-            }
-          }
-
-          return results;
-        });
-      } catch (queryError) {
-        if (
-          queryError instanceof EmbeddingError ||
-          (queryError instanceof Error && 'type' in queryError && queryError.type === 'embedding')
-        ) {
-          note = 'Embedding service unavailable; returning content without semantic search';
-          if (!warnings.includes('embedding_unavailable')) warnings.push('embedding_unavailable');
-        }
-
-        // Use fallback query processing
-        queryResults = [];
-        for (const query of queries) {
-          try {
-            const rawResults = await similaritySearch(
-              normalizedUrl,
-              Array(1024).fill(0), // Dummy embedding
-              input.maxResults,
-              1024 // dummy dimension
-            );
-
-            const matchingChunks = rawResults.slice(0, input.maxResults);
-            queryResults.push({
+            return queries.map(query => ({
               query,
-              results: RelevantChunkMapper.mapChunksToRelevant(matchingChunks),
-            });
-          } catch (fallbackError) {
-            childLogger.warn({ error: fallbackError, query }, 'Fallback search also failed');
-            throw fallbackError;
+              results: RelevantChunkMapper.mapChunksToRelevant(similarityResults.get(query) || []),
+            }));
+          } catch (queryError) {
+            childLogger.warn({ error: queryError }, 'Similarity search failed');
+            if (
+              queryError instanceof EmbeddingError ||
+              (queryError instanceof Error &&
+                'type' in queryError &&
+                queryError.type === 'embedding')
+            ) {
+              note = 'Embedding service unavailable; returning content without semantic search';
+              if (!warnings.includes('embedding_unavailable'))
+                warnings.push('embedding_unavailable');
+            }
           }
         }
-      }
+
+        childLogger.debug({}, 'Using fallback content retrieval without embeddings');
+        try {
+          return await searchFallbackChunks(
+            normalizedUrl,
+            queries,
+            input.maxResults,
+            correlationId
+          );
+        } catch (fallbackError) {
+          childLogger.warn({ error: fallbackError }, 'Fallback search also failed');
+          throw fallbackError;
+        }
+      });
     }
 
     // Phase 5: Response Construction

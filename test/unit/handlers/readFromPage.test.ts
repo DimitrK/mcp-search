@@ -1,10 +1,12 @@
-import { describe, test, expect, beforeAll, beforeEach } from '@jest/globals';
+import { describe, test, expect, afterEach, beforeAll, beforeEach } from '@jest/globals';
 import { handleReadFromPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
 import { fetchUrl } from '../../../src/core/content/httpContentFetcher';
 import { SimilaritySearchManager } from '../../../src/core/similarity/similaritySearchManager';
-import { TimeoutError } from '../../../src/mcp/errors';
+import { EmbeddingServiceError } from '../../../src/core/similarity/types';
+import { EmbeddingError, TimeoutError } from '../../../src/mcp/errors';
 import { extractContent } from '../../../src/core/content/htmlContentExtractor';
+import { getAllChunksByUrl } from '../../../src/core/vector/store/chunks';
 import { upsertDocument, type DocumentRow } from '../../../src/core/vector/store/documents';
 import type { StoreWithEmbeddingsOptions } from '../../../src/core/vector/embeddingIntegrationService';
 
@@ -64,7 +66,6 @@ jest.mock('../../../src/core/vector/store/documents', () => ({
 }));
 
 jest.mock('../../../src/core/vector/store/chunks', () => ({
-  similaritySearch: jest.fn().mockResolvedValue([]),
   getAllChunksByUrl: jest.fn().mockResolvedValue([
     {
       id: 'chunk-1',
@@ -309,6 +310,87 @@ describe('Read From Page Handler', () => {
     expect(parsedResponse.queries[0].query).toBe('query one');
     expect(parsedResponse.queries[1].query).toBe('query two');
     expect(parsedResponse.queries[2].query).toBe('query three');
+  });
+
+  describe('query term fallback', () => {
+    const url = 'https://example.com/';
+    const matchingChunk = {
+      id: 'alpha',
+      text: 'An Alpha match',
+      score: 0.5,
+      sectionPath: ['Body', 'Details'],
+    };
+
+    beforeEach(() => {
+      jest.mocked(getAllChunksByUrl).mockClear().mockResolvedValueOnce([
+        { id: 'beta', text: 'Beta content' },
+        { id: 'gamma', text: 'Gamma content' },
+        { id: 'alpha', text: 'An Alpha match', section_path: 'Body|Details' },
+      ]);
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    test('ignores a trailing space when matching cached chunks', async () => {
+      await upsertDocument({ url, last_crawled: '2024-01-01T00:00:00Z' });
+      jest
+        .mocked(fetchUrl)
+        .mockResolvedValueOnce({ statusCode: 304, bodyText: '', notModified: true });
+
+      const query = 'alpha ';
+      const result = await handleReadFromPage({ url, query, maxResults: 3 }, mockLogger);
+
+      expect(JSON.parse(result.content[0].text).queries).toEqual([
+        { query, results: [matchingChunk] },
+      ]);
+    });
+
+    test('keeps the warning and note for a classified embedding failure', async () => {
+      jest
+        .spyOn(SimilaritySearchManager.prototype, 'searchMultiple')
+        .mockRejectedValueOnce(new EmbeddingServiceError('Query embedding unavailable', 503));
+
+      const result = await handleReadFromPage({ url, query: ['alpha', 'beta'] }, mockLogger);
+
+      expect(result).not.toHaveProperty('isError');
+      expect(JSON.parse(result.content[0].text)).toMatchObject({
+        warnings: ['embedding_unavailable'],
+        note: 'Embedding service unavailable; returning content without semantic search',
+      });
+    });
+
+    test.each([
+      {
+        name: 'returns only the matching chunk from the last fallback',
+        query: 'missing alpha',
+        results: [matchingChunk],
+      },
+      {
+        name: 'returns no chunks from the last fallback when no term matches',
+        query: 'missing ',
+        results: [],
+      },
+    ])('$name', async ({ query, results }) => {
+      jest
+        .spyOn(SimilaritySearchManager.prototype, 'searchMultiple')
+        .mockRejectedValueOnce(new EmbeddingError('Query embedding unavailable'));
+
+      const result = await handleReadFromPage(
+        { url, query: [query, 'beta'], maxResults: 3 },
+        mockLogger
+      );
+      const payload = JSON.parse(result.content[0].text);
+
+      expect(result).not.toHaveProperty('isError');
+      expect(payload.warnings).toEqual(['embedding_unavailable']);
+      expect(payload.queries).toEqual([
+        { query, results },
+        { query: 'beta', results: [{ id: 'beta', text: 'Beta content', score: 0.5 }] },
+      ]);
+      expect(getAllChunksByUrl).toHaveBeenCalledTimes(1);
+    });
   });
 
   test('should handle forceRefresh parameter', async () => {
