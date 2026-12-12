@@ -30,69 +30,78 @@ interface ProcessedImage {
   downscaled: boolean;
 }
 
-async function renderJpeg(
-  page: Page,
-  source: string,
-  width: number,
-  height: number,
-  quality: number
-) {
-  return page.evaluate(
-    async ({ source, width, height, quality }) => {
-      const image = new Image();
-      image.src = `data:image/jpeg;base64,${source}`;
-      await image.decode();
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const context = canvas.getContext('2d');
-      if (!context) throw new Error('Canvas 2D context unavailable');
-      context.drawImage(image, 0, 0, width, height);
-      const pixels = context.getImageData(0, 0, width, height).data;
-      let sum = 0;
-      let squared = 0;
-      let count = 0;
-      for (let index = 0; index < pixels.length; index += 16) {
-        const luminance =
-          pixels[index] * 0.2126 + pixels[index + 1] * 0.7152 + pixels[index + 2] * 0.0722;
-        sum += luminance;
-        squared += luminance * luminance;
-        count++;
-      }
-      const stddev = Math.sqrt(Math.max(0, squared / count - (sum / count) ** 2));
-      const encoded = canvas.toDataURL('image/jpeg', quality / 100).split(',')[1];
-      return { data: encoded, luminanceStddev: stddev };
-    },
-    { source, width, height, quality }
-  );
-}
-
 export async function processScreenshot(
-  page: Page,
+  decoderPage: Page,
   original: Buffer,
   width: number,
   height: number,
   quality: number
 ): Promise<ProcessedImage> {
   const source = original.toString('base64');
-  const fit = fitDimensions(width, height);
-  let target = fit;
-  let encoded = await renderJpeg(page, source, target.width, target.height, quality);
-  if (encoded.data.length > MAX_BASE64) {
-    encoded = await renderJpeg(page, source, target.width, target.height, Math.min(quality, 65));
-  }
-  let attempts = 0;
-  while (encoded.data.length > MAX_BASE64 && attempts++ < 15) {
-    target = fitDimensions(Math.floor(target.width * 0.85), Math.floor(target.height * 0.85));
-    encoded = await renderJpeg(page, source, target.width, target.height, Math.min(quality, 65));
-  }
-  if (encoded.data.length > MAX_BASE64) throw new Error('JPEG payload remains oversized');
+  const target = fitDimensions(width, height);
+  const encoded = await decoderPage.evaluate(
+    async ({ source, target, quality, maxBase64, maxEdge, maxPixels }) => {
+      const bytes = Uint8Array.from(atob(source), char => char.charCodeAt(0));
+      const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+      try {
+        // CDP rounds scaled clips. Enforce the budget against the decoded dimensions.
+        const exceedsRasterBudget =
+          Math.max(bitmap.width, bitmap.height) > maxEdge ||
+          bitmap.width * bitmap.height > maxPixels;
+        let width = exceedsRasterBudget ? Math.min(bitmap.width, target.width) : bitmap.width;
+        let height = exceedsRasterBudget ? Math.min(bitmap.height, target.height) : bitmap.height;
+        const canvas = document.createElement('canvas');
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('Canvas 2D context unavailable');
+        const draw = () => {
+          canvas.width = width;
+          canvas.height = height;
+          context.drawImage(bitmap, 0, 0, width, height);
+        };
+        const encode = (quality: number) => {
+          const data = canvas.toDataURL('image/jpeg', quality / 100).split(',')[1];
+          if (!data) throw new Error('Canvas JPEG encoding failed');
+          return data;
+        };
+
+        draw();
+        let data = exceedsRasterBudget ? encode(quality) : undefined;
+        if ((data ?? source).length > maxBase64) {
+          const reducedQuality = Math.min(quality, 65);
+          data = encode(reducedQuality);
+          for (let attempts = 0; data.length > maxBase64 && attempts < 15; attempts++) {
+            width = Math.max(1, Math.floor(width * 0.85));
+            height = Math.max(1, Math.floor(height * 0.85));
+            draw();
+            data = encode(reducedQuality);
+          }
+          if (data.length > maxBase64) throw new Error('JPEG payload remains oversized');
+        }
+
+        const pixels = context.getImageData(0, 0, width, height).data;
+        let sum = 0;
+        let squared = 0;
+        let count = 0;
+        for (let index = 0; index < pixels.length; index += 16) {
+          const luminance =
+            pixels[index] * 0.2126 + pixels[index + 1] * 0.7152 + pixels[index + 2] * 0.0722;
+          sum += luminance;
+          squared += luminance * luminance;
+          count++;
+        }
+        const luminanceStddev = Math.sqrt(Math.max(0, squared / count - (sum / count) ** 2));
+        return { data, width, height, luminanceStddev };
+      } finally {
+        bitmap.close();
+      }
+    },
+    { source, target, quality, maxBase64: MAX_BASE64, maxEdge: MAX_EDGE, maxPixels: MAX_PIXELS }
+  );
+  const data = encoded.data ?? source;
   return {
-    data: encoded.data,
-    width: target.width,
-    height: target.height,
-    bytes: Buffer.from(encoded.data, 'base64').byteLength,
-    luminanceStddev: encoded.luminanceStddev,
-    downscaled: target.width < width || target.height < height,
+    ...encoded,
+    data,
+    bytes: Buffer.byteLength(data, 'base64'),
+    downscaled: encoded.width < width || encoded.height < height,
   };
 }

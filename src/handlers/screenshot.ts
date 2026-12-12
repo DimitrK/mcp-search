@@ -235,8 +235,10 @@ export async function handleScreenshot(
       if (blockedRequest) throw new BlockedAddressError();
       const warnings = input.dismissOverlays ? await dismissConsentOverlay(page) : [];
       let captured = await frame(page, input.capture, input.quality);
+      // Keep image processing independent of the captured document's CSP and scripts.
+      const decoderPage = await context.newPage();
       let encoded = await processScreenshot(
-        page,
+        decoderPage,
         captured.image,
         captured.width,
         captured.height,
@@ -246,7 +248,7 @@ export async function handleScreenshot(
         await page.waitForTimeout(1000);
         captured = await frame(page, input.capture, input.quality);
         encoded = await processScreenshot(
-          page,
+          decoderPage,
           captured.image,
           captured.width,
           captured.height,
