@@ -18,6 +18,10 @@ const shutdown = scenario.startsWith('shutdown-');
 const closeBeforeRetirement = scenario.startsWith('shutdown-before-retirement-');
 const blocked = scenario === 'blocked' || scenario.includes('-blocked-');
 const mode = scenario.endsWith('-process') ? 'process' : 'thread';
+const blockedThread = blocked && mode === 'thread';
+// After the query and rollback timeouts, allow up to one second for caller release.
+const retirementBudget = 2 * timeout + 1000;
+const pipeFallbackMs = retirementBudget + 1000;
 const directory = mkdtempSync(join(tmpdir(), 'mcp-busy-worker-'));
 const pipePath = join(directory, 'input.csv');
 const workerPath = fileURLToPath(
@@ -45,24 +49,28 @@ Object.assign(process.env, {
 
 const events = new EventEmitter();
 let started = performance.now();
-const trace = (event: string) =>
-  console.log(`${Math.round(performance.now() - started)} ms ${event}`);
+const trace = (event: string, at = performance.now()) =>
+  console.log(`${Math.round(at - started)} ms ${event}`);
 let workersStarted = 0;
 let workersAlive = 0;
+let retirementRequestedAt: number | undefined;
+let firstWorkerExit: { at: number; code: number | null; signal?: NodeJS.Signals } | undefined;
 
 function trackExit(worker: Worker | ChildProcess) {
-  workersStarted++;
+  const first = ++workersStarted === 1;
   workersAlive++;
-  worker.once('exit', () => {
+  worker.once('exit', (code: number | null, signal?: NodeJS.Signals) => {
+    const at = performance.now();
     workersAlive--;
-    trace(`${mode} exited`);
+    if (first) firstWorkerExit = { at, code, signal };
+    trace(`${mode} exited (${signal ? `signal ${signal}` : `code ${code}`})`, at);
     events.emit('exit');
   });
 }
 
 type Request = { id: number; type: string; sql?: string };
 let queryId: number | undefined;
-let retirementRequested = false;
+let queryError: string | undefined;
 
 function observeRequest(message: Request) {
   if (message.sql === sql) {
@@ -73,8 +81,8 @@ function observeRequest(message: Request) {
     trace('rollback queued');
     events.emit('rollback');
   } else if (message.type === 'retire') {
-    retirementRequested = true;
-    trace('retirement requested');
+    retirementRequestedAt = performance.now();
+    trace('retirement requested', retirementRequestedAt);
     events.emit('retire');
   } else if (message.type === 'close') {
     trace('graceful close sent');
@@ -89,7 +97,10 @@ function observeThread(thread: Worker) {
     observeRequest(message);
   };
   thread.on('message', message => {
-    if (queryId !== undefined && message.id === queryId) events.emit('queryResponse', message);
+    if (queryId !== undefined && message.id === queryId) {
+      queryError = message.error;
+      if (queryError) trace(`DuckDB query rejected: ${queryError}`);
+    }
   });
 }
 
@@ -151,6 +162,42 @@ function traceRejection<T>(label: string, operation: Promise<T>): Promise<T> {
   });
 }
 
+async function assertCallerReleased(
+  label: string,
+  operation: Promise<unknown>,
+  errorAfterExit?: string
+): Promise<void> {
+  const calledAt = performance.now();
+  let message: string | undefined;
+  try {
+    await operation;
+  } catch (error) {
+    assert.ok(error instanceof Error);
+    message = error.message;
+  }
+  const releasedAt = performance.now();
+  const exitedAt = firstWorkerExit?.at;
+  const result = message === undefined ? 'resolved' : `rejected: ${message}`;
+  const exit =
+    exitedAt === undefined ? 'worker still alive' : `exit at ${Math.round(exitedAt - started)} ms`;
+  trace(`${label} ${result} (held ${Math.round(releasedAt - calledAt)} ms, ${exit})`, releasedAt);
+
+  assert.ok(
+    retirementRequestedAt !== undefined,
+    `${label} settled before retirement was requested`
+  );
+  assert.ok(releasedAt - calledAt < retirementBudget, `${label} exceeded the caller-release bound`);
+  if (exitedAt === undefined) {
+    // Allow for millisecond timer rounding when measuring from the send to the rejection.
+    assert.ok(releasedAt - retirementRequestedAt >= 495, `${label} timed out before 500 ms`);
+    assert.equal(message, retirementTimeout.message);
+  } else {
+    // Allow scheduling slack when the exit event and deadline timer are both ready.
+    assert.ok(exitedAt - retirementRequestedAt < 750, `${label} waited for a late worker exit`);
+    assert.equal(message, errorAfterExit);
+  }
+}
+
 try {
   if (blocked) execFileSync('mkfifo', [pipePath]);
   const pool = await getPool();
@@ -161,22 +208,22 @@ try {
   });
 
   const oldSession = await connectToWorker();
-  const readRows = () =>
-    pool.withConnection(conn => promisifyAll(conn, 'SELECT id FROM retirement_probe ORDER BY id'));
+  const readRows = (from = pool) =>
+    from.withConnection(conn => promisifyAll(conn, 'SELECT id FROM retirement_probe ORDER BY id'));
   const query = once(events, 'query');
-  const queryResponse = once(events, 'queryResponse');
   const rollingBack = once(events, 'rollback');
   const retiring = once(events, 'retire');
   const exited = once(events, 'exit');
   started = performance.now();
-  const writer = traceRejection(
+  const writerRejected = assertCallerReleased(
     'writer',
     pool.runInTransaction(async conn => {
       await promisifyRun(conn, 'DELETE FROM retirement_probe');
       await promisifyAll(conn, sql);
-    })
+    }),
+    'Worker operation timeout'
   );
-  void writer.catch(() => {});
+  void writerRejected.catch(() => {});
   const queueReaders = () =>
     Promise.allSettled(
       Array.from({ length: 8 }, (_, i) => traceRejection(`reader ${i + 1}`, readRows()))
@@ -208,43 +255,36 @@ try {
       await query;
       pipe = await openPipeWriter();
     }
-    const fallback = blocked ? setTimeout(releasePipe, 2400) : undefined;
+    const fallback = blocked ? setTimeout(releasePipe, pipeFallbackMs) : undefined;
     let closing: Promise<void> | undefined;
     try {
       if (closeBeforeRetirement) {
         await rollingBack;
         await delay(50);
-        assert.equal(retirementRequested, false, 'close must start before rollback times out');
+        assert.equal(
+          retirementRequestedAt,
+          undefined,
+          'close must start before rollback times out'
+        );
       } else {
         await retiring;
       }
       trace('closeGlobalPool started');
-      closing = traceRejection('first close', closeGlobalPool());
+      closing = assertCallerReleased('first close', closeGlobalPool());
       const totalWhenClosing = pool.getStats().total;
-      const failedClose = blocked && mode === 'thread';
-      const closeResult = failedClose ? assert.rejects(closing, retirementTimeout) : closing;
       await Promise.all([
-        closeResult,
-        assert.rejects(
-          writer,
-          failedClose ? retirementTimeout : { message: 'Worker operation timeout' }
-        ),
+        closing,
+        writerRejected,
         assertReadersRejected(readers, 'Pool is closing'),
       ]);
       trace('writer and all 8 readers released');
-      if (closeBeforeRetirement) {
-        assert.ok(
-          retirementRequested,
-          'shutdown must allow the rollback timeout to request retirement'
-        );
-        assert.ok(
-          performance.now() - started < 2 * timeout + 1000,
-          'shutdown exceeded the retirement budget'
-        );
-      }
+      assert.ok(
+        performance.now() - started < retirementBudget,
+        'shutdown exceeded the retirement budget'
+      );
       if (blocked) assert.notEqual(pipe, undefined, 'callers must settle before I/O is released');
       assert.equal(totalWhenClosing, 0, 'pool must stop accepting leases when shutdown starts');
-      if (failedClose) {
+      if (blockedThread) {
         assert.equal(workersAlive, 1);
         await assert.rejects(traceRejection('second close', closeGlobalPool()), retirementTimeout);
         await delay(90);
@@ -261,15 +301,6 @@ try {
     assert.equal(workersAlive, 0, 'a worker survived shutdown');
     assert.equal(workersStarted, 1, 'a replacement worker started during shutdown');
     trace(`shutdown ${mode}: 8 readers rejected; 0 workers alive`);
-    if (blocked && mode === 'thread') {
-      const reopened = await getPool();
-      assert.notEqual(reopened, pool);
-      const rows = await reopened.withConnection(conn =>
-        promisifyAll(conn, 'SELECT id FROM retirement_probe ORDER BY id')
-      );
-      assert.deepEqual(rows, [{ id: 1 }]);
-      trace('reopened pool read committed rows=[1]');
-    }
   } else if (scenario === 'blocked') {
     await query;
     let pipe: number | undefined = await openPipeWriter();
@@ -283,13 +314,13 @@ try {
         pipe = undefined;
       }
     };
-    const fallback = setTimeout(releasePipe, 4000);
+    const fallback = setTimeout(releasePipe, pipeFallbackMs);
     try {
       const readers = queueReaders();
       await retiring;
       await assert.rejects(oldSession.dbAll('SELECT 1'), /worker terminated/);
       trace('old session rejected');
-      await assert.rejects(writer, retirementTimeout);
+      await writerRejected;
       await assertReadersRejected(readers, retirementTimeout.message);
       assert.notEqual(pipe, undefined, 'writer and readers must settle before I/O is released');
       assert.equal(workersAlive, 1);
@@ -302,21 +333,28 @@ try {
       await exited;
     }
   } else {
-    const [response] = await queryResponse;
+    await writerRejected;
     await exited;
-    assert.match(response.error ?? '', /Interrupted!/i, 'DuckDB must report native cancellation');
-    trace(`DuckDB query rejected: ${response.error}`);
-    await assert.rejects(writer, { message: 'Worker operation timeout' });
   }
 
-  if (!shutdown) {
-    assert.deepEqual(await readRows(), [{ id: 1 }]);
-    await pool.runInTransaction(conn =>
-      promisifyRun(conn, 'INSERT INTO retirement_probe VALUES (2)')
-    );
-    assert.deepEqual(await readRows(), [{ id: 1 }, { id: 2 }]);
-    trace(`timeout=${timeout}ms; committed rows after retirement=[1]; after next write=[1,2]`);
+  assert.ok(firstWorkerExit, 'the original worker must exit');
+  if (mode === 'thread') {
+    assert.equal(firstWorkerExit.code, 0, 'the worker thread must exit cleanly');
+  } else {
+    assert.equal(firstWorkerExit.signal, 'SIGKILL', 'the worker process must be retired');
   }
+  if (mode === 'thread' && !blocked) {
+    assert.match(queryError ?? '', /Interrupted!/i, 'DuckDB must report native cancellation');
+  }
+
+  const recoveredPool = await getPool();
+  if (shutdown) assert.notEqual(recoveredPool, pool);
+  assert.deepEqual(await readRows(recoveredPool), [{ id: 1 }]);
+  await recoveredPool.runInTransaction(conn =>
+    promisifyRun(conn, 'INSERT INTO retirement_probe VALUES (2)')
+  );
+  assert.deepEqual(await readRows(recoveredPool), [{ id: 1 }, { id: 2 }]);
+  trace(`timeout=${timeout}ms; committed rows after retirement=[1]; after next write=[1,2]`);
 } finally {
   try {
     await closeGlobalPool();
