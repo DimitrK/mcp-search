@@ -1508,8 +1508,8 @@ This should be a separate sentence after proper abbreviation handling.`,
   describe('overlap boundaries', () => {
     test('keeps mid-sentence overlap free of synthetic punctuation and measures its length', () => {
       const extraction: ExtractionResult = {
-        markdownContent: '# Run\n\nThe runners took their places. Hold! Keep going\nuntil you reach the last gate.',
-        textContent: 'The runners took their places. Hold! Keep going until you reach the last gate.',
+        markdownContent: '# Run\n\nThe runners waited. Hold! Keep going\n\nuntil you reach the last gate.',
+        textContent: 'The runners waited. Hold! Keep going until you reach the last gate.',
         sectionPaths: ['Run'],
         extractionMethod: 'raw',
         semanticInfo: {

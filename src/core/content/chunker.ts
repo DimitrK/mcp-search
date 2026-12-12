@@ -53,19 +53,14 @@ class SemanticChunker {
       return [];
     }
 
-    // Parse content into structured blocks
-    const blocks = this.parseIntoBlocks(extractionResult);
-
-    if (blocks.length === 0) {
-      return [];
-    }
-
     // Adjust max tokens for chunking to account for overlap that will be added
     const expectedOverlapTokens = Math.ceil(maxTokens * (overlapPercentage / 100));
     const chunkingMaxTokens = Math.max(
       maxTokens - expectedOverlapTokens,
       Math.ceil(maxTokens * 0.7)
     );
+
+    const blocks = this.parseIntoBlocks(extractionResult, chunkingMaxTokens);
 
     // Group blocks into chunks respecting token limits and semantic boundaries
     const rawChunks = this.groupBlocksIntoChunks(blocks, chunkingMaxTokens);
@@ -80,7 +75,7 @@ class SemanticChunker {
 
       return {
         id,
-        text: chunkData.text.trim(),
+        text: chunkData.text,
         tokens,
         sectionPath: chunkData.sectionPath,
         overlapTokens: chunkData.overlapTokens,
@@ -91,7 +86,7 @@ class SemanticChunker {
   /**
    * Parse markdown and semantic info into structured content blocks
    */
-  private parseIntoBlocks(extractionResult: ExtractionResult): ContentBlock[] {
+  private parseIntoBlocks(extractionResult: ExtractionResult, maxTokens: number): ContentBlock[] {
     const { markdownContent, semanticInfo } = extractionResult;
 
     if (!semanticInfo) {
@@ -173,6 +168,7 @@ class SemanticChunker {
             currentPosition += nextLine.length + 1;
             j++;
           } else if (!nextLine.trim()) {
+            currentPosition += nextLine.length + 1;
             j++; // Skip empty line within list
           } else {
             break;
@@ -228,6 +224,7 @@ class SemanticChunker {
             currentPosition += nextLine.length + 1;
             j++;
           } else if (!nextLine.trim()) {
+            currentPosition += nextLine.length + 1;
             j++; // Skip empty line within blockquote
           } else {
             break;
@@ -246,7 +243,16 @@ class SemanticChunker {
         continue;
       }
 
-      // Regular paragraph or other content
+      // Join prose only when it immediately follows the previous paragraph.
+      const previousBlock = blocks.at(-1);
+      if (
+        previousBlock?.type === 'paragraph' &&
+        previousBlock.position + previousBlock.text.length + 1 === linePosition
+      ) {
+        previousBlock.text += `\n${line}`;
+        continue;
+      }
+
       blocks.push({
         text: line,
         sectionPath: [...currentSectionPath],
@@ -256,7 +262,15 @@ class SemanticChunker {
       });
     }
 
-    return blocks;
+    return blocks.flatMap(block => {
+      if (block.type !== 'paragraph') return [block];
+
+      const paragraphMaxTokens =
+        maxTokens - this.estimateTokens(this.sectionPrefix(block.sectionPath));
+      return this.estimateTokens(block.text, block.type) > paragraphMaxTokens
+        ? this.splitLargeBlock(block, paragraphMaxTokens)
+        : [block];
+    });
   }
 
   private isTableRow(line: string): boolean {
@@ -363,8 +377,12 @@ class SemanticChunker {
       return false;
     }
 
-    // Token limit would be exceeded
-    if (currentChunk.tokens + blockTokens > maxTokens) {
+    // Include the heading prefix and the blank lines between blocks in the budget.
+    const prefix = this.sectionPrefix(currentChunk.startingSectionPath);
+    const formattingTokens = Math.ceil(
+      (prefix.length + 2 * currentChunk.blocks.length) / this.CHARS_PER_TOKEN
+    );
+    if (currentChunk.tokens + blockTokens + formattingTokens > maxTokens) {
       return true;
     }
 
@@ -421,17 +439,23 @@ class SemanticChunker {
     overlapTokens: number;
   } {
     // Prepend section path as heading for embedding context
-    const contextPrefix =
-      chunkData.startingSectionPath.length > 0
-        ? `# ${chunkData.startingSectionPath.join(' > ')}\n\n`
-        : '';
+    const contextPrefix = this.sectionPrefix(chunkData.startingSectionPath);
 
-    const blockText = chunkData.blocks
-      .map(b => b.text)
-      .join('\n\n')
-      .trim();
+    const { blocks } = chunkData;
+    const blockText = blocks
+      .map((block, index) => {
+        const previous = blocks[index - 1];
+        const sameParagraph =
+          previous?.type === 'paragraph' &&
+          block.type === 'paragraph' &&
+          previous.position + previous.text.length === block.position;
+        return index === 0 || sameParagraph ? block.text : `\n\n${block.text}`;
+      })
+      .join('');
+    // Whitespace at the edges of a paragraph belongs to the source text.
+    const body = blocks[0].type === 'paragraph' ? blockText : blockText.trimStart();
 
-    const text = contextPrefix + blockText;
+    const text = contextPrefix + (blocks.at(-1)?.type === 'paragraph' ? body : body.trimEnd());
 
     // Use the starting section path (where the chunk begins)
     const sectionPath = [...chunkData.startingSectionPath];
@@ -443,16 +467,30 @@ class SemanticChunker {
     };
   }
 
+  private sectionPrefix(sectionPath: string[]): string {
+    return sectionPath.length > 0 ? `# ${sectionPath.join(' > ')}\n\n` : '';
+  }
+
   /**
    * Split a large block that exceeds token limits
    */
   private splitLargeBlock(block: ContentBlock, maxTokens: number): ContentBlock[] {
     const sentences = this.smartSentenceSplit(block.text);
     const splitBlocks: ContentBlock[] = [];
+    const preserveWhitespace = block.type === 'paragraph';
+    // Paragraph fragments have already been split to this budget. An oversized
+    // sentence is kept whole when its fragment is grouped into a chunk.
+    const canSplit = !preserveWhitespace;
+    let position = block.position;
+    let sentenceOffset = 0;
     let currentText = '';
 
     for (const sentence of sentences) {
-      const nextText = (currentText + sentence).trim();
+      const end = sentenceOffset + sentence.length;
+      const span = preserveWhitespace ? block.text.slice(sentenceOffset, end) : sentence;
+      sentenceOffset = end;
+      const combined = currentText + span;
+      const nextText = preserveWhitespace ? combined : combined.trim();
       const nextTokens = this.estimateTokens(nextText, block.type);
 
       if (nextTokens > maxTokens && currentText) {
@@ -460,8 +498,11 @@ class SemanticChunker {
         splitBlocks.push({
           ...block,
           text: currentText,
+          position,
+          canSplit,
         });
-        currentText = sentence.trim();
+        if (preserveWhitespace) position += currentText.length;
+        currentText = preserveWhitespace ? span : span.trim();
       } else {
         currentText = nextText;
       }
@@ -472,6 +513,8 @@ class SemanticChunker {
       splitBlocks.push({
         ...block,
         text: currentText,
+        position,
+        canSplit,
       });
     }
 
