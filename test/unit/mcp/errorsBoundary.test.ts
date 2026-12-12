@@ -52,6 +52,24 @@ const validationCases = [
     ],
   },
   {
+    tool: 'web.screenshot',
+    args: { url: 'https://example.com', width: JSON.parse('1e999') },
+    message: 'width: Expected an integer, received a non-finite number',
+    issues: [
+      {
+        path: ['width'],
+        code: 'invalid_type',
+        message: 'Expected an integer, received a non-finite number',
+      },
+    ],
+  },
+  {
+    tool: 'web.screenshot',
+    args: { url: 'https://example.com', width: 1.5 },
+    message: 'width: Expected an integer',
+    issues: [{ path: ['width'], code: 'invalid_type', message: 'Expected an integer' }],
+  },
+  {
     tool: 'web.search',
     args: { query: false },
     message: 'query: Value does not match any allowed type',

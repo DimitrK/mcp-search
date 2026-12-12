@@ -34,7 +34,19 @@ function describeIssue(issue: Issue, value: unknown): Problem {
 
   switch (issue.code) {
     case 'invalid_type': {
-      switch (issue.expected) {
+      const { expected } = issue;
+      if (
+        (expected === 'integer' || expected === 'int' || expected === 'number') &&
+        typeof value === 'number' &&
+        !Number.isFinite(value)
+      ) {
+        return {
+          code: 'invalid_type',
+          message: 'Expected an integer, received a non-finite number',
+        };
+      }
+
+      switch (expected) {
         case 'integer':
         case 'int':
           return { code: 'invalid_type', message: 'Expected an integer' };
@@ -46,7 +58,7 @@ function describeIssue(issue: Issue, value: unknown): Problem {
           const received = Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
           return {
             code: 'invalid_type',
-            message: `Expected ${issue.expected}, received ${received}`,
+            message: `Expected ${expected}, received ${received}`,
           };
         }
         // Zod 3 also uses invalid_type for non-string enum inputs.
