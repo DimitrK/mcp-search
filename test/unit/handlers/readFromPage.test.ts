@@ -1,6 +1,9 @@
 import { describe, test, expect, beforeAll } from '@jest/globals';
 import { handleReadFromPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
+import { fetchUrl } from '../../../src/core/content/httpContentFetcher';
+import { SimilaritySearchManager } from '../../../src/core/similarity/similaritySearchManager';
+import { TimeoutError } from '../../../src/mcp/errors';
 import { extractContent } from '../../../src/core/content/htmlContentExtractor';
 
 // Mock all external dependencies for unit testing
@@ -167,7 +170,8 @@ describe('Read From Page Handler', () => {
       query: 'search content',
     };
 
-    await expect(handleReadFromPage(invalidInput, mockLogger)).rejects.toThrow(); // Should fail URL validation
+    const result = await handleReadFromPage(invalidInput, mockLogger);
+    expect(JSON.parse(result.content[0].text).error.code).toBe('invalid_url');
   });
 
   test('should handle missing required fields', async () => {
@@ -340,4 +344,62 @@ describe('Read From Page Handler', () => {
     expect(parsedResponse).toHaveProperty('url');
     expect(parsedResponse).toHaveProperty('lastCrawled');
   });
+  test('7. Unsupported schemes and invalid URLs never reach the network', async () => {
+    const mockedFetch = fetchUrl as jest.MockedFunction<typeof fetchUrl>;
+    mockedFetch.mockClear();
+    const ftp = await handleReadFromPage({ url: 'ftp://example.com' }, mockLogger);
+    const malformed = await handleReadFromPage({ url: 'not a url' }, mockLogger);
+    expect(JSON.parse(ftp.content[0].text).error.code).toBe('unsupported_scheme');
+    expect(JSON.parse(malformed.content[0].text).error.code).toBe('invalid_url');
+    expect(mockedFetch).not.toHaveBeenCalled();
+  });
+
+  test('8. Navigation deadline and ECONNREFUSED map to timeout and network_error', async () => {
+    const mockedFetch = fetchUrl as jest.MockedFunction<typeof fetchUrl>;
+    mockedFetch.mockRejectedValueOnce(new TimeoutError('Navigation deadline', 100));
+    const timeout = await handleReadFromPage({ url: 'https://example.com' }, mockLogger);
+    expect(JSON.parse(timeout.content[0].text).error.code).toBe('timeout');
+    mockedFetch.mockRejectedValueOnce(Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+    const network = await handleReadFromPage({ url: 'https://example.com' }, mockLogger);
+    expect(JSON.parse(network.content[0].text).error.code).toBe('network_error');
+  });
+
+  test('16. Embedding failure keeps content with embedding_unavailable warning and note', async () => {
+    const spy = jest.spyOn(SimilaritySearchManager, 'create').mockResolvedValueOnce(null);
+    try {
+      const result = await handleReadFromPage({ url: 'https://example.com' }, mockLogger);
+      const payload = JSON.parse(result.content[0].text);
+      expect(result).not.toHaveProperty('isError');
+      expect(payload.warnings).toContain('embedding_unavailable');
+      expect(payload.note).toContain('Embedding service unavailable');
+    } finally { spy.mockRestore(); }
+  });
+
+  test('Raw fallback keeps its note and metadata.truncated null', async () => {
+    jest.mocked(extractContent).mockResolvedValueOnce({
+      title: 'Raw title',
+      textContent: 'Raw text content',
+      markdownContent: 'Raw text content',
+      sectionPaths: [],
+      extractionMethod: 'raw',
+      note: 'Content extraction severely degraded - raw text only, no HTML structure preserved',
+    });
+    const result = await handleReadFromPage({ url: 'https://example.com' }, mockLogger);
+    const payload = JSON.parse(result.content[0].text);
+    expect(result).not.toHaveProperty('isError');
+    expect(payload.warnings).toContain('raw_fallback');
+    expect(payload.note).toContain('raw text only');
+    expect(payload.metadata.truncated).toBeNull();
+  });
+
+  test('Configuration failure returns internal_error as a tool result', async () => {
+    const spy = jest.spyOn(require('../../../src/config/environment'), 'getEnvironment')
+      .mockImplementationOnce(() => { throw new Error('Invalid configuration'); });
+    try {
+      const result = await handleReadFromPage({ url: 'https://example.com' }, mockLogger);
+      expect(JSON.parse(result.content[0].text).error.code).toBe('internal_error');
+      expect(result).toHaveProperty('isError', true);
+    } finally { spy.mockRestore(); }
+  });
+
 });

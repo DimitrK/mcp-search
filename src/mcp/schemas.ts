@@ -177,7 +177,9 @@ export const SearchResultWithSimilarity = z.object({
   query: z.string(),
   result: z
     .union([SearchProviderResultMinimal, SearchProviderResultFull])
+    .optional()
     .describe('Normalized provider result with optional inPageMatchingReferences added to items'),
+  error: z.unknown().optional(),
 });
 
 export const SearchOutput = z.object({
@@ -186,7 +188,7 @@ export const SearchOutput = z.object({
 
 // web.readFromPage tool schemas
 export const ReadFromPageInput = z.object({
-  url: z.string().url().describe('The URL of the web page to extract and search content from'),
+  url: z.string().describe('The HTTP(S) URL of the web page to extract and search content from'),
   query: z
     .union([z.string(), z.array(z.string())])
     .optional()
@@ -240,6 +242,7 @@ export const ReadFromPageOutput = z.object({
       })
     )
     .describe('Array of query results, one per input query'),
+  warnings: z.array(z.enum(['embedding_unavailable', 'raw_fallback'])).optional(),
   note: z
     .string()
     .optional()

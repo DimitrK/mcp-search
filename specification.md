@@ -83,14 +83,15 @@ export const SearchOutput = z.object({
   queries: z.array(
     z.object({
       query: z.string(),
-      result: z.unknown(), // normalized provider result for that query
+      result: z.unknown().optional(), // normalized provider result for a successful query
+      error: z.unknown().optional(), // typed query failure
     })
   ),
 });
 
 // web.readFromPage tool schemas
 export const ReadFromPageInput = z.object({
-  url: z.string().url(),
+  url: z.string(), // syntactically valid string; URL validation returns a tool error
   query: z.union([z.string(), z.array(z.string())]).optional(),
   forceRefresh: z.boolean().default(false).optional(),
   maxResults: z.number().int().min(1).max(50).default(8).optional(),
@@ -115,6 +116,7 @@ export const ReadFromPageOutput = z.object({
       results: z.array(RelevantChunk),
     })
   ),
+  warnings: z.array(z.enum(['embedding_unavailable', 'raw_fallback'])).optional(),
   note: z.string().optional(),
 });
 ```
@@ -246,15 +248,32 @@ LIMIT ?;
 
 ### Error Handling
 
-- **Error Classification**: `TimeoutError`, `NetworkError`, `ExtractionError`, `EmbeddingError` with structured MCP-compliant responses.
-- **Timeouts**: Produce classified errors including `REQUEST_TIMEOUT_MS` context.
-- **HTTP errors**: 401/403/paywall → respond with `note: 'content protected'` and omit chunks.
-- **Extraction fallback chain**: Readability → Cheerio → Playwright → Raw text stripper (last resort: strip HTML tags).
-- **Embedding failures**: Degrade gracefully by returning longest content blocks with `note: 'embedding provider unavailable; returning raw'`.
-- **Vector search failures**: Fall back to returning full content chunks when similarity search fails.
-- **Database lock contention**: Connection pool with timeout and retry for DuckDB file locking issues.
-- **Network failures**: Single retry for 5xx with exponential backoff and jitter; no retry for 429 rate limits.
-- **Graceful degradation**: Always attempt to return partial results when possible.
+Tool-level failures are normal MCP tool results with `isError: true`. `content[0].text` is a JSON object identical to `structuredContent`:
+
+```json
+{ "error": { "code": "rate_limited", "message": "The server rate limited the request.", "status": 429, "retryAfterMs": 30000 } }
+```
+
+`code` and `message` are required. The server authors one sentence for `message`; consumers use `code`. `status` is present when an HTTP status exists. `retryAfterMs` is a positive integer only when supplied by `Retry-After` on HTTP 429 or 503, parsed from delta-seconds or HTTP-date and capped at 24 hours. Unknown fields are omitted. No `url` or `hint` is emitted.
+
+| Code | Condition |
+| --- | --- |
+| `invalid_url` | Malformed, empty, or non-HTTP(S) URL after normalization |
+| `unsupported_scheme` | Explicit unsupported scheme (`file:`, `data:`, `javascript:`, `ftp:`) |
+| `invalid_input` | Non-URL input validation beyond schema checks |
+| `auth_required` | 401, or 403 with a login or paywall marker |
+| `forbidden` | 403 without a login marker |
+| `not_found` | 404 or 410 |
+| `rate_limited` | 429 or provider rate limit |
+| `http_error` | Other non-2xx response |
+| `timeout` | Request, navigation, or extraction deadline |
+| `network_error` | DNS, refused, reset, or TLS failure |
+| `extraction_failed` | All extractors produced no usable text |
+| `browser_failed` | Browser launch, crash, or navigation abort |
+| `all_queries_failed` | All provider queries failed |
+| `internal_error` | Storage, embedding wiring, or unexpected failure |
+
+A failed crawl retains its provider item fields and adds `error`, including `status` and `retryAfterMs` when available. A failed provider query remains in order as `{ query, error }`; successful queries keep results. If every query fails, the call has `all_queries_failed` and includes every query entry. If provider items exist but every crawl fails, the search call remains a success. `minimal: true` removes the `message` from item and query errors while retaining the other known fields. Embedding failure and browser-to-raw fallback remain successes with `warnings: ["embedding_unavailable"]` and `warnings: ["raw_fallback"]`, respectively, plus the human `note`. Schema-invalid arguments and unknown tools remain JSON-RPC `-32602` and `-32601` errors. No `outputSchema` is advertised.
 
 ### Performance Optimizations
 
@@ -296,8 +315,8 @@ LIMIT ?;
 
 ### MCP Protocol Requirements
 
-- **Tool Registration**: Proper MCP tool metadata with descriptions, input/output schemas.
-- **Error Responses**: MCP-compliant structured error responses with appropriate error codes.
+- **Tool Registration**: MCP tool descriptions and input schemas; no output schema is advertised.
+- **Error Responses**: Mirrored tool error payloads in text and structured content.
 - **Protocol Version**: Target latest MCP protocol version with backward compatibility considerations.
 - **Tool Descriptions**: Clear, agent-friendly descriptions for both tools explaining their purpose and usage.
 - **Schema Validation**: Strict input validation using Zod schemas before processing.
@@ -320,6 +339,7 @@ src/
     webSearch.ts                   # web.search tool implementation
     readFromPage.ts                # web.readFromPage tool implementation
   core/
+    errors/                       # Tool error codes, mapping, and envelopes
     search/
       googleClient.ts              # Google Custom Search API client
       searchProvider.ts            # Provider-neutral search adapter contract

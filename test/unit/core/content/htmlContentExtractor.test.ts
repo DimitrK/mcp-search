@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeAll, afterAll } from '@jest/globals';
 import { createServer } from 'http';
+import { toToolError } from '../../../../src/core/errors';
 import { extractContent } from '../../../../src/core/content/htmlContentExtractor';
 import { extractMetadata } from '../../../../src/core/content/metadata';
 
@@ -7,7 +8,13 @@ describe('HTMLContentExtractor Integration', () => {
   const browserTest = process.env.MCP_SEARCH_RUN_BROWSER_TESTS === 'true' ? test : test.skip;
   const errorPageText = 'This article could not be found.';
   let missingPageRequests = 0;
+  let abortedPageRequests = 0;
   const pageServer = createServer((request, response) => {
+    if (request.url === '/aborted') {
+      abortedPageRequests++;
+      request.socket.destroy();
+      return;
+    }
     response.setHeader('content-type', 'text/html');
     if (request.url === '/missing') {
       missingPageRequests++;
@@ -258,16 +265,16 @@ describe('HTMLContentExtractor Integration', () => {
     expect(result.textContent).not.toContain('This should be removed');
   });
 
-  test('handles completely empty or invalid HTML gracefully', async () => {
-    const emptyHTML = '<html></html>';
+  browserTest('reports extraction_failed for completely empty HTML', async () => {
+    const cause = await extractContent('<html></html>', emptyPageUrl).catch((error: unknown) => error);
+    expect(toToolError(cause).code).toBe('extraction_failed');
+  }, 35000);
 
-    const result = await extractContent(emptyHTML, emptyPageUrl);
-
-    expect(result).toBeDefined();
-    // SPA extraction should fail due to insufficient content and fall back to raw
-    expect(result.extractionMethod).toBe('raw');
-    expect(typeof result.textContent).toBe('string');
-    expect(result.note).toContain('severely degraded');
+  browserTest('empty HTML with aborted navigation reports browser_failed', async () => {
+    const url = new URL('/aborted', emptyPageUrl).href;
+    const cause = await extractContent('<html></html>', url).catch((error: unknown) => error);
+    expect(abortedPageRequests).toBeGreaterThan(0);
+    expect(toToolError(cause).code).toBe('browser_failed');
   }, 35000);
 
   test('preserves section paths across extraction methods', async () => {

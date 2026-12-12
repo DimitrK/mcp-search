@@ -1,348 +1,206 @@
 import type pino from 'pino';
 import {
   SearchInput,
-  SearchOutputType,
-  SearchResultWithSimilarityType,
-  SearchProviderResultMinimalType,
-  SearchProviderResultFullType,
-  SearchProviderItemMinimalType,
+  type SearchOutputType,
+  type SearchResultWithSimilarityType,
 } from '../mcp/schemas';
 import { getEnvironment } from '../config/environment';
 import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId } from '../utils/logger';
 import { InPageMatchingReferencesMapper } from '../core/similarity/mappers/inPageMatchingReferencesMapper';
 import { handleReadFromPage } from './readFromPage';
-import type { PageMetadata } from '../core/content/metadata';
 import type { HandlerContext } from '../mcp/mcpServer';
 import { createSearchProviderFromEnvironment } from '../core/search/searchProviderFactory';
+import {
+  minimalToolError,
+  toToolError,
+  toolErrorResult,
+  UrlInputError,
+  type ToolError,
+  type ToolResult,
+} from '../core/errors';
+import type { SearchProviderResult, SearchQueryResult } from '../core/search/searchProvider';
 
-/**
- * Fetches and indexes a URL using readFromPage, returning similarity search results
- * Reuses the readFromPage handler to avoid code duplication
- * Note: Does not pass context to readFromPage since webSearch manages its own progress
- */
+interface PageSearch {
+  chunks: Array<{ id: string; text: string; score: number; sectionPath?: string[] }>;
+  lastCrawled?: string;
+  metadata?: unknown;
+  error?: ToolError;
+}
+
 async function fetchAndSearchUrl(
   url: string,
   query: string,
   logger: pino.Logger,
-  correlationId: string,
   includeMetadata: boolean
-): Promise<{
-  url: string;
-  chunks: Array<{ id: string; text: string; score: number; sectionPath?: string[] }>;
-  lastCrawled?: string;
-  metadata?: PageMetadata | null;
-}> {
-  const childLogger = logger.child({ correlationId, url });
-
+): Promise<PageSearch> {
   try {
-    // Reuse readFromPage handler which handles crawling, indexing, and similarity search
-    // Don't pass context here - webSearch manages its own progress reporting
-    // Use higher maxResults (30) to capture all relevant chunks above threshold
-    // These will be consolidated by the similarity search pipeline
-    const result = await handleReadFromPage(
-      {
-        url,
-        query, // Use the actual search query for context
-        maxResults: 30, // Higher limit to get all relevant chunks above threshold
-        includeMetadata,
-      },
-      logger,
-      undefined // No progress context - parent handles it
+    const response = await handleReadFromPage(
+      { url, query, maxResults: 30, includeMetadata },
+      logger
     );
-
-    // Parse the response to extract relevant chunks
-    const parsedResponse = JSON.parse(result.content[0].text);
-    const relevantChunks = parsedResponse.queries?.[0]?.results || [];
-
-    childLogger.debug(
-      { chunkCount: relevantChunks.length },
-      'Successfully fetched and searched URL'
-    );
-
-    return {
-      url,
-      chunks: relevantChunks,
-      lastCrawled: parsedResponse.lastCrawled,
-      metadata: parsedResponse.metadata,
+    // A read error is a normal MCP result, so check it before interpreting page data.
+    if ('isError' in response && response.isError) {
+      return { chunks: [], error: response.structuredContent.error };
+    }
+    const page = JSON.parse(response.content[0].text) as {
+      queries?: Array<{ results?: PageSearch['chunks'] }>;
+      lastCrawled?: string;
+      metadata?: unknown;
     };
-  } catch (error) {
-    childLogger.warn({ error }, 'Failed to fetch and search URL - returning empty results');
-    return { url, chunks: [], lastCrawled: undefined };
+    return {
+      chunks: page.queries?.[0]?.results ?? [],
+      lastCrawled: page.lastCrawled,
+      metadata: page.metadata,
+    };
+  } catch (cause) {
+    return { chunks: [], error: toToolError(cause) };
   }
+}
+
+function inputUrlError(url: string): UrlInputError {
+  const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(url)?.[0].toLowerCase();
+  return new UrlInputError(
+    scheme && ['file:', 'data:', 'javascript:', 'ftp:'].includes(scheme)
+      ? 'unsupported_scheme'
+      : 'invalid_url'
+  );
+}
+
+function minimalError(error: ToolError, minimal?: boolean): ToolError | Omit<ToolError, 'message'> {
+  return minimal ? minimalToolError(error) : error;
+}
+
+function minimizeProviderResult(result: Record<string, unknown>): Record<string, unknown> {
+  const { raw: _raw, items, ...rest } = result;
+  return {
+    ...rest,
+    ...(Array.isArray(items) && {
+      items: items.map((item: Record<string, unknown>) => {
+        const { raw: _itemRaw, metadata: _metadata, ...minimal } = item;
+        return minimal;
+      }),
+    }),
+  };
 }
 
 export async function handleWebSearch(
   args: unknown,
   logger: pino.Logger,
   context?: HandlerContext
-): Promise<{ content: { type: 'text'; text: string }[] }> {
+): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
   const input = SearchInput.parse(args);
-  const correlationId = generateCorrelationId();
-  const childLogger = logger.child({ correlationId });
+  const queries = Array.isArray(input.query) ? input.query : [input.query];
+  const childLogger = logger.child({ correlationId: generateCorrelationId() });
+  let provider;
+  try {
+    provider = createSearchProviderFromEnvironment(getEnvironment(), childLogger);
+  } catch (cause) {
+    return toolErrorResult(cause);
+  }
 
-  childLogger.info({ input }, 'Processing web search request');
+  await context?.sendProgress(0, 100, `Starting ${provider.displayName} search...`);
+  let providerQueries: SearchQueryResult[];
+  try {
+    const response = await provider.search(input.query, {
+      resultsPerQuery: input.resultsPerQuery,
+      topic: input.topic,
+      searchDepth: input.searchDepth,
+      timeRange: input.timeRange,
+    });
+    providerQueries = response.queries;
+  } catch (cause) {
+    providerQueries = queries.map(query => ({ query, error: toToolError(cause) }));
+  }
 
-  const env = getEnvironment();
-  const searchProvider = createSearchProviderFromEnvironment(env, childLogger);
-
-  // Phase 1: Execute provider search
-  await context?.sendProgress(0, 100, `Starting ${searchProvider.displayName} search...`);
-  const rawResult = await searchProvider.search(input.query, {
-    resultsPerQuery: input.resultsPerQuery,
-    topic: input.topic,
-    searchDepth: input.searchDepth,
-    timeRange: input.timeRange,
+  // Keep the caller's order even if a provider returns only its successful queries.
+  const remaining = [...providerQueries];
+  const ordered = queries.map(query => {
+    const index = remaining.findIndex(entry => entry.query === query);
+    if (index >= 0) return remaining.splice(index, 1)[0];
+    return { query, error: toToolError(undefined) };
   });
 
   const enhancedResults: SearchResultWithSimilarityType[] = [];
-
-  // Phase 2: Process each query result
-  for (const queryResult of rawResult.queries) {
-    let enhancedProviderResult: SearchProviderResultMinimalType | SearchProviderResultFullType;
-
-    // Phase 3: Fetch and search URLs if similarity search is enabled
-    if (
-      input.enableSimilaritySearch !== false &&
-      queryResult.result &&
-      typeof queryResult.result === 'object'
-    ) {
-      const googleResult = { ...(queryResult.result as Record<string, unknown>) };
-      const originalItems = googleResult.items as Array<Record<string, unknown>> | undefined;
-      const items = originalItems?.map(item => {
-        const { metadata: _metadata, ...rest } = item;
-        return rest;
+  for (const entry of ordered) {
+    if (entry.error || !entry.result) {
+      enhancedResults.push({
+        query: entry.query,
+        error: minimalError(entry.error ?? toToolError(undefined), input.minimal),
       });
-      if (items) googleResult.items = items;
-
-      if (items && Array.isArray(items)) {
-        // Extract URLs from top 3 results for performance
-        const urls = items
-          .slice(0, 3)
-          .map(item => item.link as string)
-          .filter((url): url is string => typeof url === 'string')
-          .map(url => normalizeUrl(url));
-
-        if (urls.length > 0) {
-          // Phase 3: Fetch and search URLs using readFromPage (handles crawling, indexing, and similarity search)
-          // Progress calculation: 1 step for provider search + 3 steps per URL
-          // Each URL has 3 sub-steps: crawl, embeddings, similarity search
-          const totalSteps = 1 + urls.length * 3;
-          let currentStep = 1; // Provider search completed
-
-          childLogger.debug({ urlCount: urls.length, totalSteps }, 'Fetching and searching URLs');
-          await context?.sendProgress(
-            Math.round((currentStep / totalSteps) * 100),
-            100,
-            `${searchProvider.displayName} search completed. Processing ${urls.length} URL${urls.length > 1 ? 's' : ''}...`
-          );
-
-          // Process URLs with granular progress updates
-          const searchResults: Array<
-            PromiseSettledResult<{
-              url: string;
-              chunks: Array<{ id: string; text: string; score: number; sectionPath?: string[] }>;
-              lastCrawled?: string;
-              metadata?: PageMetadata | null;
-            }>
-          > = [];
-
-          for (let i = 0; i < urls.length; i++) {
-            const url = urls[i];
-            const urlNum = i + 1;
-
-            // Step 1 for this URL: Crawling
-            currentStep++;
-            await context?.sendProgress(
-              Math.round((currentStep / totalSteps) * 100),
-              100,
-              `[${urlNum}/${urls.length}] Crawling page: ${new URL(url).hostname}...`
-            );
-
-            // Small delay to allow progress to be visible
-            await new Promise(resolve => setTimeout(resolve, 10));
-
-            // Step 2 for this URL: Creating embeddings (happens during fetchAndSearchUrl)
-            currentStep++;
-            await context?.sendProgress(
-              Math.round((currentStep / totalSteps) * 100),
-              100,
-              `[${urlNum}/${urls.length}] Creating embeddings...`
-            );
-
-            // Execute the actual work
-            const result = await fetchAndSearchUrl(
-              url,
-              queryResult.query,
-              childLogger,
-              correlationId,
-              input.includeMetadata && !input.minimal
-            ).catch(_error => ({ url, chunks: [], lastCrawled: undefined }));
-
-            // Step 3 for this URL: Similarity search completed
-            currentStep++;
-            await context?.sendProgress(
-              Math.round((currentStep / totalSteps) * 100),
-              100,
-              `[${urlNum}/${urls.length}] Similarity search completed`
-            );
-
-            searchResults.push({
-              status: 'fulfilled' as const,
-              value: result,
-            });
-          }
-
-          // Build a map of URL -> search results
-          const resultsMap = new Map<
-            string,
-            {
-              chunks: Array<{ id: string; text: string; score: number; sectionPath?: string[] }>;
-              lastCrawled?: string;
-              metadata?: PageMetadata | null;
-            }
-          >();
-          for (const result of searchResults) {
-            if (
-              result.status === 'fulfilled' &&
-              (result.value.chunks.length > 0 ||
-                result.value.lastCrawled ||
-                result.value.metadata !== undefined)
-            ) {
-              resultsMap.set(result.value.url, {
-                chunks: result.value.chunks,
-                lastCrawled: result.value.lastCrawled,
-                metadata: result.value.metadata,
-              });
-            }
-          }
-
-          // Integrate semantic matches into provider search items
-          if (resultsMap.size > 0) {
-            const enhancedItems = items.map(item => {
-              const url = item.link as string;
-              if (!url || typeof url !== 'string') return item;
-
-              const normalizedUrl = normalizeUrl(url);
-              const searchResult = resultsMap.get(normalizedUrl);
-
-              if (searchResult) {
-                // Map the chunks to the expected format
-                const consolidatedChunks = searchResult.chunks.map(chunk => ({
-                  id: chunk.id,
-                  text: chunk.text,
-                  score: chunk.score,
-                  section_path: chunk.sectionPath?.join('|'),
-                }));
-
-                return {
-                  ...item,
-                  ...(input.includeMetadata &&
-                    !input.minimal && { metadata: searchResult.metadata ?? null }),
-                  ...(searchResult.chunks.length > 0 && {
-                    inPageMatchingReferences:
-                      InPageMatchingReferencesMapper.mapChunksToInPageMatching(
-                        consolidatedChunks,
-                        searchResult.lastCrawled
-                      ),
-                  }),
-                };
-              }
-
-              return item;
-            });
-
-            // Update the provider result with enhanced items
-            googleResult.items = enhancedItems;
-          }
-        }
-      }
-
-      // Apply minimal filtering
-      enhancedProviderResult = input.minimal
-        ? minimizeProviderResult(googleResult)
-        : (googleResult as SearchProviderResultFullType);
-    } else {
-      // No embedding service or invalid result, just apply minimal filtering
-      const result = { ...(queryResult.result as Record<string, unknown>) };
-      if (Array.isArray(result.items))
-        result.items = result.items.map((item: Record<string, unknown>) => {
-          const { metadata: _metadata, ...rest } = item;
-          return rest;
-        });
-      enhancedProviderResult = input.minimal
-        ? minimizeProviderResult(result)
-        : (result as SearchProviderResultFullType);
+      continue;
     }
 
-    const enhancedResult: SearchResultWithSimilarityType = {
-      query: queryResult.query,
-      result: enhancedProviderResult,
-    };
+    const result: Record<string, unknown> = { ...entry.result };
+    const items = Array.isArray(entry.result.items)
+      ? entry.result.items.map(item => {
+          const { metadata: _metadata, ...providerItem } = item;
+          return providerItem;
+        })
+      : undefined;
 
-    enhancedResults.push(enhancedResult);
-  }
-
-  const searchResult: SearchOutputType = {
-    queries: enhancedResults,
-  };
-
-  await context?.sendProgress(100, 100, 'All searches completed');
-
-  childLogger.info(
-    {
-      totalQueries: enhancedResults.length,
-      queriesWithSimilarity: enhancedResults.filter(r => {
-        const result = r.result as Record<string, unknown>;
-        const items = result.items as Array<Record<string, unknown>> | undefined;
-        return items?.some(item => item.inPageMatchingReferences) || false;
-      }).length,
-    },
-    'Web search with similarity matching completed successfully'
-  );
-
-  return {
-    content: [
-      {
-        type: 'text',
-        text: JSON.stringify(searchResult satisfies SearchOutputType, null, 2),
-      },
-    ],
-  };
-}
-
-function minimizeProviderResult(result: Record<string, unknown>): SearchProviderResultMinimalType {
-  const { items, raw: _raw, provider, ...resultMetadata } = result;
-  const minimized: SearchProviderResultMinimalType = {
-    ...(resultMetadata as Record<string, unknown>),
-    provider: provider as SearchProviderResultMinimalType['provider'],
-  };
-
-  if (Array.isArray(items)) {
-    minimized.items = items.map(item => {
-      const {
-        title,
-        link,
-        displayLink,
-        snippet,
-        formattedUrl,
-        raw: _itemRaw,
-        metadata: _metadata,
-        ...itemMetadata
-      } = item as Record<string, unknown>;
-
-      const minimalItem: SearchProviderItemMinimalType = {
-        ...(itemMetadata as Record<string, unknown>),
-        title: title as string,
-        link: link as string,
-        displayLink: displayLink as string,
-        snippet: snippet as string,
-        formattedUrl: formattedUrl as string,
-      };
-
-      return minimalItem;
+    if (items && input.enableSimilaritySearch !== false) {
+      const enhancedItems = [...items];
+      for (let index = 0; index < Math.min(items.length, 3); index++) {
+        const item = items[index];
+        const link = item.link;
+        if (typeof link !== 'string') continue;
+        let normalizedUrl: string;
+        try {
+          normalizedUrl = normalizeUrl(link);
+        } catch {
+          enhancedItems[index] = {
+            ...item,
+            error: minimalError(toToolError(inputUrlError(link)), input.minimal),
+          };
+          continue;
+        }
+        await context?.sendProgress(
+          20 + Math.round((index / 3) * 70),
+          100,
+          `Crawling page ${index + 1}...`
+        );
+        const page = await fetchAndSearchUrl(
+          normalizedUrl,
+          entry.query,
+          childLogger,
+          input.includeMetadata && !input.minimal
+        );
+        if (page.error) {
+          enhancedItems[index] = { ...item, error: minimalError(page.error, input.minimal) };
+          continue;
+        }
+        const consolidatedChunks = page.chunks.map(chunk => ({
+          id: chunk.id,
+          text: chunk.text,
+          score: chunk.score,
+          section_path: chunk.sectionPath?.join('|'),
+        }));
+        enhancedItems[index] = {
+          ...item,
+          ...(input.includeMetadata && !input.minimal && { metadata: page.metadata ?? null }),
+          ...(page.chunks.length > 0 && {
+            inPageMatchingReferences: InPageMatchingReferencesMapper.mapChunksToInPageMatching(
+              consolidatedChunks,
+              page.lastCrawled
+            ),
+          }),
+        };
+      }
+      result.items = enhancedItems;
+    } else if (items) {
+      result.items = items;
+    }
+    enhancedResults.push({
+      query: entry.query,
+      result: (input.minimal ? minimizeProviderResult(result) : result) as SearchProviderResult,
     });
   }
 
-  return minimized;
+  await context?.sendProgress(100, 100, 'All searches completed');
+  if (enhancedResults.length > 0 && enhancedResults.every(entry => entry.error)) {
+    return toolErrorResult(undefined, { code: 'all_queries_failed' }, enhancedResults);
+  }
+  const payload: SearchOutputType = { queries: enhancedResults };
+  return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
 }

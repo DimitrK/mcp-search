@@ -96,8 +96,7 @@ describe('DuckDuckGoSearchProvider', () => {
     });
 
     const provider = new DuckDuckGoSearchProvider(2);
-    await expect(provider.search('test query')).rejects.toThrow(
-      'DuckDuckGo API request failed with status 500'
-    );
+    const result = await provider.search('test query');
+    expect(result.queries[0].error).toMatchObject({ code: 'http_error', status: 500 });
   });
 });

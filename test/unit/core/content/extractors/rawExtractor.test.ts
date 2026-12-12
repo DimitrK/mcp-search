@@ -142,16 +142,8 @@ describe('RawExtractor', () => {
     expect(result.extractionMethod).toBe('raw');
   });
 
-  test('handles completely empty HTML', async () => {
-    const result = await extractWithRaw(emptyHTML, {
-      url: 'https://example.com/empty'
-    });
-
-    expect(result).toBeDefined();
-    expect(result.title).toBeUndefined();
-    expect(result.textContent).toBe('');
-    expect(result.sectionPaths).toEqual([]);
-    expect(result.extractionMethod).toBe('raw');
+  test('empty HTML does not produce usable raw text', async () => {
+    await expect(extractWithRaw(emptyHTML, { url: 'https://example.com/empty' })).rejects.toThrow();
   });
 
   test('normalizes whitespace properly', async () => {

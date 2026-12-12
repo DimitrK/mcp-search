@@ -31,6 +31,9 @@ export async function extractWithRaw(
         .split(/\s+/)
         .filter(word => word.length > 0);
 
+      if (!cleaningResult.cleanedText.trim())
+        throw new ExtractionError('No usable text', options.url);
+
       const result = {
         title: cleaningResult.title,
         textContent: cleaningResult.cleanedText,

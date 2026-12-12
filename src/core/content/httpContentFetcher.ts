@@ -4,6 +4,8 @@ import { brotliDecompressSync, gunzipSync, inflateSync } from 'zlib';
 import { getEnvironment } from '../../config/environment';
 import { withTiming, createChildLogger, generateCorrelationId } from '../../utils/logger';
 import { TimeoutError, NetworkError } from '../../mcp/errors';
+import { HttpStatusError } from '../errors';
+import { parseRetryAfter } from './retryAfter';
 
 export interface FetchOptions {
   etag?: string;
@@ -153,8 +155,13 @@ export async function fetchUrl(url: string, options: FetchOptions = {}): Promise
     log.debug({ bufferSize: buf.length }, 'About to convert buffer to UTF-8 string...');
     const bodyText = buf.toString('utf8');
     log.debug({ textLength: bodyText.length }, 'UTF-8 string conversion completed');
-    if (statusCode >= 400) {
-      throw new NetworkError('HTTP error', statusCode);
+    if (statusCode < 200 || statusCode >= 300) {
+      const retryAfterMs =
+        statusCode === 429 || statusCode === 503
+          ? parseRetryAfter(res.headers?.['retry-after'] as string | string[] | undefined)
+          : undefined;
+      const authMarker = statusCode === 403 && /\b(?:sign\s?in|log\s?in|paywall)\b/i.test(bodyText);
+      throw new HttpStatusError(statusCode, authMarker, retryAfterMs);
     }
 
     // NOW it's safe to close the client - body has been fully processed

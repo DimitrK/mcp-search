@@ -1,3 +1,5 @@
+import { HttpStatusError } from '../../errors';
+import { parseRetryAfter } from '../../content/retryAfter';
 import { request } from 'undici';
 import type pino from 'pino';
 import { z } from 'zod';
@@ -67,7 +69,7 @@ export class TavilySearchProvider extends BatchedSearchProvider {
       ...(options?.timeRange ? { time_range: options.timeRange } : {}),
     };
 
-    const { statusCode, body } = await request(TAVILY_API_URL, {
+    const { statusCode, body, headers } = await request(TAVILY_API_URL, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
@@ -78,7 +80,13 @@ export class TavilySearchProvider extends BatchedSearchProvider {
     const responseBody = await body.json();
 
     if (statusCode < 200 || statusCode >= 300) {
-      throw new Error(`Tavily Search API request failed with status ${statusCode}`);
+      throw new HttpStatusError(
+        statusCode,
+        false,
+        statusCode === 429 || statusCode === 503
+          ? parseRetryAfter(headers?.['retry-after'] as string | string[] | undefined)
+          : undefined
+      );
     }
 
     const parsed = TavilySearchResponseSchema.parse(responseBody);

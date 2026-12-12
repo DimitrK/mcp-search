@@ -1,6 +1,7 @@
 import * as cheerio from 'cheerio';
+import { BrowserFailureError } from '../../errors';
 import type { ExtractionResult, ExtractorOptions } from '../types/extraction';
-import { ExtractionError } from '../../../mcp/errors';
+import { ExtractionError, TimeoutError } from '../../../mcp/errors';
 import { createChildLogger, withTiming } from '../../../utils/logger';
 import {
   HEADING_SELECTORS,
@@ -143,7 +144,7 @@ async function withTimeout<T>(
 
   try {
     return await new Promise<T>((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      timer = setTimeout(() => reject(new TimeoutError(message, timeoutMs)), timeoutMs);
       timer.unref?.();
       operation.then(resolve, reject);
     });
@@ -154,7 +155,11 @@ async function withTimeout<T>(
   }
 }
 
-async function navigate(page: SpaPage, url: string): Promise<void> {
+async function navigate(
+  page: SpaPage,
+  url: string,
+  insufficientContentMessage?: string
+): Promise<void> {
   const response = await withTimeout(
     page.goto(url, {
       waitUntil: 'domcontentloaded',
@@ -165,7 +170,13 @@ async function navigate(page: SpaPage, url: string): Promise<void> {
   );
   const status = response?.status();
   if (status !== undefined && status >= 400) {
-    throw new Error(`URL navigation returned HTTP ${status}`);
+    const navigationMessage = `URL navigation returned HTTP ${status}`;
+    throw new ExtractionError(
+      insufficientContentMessage
+        ? `${insufficientContentMessage} (${navigationMessage})`
+        : navigationMessage,
+      url
+    );
   }
 
   await page.waitForTimeout(SPA_EXTRACTION_OPTIONS.navigationSettleMs);
@@ -289,10 +300,7 @@ export async function extractWithSpa(
           },
           'Playwright not available for SPA extraction'
         );
-        throw new ExtractionError(
-          'Playwright is required for SPA content extraction. Install with: npm install playwright',
-          options.url
-        );
+        throw new BrowserFailureError();
       }
 
       logger.debug(
@@ -435,25 +443,26 @@ export async function extractWithSpa(
         let extractedData = await extractRenderedPage(page);
         let method = navigateFirst ? 'navigation' : 'setContent';
         const minContentThreshold = 500;
-        if (extractedData.contentLength < minContentThreshold && !navigateFirst) {
-          logger.debug(
-            {
-              event: 'spa_insufficient_content',
-              contentLength: extractedData.contentLength,
-              threshold: minContentThreshold,
-              method,
-            },
-            'Insufficient content from setContent, trying URL navigation'
-          );
-          await navigate(page, options.url);
-          browserSettled = true;
-          extractedData = await extractRenderedPage(page);
-          method = 'navigation';
-        }
         if (extractedData.contentLength < minContentThreshold) {
-          throw new Error(
-            `SPA extraction produced insufficient content: ${extractedData.contentLength} < ${minContentThreshold} characters`
-          );
+          const insufficientContentMessage = `SPA extraction produced insufficient content: ${extractedData.contentLength} < ${minContentThreshold} characters`;
+          if (!navigateFirst) {
+            logger.debug(
+              {
+                event: 'spa_insufficient_content',
+                contentLength: extractedData.contentLength,
+                threshold: minContentThreshold,
+                method,
+              },
+              'Insufficient content from setContent, trying URL navigation'
+            );
+            await navigate(page, options.url, insufficientContentMessage);
+            browserSettled = true;
+            extractedData = await extractRenderedPage(page);
+            method = 'navigation';
+          }
+          if (extractedData.contentLength < minContentThreshold) {
+            throw new ExtractionError(insufficientContentMessage, options.url);
+          }
         }
 
         logger.debug(
@@ -514,10 +523,14 @@ export async function extractWithSpa(
         },
         'SPA extraction failed'
       );
-      throw new ExtractionError(
-        error instanceof Error ? error.message : 'Unknown SPA extraction error',
-        options.url
-      );
+      if (
+        error instanceof TimeoutError ||
+        error instanceof ExtractionError ||
+        error instanceof BrowserFailureError
+      ) {
+        throw error;
+      }
+      throw new BrowserFailureError();
     }
   });
 }

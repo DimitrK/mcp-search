@@ -4,6 +4,8 @@ import { createEmbeddingProvider } from '../../../../src/core/vector/embeddingPr
 import { EmbeddingIntegrationService } from '../../../../src/core/vector/embeddingIntegrationService';
 import type { ContentChunk } from '../../../../src/core/content/chunker';
 import { consolidateOverlappingChunks } from '../../../../src/core/content/chunkConsolidator';
+import { TimeoutError, DatabaseError } from '../../../../src/mcp/errors';
+import { HttpStatusError } from '../../../../src/core/errors';
 import { getEnvironment } from '../../../../src/config/environment';
 
 // Mock dependencies
@@ -222,7 +224,7 @@ describe('SimilaritySearchManager', () => {
       manager = await SimilaritySearchManager.create(mockLogger);
       expect(manager).not.toBeNull();
 
-      mockEmbeddingService.searchSimilar.mockRejectedValue(new Error('Request timeout'));
+      mockEmbeddingService.searchSimilar.mockRejectedValue(new TimeoutError('Request timeout', 30000));
 
       const results = await manager!.searchSimilar('https://example.com', 'test query', 10);
 
@@ -240,7 +242,7 @@ describe('SimilaritySearchManager', () => {
       manager = await SimilaritySearchManager.create(mockLogger);
       expect(manager).not.toBeNull();
 
-      mockEmbeddingService.searchSimilar.mockRejectedValue(new Error('Rate limit exceeded: 429'));
+      mockEmbeddingService.searchSimilar.mockRejectedValue(new HttpStatusError(429));
 
       const results = await manager!.searchSimilar('https://example.com', 'test query', 10);
 
@@ -258,7 +260,7 @@ describe('SimilaritySearchManager', () => {
       manager = await SimilaritySearchManager.create(mockLogger);
       expect(manager).not.toBeNull();
 
-      mockEmbeddingService.searchSimilar.mockRejectedValue(new Error('Database connection failed'));
+      mockEmbeddingService.searchSimilar.mockRejectedValue(new DatabaseError('Database connection failed'));
 
       const results = await manager!.searchSimilar('https://example.com', 'test query', 10);
 
