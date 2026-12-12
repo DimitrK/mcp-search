@@ -8,6 +8,10 @@ import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingInte
 
 const browserDescribe = process.env.SCREENSHOT_BROWSER_TEST === '1' ? describe : describe.skip;
 const logger = pino({ level: 'silent' });
+const hackerNewsCsp =
+  "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/ https://cdnjs.cloudflare.com/; " +
+  "frame-src 'self' https://www.google.com/recaptcha/; style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' https://account.ycombinator.com; frame-ancestors 'self'";
 let acceptCount = 0;
 let rejectCount = 0;
 
@@ -49,6 +53,7 @@ const fixtures: Record<string, string> = {
     `<main style="padding:80px;background:#2864a5;color:white;height:800px">Readable article</main><div class="cookie-banner" style="position:fixed;inset:0;background:#fff"><p>Cookie consent</p><button onclick="fetch('/accept')">Accept all</button><button onclick="fetch('/reject')">Reject all</button></div>`
   ),
   uniform: html('<div style="height:800px;background:white"></div>'),
+  hidden: html('<main hidden>Hidden content</main>'),
   content: html(
     `<main style="position:absolute;left:20px;top:20px;width:300px;height:300px;background:#ccc"><img width="80" height="80" style="position:absolute;left:100px;top:100px" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='80'%3E%3Crect width='80' height='80' fill='rgb(220,50,80)'/%3E%3C/svg%3E"></main>`
   ),
@@ -121,6 +126,12 @@ browserDescribe('screenshot browser lane', () => {
       } else if (path === '/page') {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(html('<img src="/image-redirect">'));
+      } else if (path === '/strict-csp') {
+        response.writeHead(200, {
+          'content-type': 'text/html',
+          'content-security-policy': hackerNewsCsp,
+        });
+        response.end(fixtures.css);
       } else {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(fixtures[path.slice(1)] ?? fixtures.css);
@@ -207,6 +218,15 @@ browserDescribe('screenshot browser lane', () => {
     expect(metadata.requestedUrl).toBeUndefined();
   });
 
+  it('captures visible pixels when the page CSP blocks data URL images', async () => {
+    const { metadata, data } = success(await capture('strict-csp'));
+    const sample = await decode(data, 152, 152);
+    expect([sample.width, sample.height]).toEqual([1280, 800]);
+    expect([metadata.width, metadata.height]).toEqual([sample.width, sample.height]);
+    expect(sample.match).toBeGreaterThanOrEqual(0.95);
+    expect(metadata.warnings).toEqual([]);
+  });
+
   it('reports the final URL and original URL after a redirect', async () => {
     const { metadata } = success(await capture('redirect'));
     expect(metadata.url).toBe(`${fixtureBase}/css`);
@@ -238,6 +258,7 @@ browserDescribe('screenshot browser lane', () => {
     const { metadata, data } = success(await capture('full', { capture: 'fullPage' }));
     expect(metadata.truncated).toBe(true);
     const image = await decode(data);
+    expect([metadata.width, metadata.height]).toEqual([image.width, image.height]);
     const scale = image.height / 4000;
     expect(
       (
@@ -257,6 +278,7 @@ browserDescribe('screenshot browser lane', () => {
       await capture('noisy', { width: 1920, height: 1200, quality: 90 })
     );
     const image = await decode(data);
+    expect([metadata.width, metadata.height]).toEqual([image.width, image.height]);
     expect(data.length).toBeLessThanOrEqual(1_500_000);
     expect(metadata.downscaled).toBe(true);
     expect(metadata.warnings).toContain('downscaled');
@@ -328,15 +350,18 @@ browserDescribe('screenshot browser lane', () => {
     ).toBeGreaterThan(0.8);
   });
 
-  it('maps a missing browser to browser_failed without an image', async () => {
-    const result = await handleScreenshot({ url: `${fixtureBase}/css` }, logger, {
+  it('maps a missing browser or uncapturable content to browser_failed without an image', async () => {
+    const missingBrowser = await handleScreenshot({ url: `${fixtureBase}/css` }, logger, {
       launchBrowser: async () => {
         throw new Error('Chromium executable not found');
       },
     });
-    expect('isError' in result && result.isError).toBe(true);
-    expect(JSON.parse(result.content[0].text).error.code).toBe('browser_failed');
-    expect(result.content).toHaveLength(1);
+    const hiddenContent = await capture('hidden', { capture: 'content' });
+    for (const result of [missingBrowser, hiddenContent]) {
+      expect('isError' in result && result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text).error.code).toBe('browser_failed');
+      expect(result.content).toHaveLength(1);
+    }
   });
 
   it('does not write documents, chunks or embeddings on a default call', async () => {
