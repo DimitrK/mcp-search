@@ -8,11 +8,12 @@ import { existsSync } from 'fs';
 import { logger } from '../../../../utils/logger';
 
 const workerDirectory = dirname(fileURLToPath(import.meta.url));
+const RETIREMENT_GRACE_MS = 500;
 
 let worker: Worker | ChildProcess | null;
 let isInitialized = false;
 let initPromise: Promise<boolean> | null = null;
-let retiringWorker: Promise<void> | undefined;
+let stoppingWorker: Promise<void> | undefined;
 type WorkerMessage = {
   id: number | null | undefined;
   type: string;
@@ -265,7 +266,7 @@ function sendToWorker(
 }
 
 async function getInitializedWorker(): Promise<Worker | ChildProcess> {
-  if (retiringWorker) await retiringWorker;
+  if (stoppingWorker) await stoppingWorker;
   if (!allowRestart && !worker) throw new Error('DB worker not available');
   await ensureInitialized();
   if (!worker) throw new Error('DB worker not available');
@@ -295,34 +296,54 @@ export const dbAll = (sql: string, params?: unknown[]): Promise<unknown[]> =>
   postMessage('all', sql, params) as Promise<unknown[]>;
 
 async function stopWorker(session: Worker | ChildProcess, retire: boolean): Promise<void> {
-  if (worker !== session) return retiringWorker;
+  if (worker !== session) return stoppingWorker;
 
   // Invalidate the session immediately and wait for it to release the database file.
   worker = null;
   isInitialized = false;
   initPromise = null;
   if (retire) rejectAllInflightOperations();
-  retiringWorker = (async () => {
+  const exited = new Promise<void>(resolve => {
+    if (session instanceof Worker || (session.exitCode === null && session.signalCode === null)) {
+      session.once('exit', () => resolve());
+    } else {
+      resolve();
+    }
+  }).then(() => {
+    rejectAllInflightOperations();
+    stoppingWorker = undefined;
+  });
+  const stopped = (async () => {
     const message = { id: nextId++, type: retire ? 'retire' : 'close' };
     if (session instanceof Worker) {
-      const exited = new Promise<void>(resolve => session.once('exit', () => resolve()));
       session.postMessage(message);
-      await exited;
     } else if (session.exitCode === null && session.signalCode === null) {
-      const exited = once(session, 'exit');
+      const exitOrError = once(session, 'exit');
       if (retire) session.kill('SIGKILL');
       else {
         session.send(message, error => {
           if (error) session.kill('SIGTERM');
         });
       }
-      await exited;
+      await exitOrError;
     }
-  })().finally(() => {
-    rejectAllInflightOperations();
-    retiringWorker = undefined;
+    await exited;
+  })();
+
+  // Keep the failed promise as the connection gate until the worker actually exits.
+  stoppingWorker = retire ? withRetirementDeadline(stopped) : stopped;
+  return stoppingWorker;
+}
+
+function withRetirementDeadline(stopped: Promise<void>): Promise<void> {
+  let timer: NodeJS.Timeout;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Database worker retirement timed out after ${RETIREMENT_GRACE_MS}ms`));
+    }, RETIREMENT_GRACE_MS);
+    timer.unref();
   });
-  await retiringWorker;
+  return Promise.race([stopped, deadline]).finally(() => clearTimeout(timer));
 }
 
 function retireWorker(session: Worker | ChildProcess): Promise<void> {
@@ -330,7 +351,7 @@ function retireWorker(session: Worker | ChildProcess): Promise<void> {
 }
 
 export async function closeDb(): Promise<void> {
-  if (retiringWorker) return retiringWorker;
+  if (stoppingWorker) return stoppingWorker;
   const session = worker;
   if (!session) return;
   await initPromise?.catch(() => {});

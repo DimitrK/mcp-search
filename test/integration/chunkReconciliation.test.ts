@@ -19,23 +19,55 @@ import { stableChunkId } from '../../src/utils/contentHash';
 const url = 'https://example.com/article';
 const otherUrl = 'https://example.com/another-article';
 
-test.each([400, 2000])('retiring a busy DuckDB thread survives a %i ms timeout', async timeout => {
+async function runRetirementFixture(timeout: number, scenario: string): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'mcp-busy-worker-'));
   try {
     const { stdout, stderr } = await promisify(execFile)(
       process.execPath,
-      ['--import', require.resolve('tsx'), resolve('test/fixtures/busyWorkerRetirement.ts'), String(timeout)],
-      { cwd: directory, timeout: 27_000 }
+      [
+        '--import',
+        require.resolve('tsx'),
+        resolve('test/fixtures/busyWorkerRetirement.ts'),
+        String(timeout),
+        scenario,
+      ],
+      { env: { ...process.env, TMPDIR: directory, TEMP: directory }, timeout: 27_000 }
     );
     expect(stderr.match(/"msg":"Worker operation timeout"/g)).toHaveLength(2);
     expect(stderr).toContain('Worker rollback could not be confirmed, retiring session');
-    expect(stdout.trim()).toBe(
-      `timeout=${timeout}ms; committed rows after retirement=[1]; after next write=[1,2]`
-    );
+    return stdout;
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
-});
+}
+
+test.each([400, 2000])(
+  'retirement interrupts a busy DuckDB thread after a %i ms timeout',
+  async timeout => {
+    const trace = await runRetirementFixture(timeout, 'interrupt');
+    expect(trace).toContain('DuckDB query rejected: INTERRUPT Error: Interrupted!');
+    expect(trace).toContain('committed rows after retirement=[1]; after next write=[1,2]');
+  }
+);
+
+const testWithNamedPipe = process.platform === 'win32' ? test.skip : test;
+testWithNamedPipe(
+  'retirement releases leases before blocked native I/O ends and recovers after exit',
+  async () => {
+    const trace = await runRetirementFixture(400, 'blocked');
+    expect(trace).toContain('reader 8 rejected: Database worker retirement timed out after 500ms');
+    expect(trace).toContain('fresh acquisition rejected before exit');
+    expect(trace).toContain('committed rows after retirement=[1]; after next write=[1,2]');
+  }
+);
+
+test.each(['thread', 'process'])(
+  'shutdown during %s retirement rejects queued leases',
+  async mode => {
+    const trace = await runRetirementFixture(400, `shutdown-${mode}`);
+    expect(trace).toContain(`shutdown ${mode}: 8 readers rejected; 0 workers alive`);
+  }
+);
 
 function makeChunks(url: string, ...texts: string[]): ContentChunk[] {
   return texts.map(text => ({

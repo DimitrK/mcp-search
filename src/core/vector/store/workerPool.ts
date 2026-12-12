@@ -108,8 +108,11 @@ export class WorkerDuckDbPool {
     await available;
     this.releaseConnection = release;
     try {
+      if (this.isClosed) throw new Error('Pool is closing');
       // Initialization has its own budget. Start statement timers only on a ready session.
-      return await this.connectToSession();
+      const session = await this.connectToSession();
+      if (this.isClosed) throw new Error('Pool is closing');
+      return session;
     } catch (error) {
       this.release();
       throw error;
@@ -157,6 +160,7 @@ export class WorkerDuckDbPool {
           this.log.warn({ error }, 'Worker rollback could not be confirmed, retiring session');
           await ops.retire().catch(error => {
             this.log.error({ error }, 'Worker session retirement failed');
+            throw error;
           });
         }
         throw e;
@@ -173,10 +177,10 @@ export class WorkerDuckDbPool {
   }
 
   async close(): Promise<void> {
+    this.isClosed = true;
     this.log.info('WorkerDuckDbPool closing');
     try {
       await this.ops.closeDb();
-      this.isClosed = true;
       this.log.info('WorkerDuckDbPool closed');
     } catch (error) {
       this.closeFailures++;
