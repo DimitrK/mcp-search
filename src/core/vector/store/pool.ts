@@ -256,9 +256,6 @@ export async function getPool(opts?: { correlationId?: string }): Promise<DuckDb
 export async function closeGlobalPool(): Promise<void> {
   const p = getGlobalPool();
   if (!p) return;
-  try {
-    await p.close();
-  } finally {
-    setGlobalPool(null);
-  }
+  await p.close();
+  if (getGlobalPool() === p) setGlobalPool(null);
 }

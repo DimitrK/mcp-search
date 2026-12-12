@@ -73,7 +73,7 @@ export class WorkerDuckDbPool {
   private readonly ops: DbOps;
   private readonly connectToSession: typeof connectToWorker;
   private connectionAvailable = Promise.resolve();
-  private releaseConnection?: () => void;
+  private activeLease?: { released: Promise<void>; release: () => void };
   private log = logger;
   private closeFailures = 0;
   private isClosed = false;
@@ -99,16 +99,21 @@ export class WorkerDuckDbPool {
   }
 
   private async acquireSession(): ReturnType<typeof connectToWorker> {
+    if (this.isClosed) throw new Error('Pool is closing');
     this.log.debug('WorkerDuckDbPool acquire');
     const available = this.connectionAvailable;
     let release!: () => void;
-    this.connectionAvailable = new Promise<void>(resolve => {
+    const released = new Promise<void>(resolve => {
       release = resolve;
     });
+    this.connectionAvailable = released;
     await available;
-    this.releaseConnection = release;
+    if (this.isClosed) {
+      release();
+      throw new Error('Pool is closing');
+    }
+    this.activeLease = { released, release };
     try {
-      if (this.isClosed) throw new Error('Pool is closing');
       // Initialization has its own budget. Start statement timers only on a ready session.
       const session = await this.connectToSession();
       if (this.isClosed) throw new Error('Pool is closing');
@@ -124,9 +129,9 @@ export class WorkerDuckDbPool {
   }
 
   release(_conn?: WorkerConnShape): void {
-    const release = this.releaseConnection;
-    this.releaseConnection = undefined;
-    release?.();
+    const lease = this.activeLease;
+    this.activeLease = undefined;
+    lease?.release();
   }
 
   async withConnection<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {
@@ -180,6 +185,8 @@ export class WorkerDuckDbPool {
     this.isClosed = true;
     this.log.info('WorkerDuckDbPool closing');
     try {
+      // The active lease may still need its session to roll back or retire.
+      await this.activeLease?.released;
       await this.ops.closeDb();
       this.log.info('WorkerDuckDbPool closed');
     } catch (error) {

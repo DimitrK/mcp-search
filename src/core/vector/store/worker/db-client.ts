@@ -8,7 +8,7 @@ import { existsSync } from 'fs';
 import { logger } from '../../../../utils/logger';
 
 const workerDirectory = dirname(fileURLToPath(import.meta.url));
-const RETIREMENT_GRACE_MS = 500;
+const SHUTDOWN_GRACE_MS = 500;
 
 let worker: Worker | ChildProcess | null;
 let isInitialized = false;
@@ -331,16 +331,19 @@ async function stopWorker(session: Worker | ChildProcess, retire: boolean): Prom
   })();
 
   // Keep the failed promise as the connection gate until the worker actually exits.
-  stoppingWorker = retire ? withRetirementDeadline(stopped) : stopped;
+  stoppingWorker = withShutdownDeadline(stopped, retire ? 'retirement' : 'close');
   return stoppingWorker;
 }
 
-function withRetirementDeadline(stopped: Promise<void>): Promise<void> {
+function withShutdownDeadline(
+  stopped: Promise<void>,
+  action: 'retirement' | 'close'
+): Promise<void> {
   let timer: NodeJS.Timeout;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(new Error(`Database worker retirement timed out after ${RETIREMENT_GRACE_MS}ms`));
-    }, RETIREMENT_GRACE_MS);
+      reject(new Error(`Database worker ${action} timed out after ${SHUTDOWN_GRACE_MS}ms`));
+    }, SHUTDOWN_GRACE_MS);
     timer.unref();
   });
   return Promise.race([stopped, deadline]).finally(() => clearTimeout(timer));

@@ -15,16 +15,17 @@ import { closeDb, connectToWorker } from '../../src/core/vector/store/worker/db-
 const timeout = Number(process.argv[2] ?? '2000');
 const scenario = process.argv[3] ?? 'interrupt';
 const shutdown = scenario.startsWith('shutdown-');
-const mode = scenario === 'shutdown-process' ? 'process' : 'thread';
+const closeBeforeRetirement = scenario.startsWith('shutdown-before-retirement-');
+const blocked = scenario === 'blocked' || scenario.includes('-blocked-');
+const mode = scenario.endsWith('-process') ? 'process' : 'thread';
 const directory = mkdtempSync(join(tmpdir(), 'mcp-busy-worker-'));
 const pipePath = join(directory, 'input.csv');
 const workerPath = fileURLToPath(
   new URL('../../src/core/vector/store/worker/db-worker.js', import.meta.url)
 );
-const sql =
-  scenario === 'blocked'
-    ? `SELECT * FROM read_csv('${pipePath}', columns = {'value': 'INTEGER'}, auto_detect=false, header=false)`
-    : 'SELECT sum(sqrt(i)) FROM range(2000000000) t(i)';
+const sql = blocked
+  ? `SELECT * FROM read_csv('${pipePath}', columns = {'value': 'INTEGER'}, auto_detect=false, header=false)`
+  : 'SELECT sum(sqrt(i)) FROM range(2000000000) t(i)';
 const retirementTimeout = { message: 'Database worker retirement timed out after 500ms' };
 
 Object.assign(process.env, {
@@ -59,22 +60,33 @@ function trackExit(worker: Worker | ChildProcess) {
   });
 }
 
+type Request = { id: number; type: string; sql?: string };
+let queryId: number | undefined;
+let retirementRequested = false;
+
+function observeRequest(message: Request) {
+  if (message.sql === sql) {
+    started = performance.now();
+    queryId = message.id;
+    events.emit('query');
+  } else if (message.sql === 'ROLLBACK') {
+    trace('rollback queued');
+    events.emit('rollback');
+  } else if (message.type === 'retire') {
+    retirementRequested = true;
+    trace('retirement requested');
+    events.emit('retire');
+  } else if (message.type === 'close') {
+    trace('graceful close sent');
+  }
+}
+
 function observeThread(thread: Worker) {
   trackExit(thread);
-  let queryId: number | undefined;
   const postMessage = thread.postMessage.bind(thread);
-  thread.postMessage = (message: { id: number; type: string; sql?: string }) => {
+  thread.postMessage = (message: Request) => {
     postMessage(message);
-    if (message.sql === sql) {
-      started = performance.now();
-      queryId = message.id;
-      events.emit('query');
-    } else if (message.sql === 'ROLLBACK') {
-      trace('rollback queued');
-    } else if (message.type === 'retire') {
-      trace('retirement requested');
-      events.emit('retire');
-    }
+    observeRequest(message);
   };
   thread.on('message', message => {
     if (queryId !== undefined && message.id === queryId) events.emit('queryResponse', message);
@@ -90,12 +102,16 @@ if (mode === 'process') {
       const child: ChildProcess = Reflect.apply(spawn, receiver, args);
       if (args[1]?.[0] === workerPath) {
         trackExit(child);
+        child.send = new Proxy(child.send, {
+          apply(send, receiver, args) {
+            const sent = Reflect.apply(send, receiver, args);
+            observeRequest(args[0]);
+            return sent;
+          },
+        });
         const kill = child.kill.bind(child);
         child.kill = signal => {
-          if (signal === 'SIGKILL') {
-            trace('retirement requested');
-            events.emit('retire');
-          }
+          if (signal === 'SIGKILL') observeRequest({ id: -1, type: 'retire' });
           return kill(signal);
         };
       }
@@ -136,7 +152,7 @@ function traceRejection<T>(label: string, operation: Promise<T>): Promise<T> {
 }
 
 try {
-  if (scenario === 'blocked') execFileSync('mkfifo', [pipePath]);
+  if (blocked) execFileSync('mkfifo', [pipePath]);
   const pool = await getPool();
   await pool.runInTransaction(async conn => {
     await promisifyRun(conn, 'SET threads = 1');
@@ -149,6 +165,7 @@ try {
     pool.withConnection(conn => promisifyAll(conn, 'SELECT id FROM retirement_probe ORDER BY id'));
   const query = once(events, 'query');
   const queryResponse = once(events, 'queryResponse');
+  const rollingBack = once(events, 'rollback');
   const retiring = once(events, 'retire');
   const exited = once(events, 'exit');
   started = performance.now();
@@ -176,20 +193,83 @@ try {
 
   if (shutdown) {
     const readers = queueReaders();
-    await retiring;
-    trace('closeGlobalPool started');
-    const closing = closeGlobalPool();
-    const totalWhenClosing = pool.getStats().total;
-    await closing;
-    trace('closeGlobalPool completed');
-    await assert.rejects(writer, { message: 'Worker operation timeout' });
-    await assertReadersRejected(readers, 'Pool is closing');
+    let pipe: number | undefined;
+    const releasePipe = () => {
+      if (pipe === undefined) return;
+      trace('released native I/O');
+      try {
+        if (workersAlive > 0) writeSync(pipe, '1\n');
+      } finally {
+        closeSync(pipe);
+        pipe = undefined;
+      }
+    };
+    if (blocked) {
+      await query;
+      pipe = await openPipeWriter();
+    }
+    const fallback = blocked ? setTimeout(releasePipe, 2400) : undefined;
+    let closing: Promise<void> | undefined;
+    try {
+      if (closeBeforeRetirement) {
+        await rollingBack;
+        await delay(50);
+        assert.equal(retirementRequested, false, 'close must start before rollback times out');
+      } else {
+        await retiring;
+      }
+      trace('closeGlobalPool started');
+      closing = traceRejection('first close', closeGlobalPool());
+      const totalWhenClosing = pool.getStats().total;
+      const failedClose = blocked && mode === 'thread';
+      const closeResult = failedClose ? assert.rejects(closing, retirementTimeout) : closing;
+      await Promise.all([
+        closeResult,
+        assert.rejects(
+          writer,
+          failedClose ? retirementTimeout : { message: 'Worker operation timeout' }
+        ),
+        assertReadersRejected(readers, 'Pool is closing'),
+      ]);
+      trace('writer and all 8 readers released');
+      if (closeBeforeRetirement) {
+        assert.ok(
+          retirementRequested,
+          'shutdown must allow the rollback timeout to request retirement'
+        );
+        assert.ok(
+          performance.now() - started < 2 * timeout + 1000,
+          'shutdown exceeded the retirement budget'
+        );
+      }
+      if (blocked) assert.notEqual(pipe, undefined, 'callers must settle before I/O is released');
+      assert.equal(totalWhenClosing, 0, 'pool must stop accepting leases when shutdown starts');
+      if (failedClose) {
+        assert.equal(workersAlive, 1);
+        await assert.rejects(traceRejection('second close', closeGlobalPool()), retirementTimeout);
+        await delay(90);
+        assert.equal(workersAlive, 1);
+        await assert.rejects(traceRejection('third close', closeGlobalPool()), retirementTimeout);
+      }
+    } finally {
+      clearTimeout(fallback);
+      releasePipe();
+      if (closing) await exited;
+    }
     await closeGlobalPool();
-    trace('second closeGlobalPool completed');
-    assert.equal(totalWhenClosing, 0, 'pool must stop accepting leases when shutdown starts');
+    trace('closeGlobalPool completed after exit');
     assert.equal(workersAlive, 0, 'a worker survived shutdown');
     assert.equal(workersStarted, 1, 'a replacement worker started during shutdown');
     trace(`shutdown ${mode}: 8 readers rejected; 0 workers alive`);
+    if (blocked && mode === 'thread') {
+      const reopened = await getPool();
+      assert.notEqual(reopened, pool);
+      const rows = await reopened.withConnection(conn =>
+        promisifyAll(conn, 'SELECT id FROM retirement_probe ORDER BY id')
+      );
+      assert.deepEqual(rows, [{ id: 1 }]);
+      trace('reopened pool read committed rows=[1]');
+    }
   } else if (scenario === 'blocked') {
     await query;
     let pipe: number | undefined = await openPipeWriter();

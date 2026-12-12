@@ -69,6 +69,28 @@ test.each(['thread', 'process'])(
   }
 );
 
+test.each(['thread', 'process'])(
+  'shutdown before %s retirement releases queued leases within the retirement budget',
+  async mode => {
+    const trace = await runRetirementFixture(400, `shutdown-before-retirement-${mode}`);
+    expect(trace).toContain(`shutdown ${mode}: 8 readers rejected; 0 workers alive`);
+  }
+);
+
+testWithNamedPipe.each(['thread', 'process'])(
+  'shutdown before %s retirement releases leases while native I/O is blocked',
+  async mode => {
+    const trace = await runRetirementFixture(400, `shutdown-before-retirement-blocked-${mode}`);
+    expect(trace).toContain(`shutdown ${mode}: 8 readers rejected; 0 workers alive`);
+    if (mode === 'thread') {
+      expect(trace).toContain(
+        'third close rejected: Database worker retirement timed out after 500ms'
+      );
+      expect(trace).toContain('reopened pool read committed rows=[1]');
+    }
+  }
+);
+
 function makeChunks(url: string, ...texts: string[]): ContentChunk[] {
   return texts.map(text => ({
     id: stableChunkId(url, ['Article'], text),
