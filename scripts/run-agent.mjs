@@ -1,3 +1,4 @@
+// @ts-check
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import OpenAI from 'openai';
@@ -23,12 +24,15 @@ async function main() {
   console.log('✅ Connected to LM Studio model.');
 
   // 2. Initialize the MCP transport, which will spawn the server
+  /** @type {Record<string, string>} */
+  const env = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined) env[name] = value;
+  }
   const mcpTransport = new StdioClientTransport({
     command: MCP_SERVER_COMMAND,
     args: MCP_SERVER_ARGS,
-    env: {
-      ...process.env,
-    },
+    env,
   });
 
   const mcpClient = new Client({
@@ -47,6 +51,7 @@ async function main() {
 
   // 3. Get the list of available tools from the MCP server
   const { tools } = await mcpClient.listTools();
+  /** @type {OpenAI.ChatCompletionFunctionTool[]} */
   const openAITools = tools.map(tool => ({
     type: 'function',
     function: {
@@ -60,6 +65,7 @@ async function main() {
     openAITools.map(t => t.function.name)
   );
 
+  /** @type {OpenAI.ChatCompletionMessageParam[]} */
   const messages = [
     {
       role: 'user',
@@ -80,19 +86,25 @@ async function main() {
   let responseMessage = response.choices[0].message;
 
   // 5. Loop to handle tool calls until the LLM provides a final response
-  while (responseMessage.tool_calls) {
+  while (responseMessage.tool_calls?.length) {
     console.log('🛠️ LLM requested a tool call...');
     messages.push(responseMessage); // Add LLM's response to message history
 
     for (const toolCall of responseMessage.tool_calls) {
+      if (toolCall.type !== 'function') {
+        throw new Error(`Unsupported tool call type: ${toolCall.type}`);
+      }
       const toolName = toolCall.function.name;
       const toolArgs = JSON.parse(toolCall.function.arguments);
 
       console.log(`📞 Calling tool: ${toolName} with args:`, toolArgs);
 
       // 6. Execute the tool call on the MCP server
-      const { content } = await mcpClient.callTool(toolName, toolArgs);
-      const toolResultText = content[0].text; // Assuming text output
+      const { content } = await mcpClient.callTool({ name: toolName, arguments: toolArgs });
+      const firstBlock = Array.isArray(content) ? content[0] : undefined;
+      if (firstBlock?.type !== 'text') {
+        throw new Error(`Expected a text response from ${toolName}`);
+      }
 
       console.log('📄 Got tool result.');
 
@@ -100,8 +112,7 @@ async function main() {
       messages.push({
         tool_call_id: toolCall.id,
         role: 'tool',
-        name: toolName,
-        content: toolResultText,
+        content: firstBlock.text,
       });
     }
 
