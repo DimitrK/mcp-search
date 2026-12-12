@@ -29,6 +29,30 @@ function isQueryEmpty(query: string | string[] | undefined): boolean {
   return false;
 }
 
+function filterChunksByQuery<T extends { text: string }>(chunks: T[], query: string): T[] {
+  const terms = query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(term => term.length > 0);
+
+  return chunks.filter(chunk => {
+    const text = chunk.text.toLowerCase();
+    return terms.some(term => text.includes(term));
+  });
+}
+
+async function searchFallbackChunks(
+  url: string,
+  query: string,
+  maxResults: number
+): Promise<RelevantChunkType[]> {
+  const rawResults = await similaritySearch(url, Array(1024).fill(0), maxResults, 1024);
+  const matchingChunks = filterChunksByQuery(rawResults, query)
+    .slice(0, maxResults)
+    .map(chunk => ({ ...chunk, score: 0.5 }));
+  return RelevantChunkMapper.mapChunksToRelevant(matchingChunks);
+}
+
 const pendingReadsByUrl = new Map<string, Promise<void>>();
 
 async function acquirePageRead(url: string, log: pino.Logger): Promise<() => void> {
@@ -280,16 +304,12 @@ export async function handleReadFromPage(
 
           if (unindexedChunks) {
             const chunks = unindexedChunks;
-            return queries.map(query => {
-              const terms = query.trim().toLowerCase().split(/\s+/);
-              return {
-                query,
-                results: chunks
-                  .filter(chunk => terms.some(term => chunk.text.toLowerCase().includes(term)))
-                  .slice(0, input.maxResults)
-                  .map(chunk => ({ ...chunk, score: 0.5 })),
-              };
-            });
+            return queries.map(query => ({
+              query,
+              results: filterChunksByQuery(chunks, query)
+                .slice(0, input.maxResults)
+                .map(chunk => ({ ...chunk, score: 0.5 })),
+            }));
           }
 
           if (searchManager) {
@@ -314,34 +334,10 @@ export async function handleReadFromPage(
             childLogger.debug({}, 'Using fallback content retrieval without embeddings');
 
             for (const query of queries) {
-              // Simple text matching fallback - get chunks that contain query terms
-              const queryTerms = query.toLowerCase().split(/\s+/);
-
               try {
-                // Try to get any existing chunks for basic content return
-                const rawResults = await similaritySearch(
-                  normalizedUrl,
-                  Array(1024).fill(0), // Dummy embedding
-                  input.maxResults,
-                  1024 // dummy dimension
-                );
-
-                const matchingChunks = rawResults
-                  .filter(chunk => {
-                    const chunkText = chunk.text.toLowerCase();
-                    return queryTerms.some(term => chunkText.includes(term));
-                  })
-                  .slice(0, input.maxResults)
-                  .map(chunk => ({
-                    id: chunk.id,
-                    text: chunk.text,
-                    score: 0.5, // Default score for fallback
-                    sectionPath: chunk.section_path ? chunk.section_path.split('|') : undefined,
-                  }));
-
                 results.push({
                   query,
-                  results: matchingChunks,
+                  results: await searchFallbackChunks(normalizedUrl, query, input.maxResults),
                 });
               } catch (searchError) {
                 childLogger.warn({ error: searchError }, 'Fallback search also failed');
@@ -365,17 +361,9 @@ export async function handleReadFromPage(
         queryResults = [];
         for (const query of queries) {
           try {
-            const rawResults = await similaritySearch(
-              normalizedUrl,
-              Array(1024).fill(0), // Dummy embedding
-              input.maxResults,
-              1024 // dummy dimension
-            );
-
-            const matchingChunks = rawResults.slice(0, input.maxResults);
             queryResults.push({
               query,
-              results: RelevantChunkMapper.mapChunksToRelevant(matchingChunks),
+              results: await searchFallbackChunks(normalizedUrl, query, input.maxResults),
             });
           } catch (fallbackError) {
             childLogger.warn({ error: fallbackError, query }, 'Fallback search also failed');
