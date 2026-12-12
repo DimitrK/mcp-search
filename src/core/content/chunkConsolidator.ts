@@ -318,19 +318,23 @@ function detectTextOverlap(
     .split(/\s+/)
     .filter(w => w.length > 2);
 
-  const commonWords = words1.filter(word => words2.includes(word));
-  const wordOverlapPercentage = commonWords.length / Math.min(words1.length, words2.length);
+  const minWordCount = Math.min(words1.length, words2.length);
+  // Blank chunks and chunks with only short words can still have character overlap.
+  if (minWordCount > 0) {
+    // Keep repeated words in the match list and in the word counts used for scoring.
+    const words2Set = new Set(words2);
+    const commonWords = words1.filter(word => words2Set.has(word));
 
-  // Check for word-level overlap, but be more flexible for common scenarios
-  if (commonWords.length >= 2) {
-    // Special case: if texts are short and have good word overlap, be more lenient
-    const totalWords = Math.max(words1.length, words2.length);
-    const minThreshold = totalWords <= 5 ? 0.4 : 0.6; // Lower threshold for short texts
+    if (commonWords.length >= 2) {
+      const wordOverlapPercentage = commonWords.length / minWordCount;
+      const totalWords = Math.max(words1.length, words2.length);
+      const minThreshold = totalWords <= 5 ? 0.4 : 0.6; // Lower threshold for short texts
 
-    if (wordOverlapPercentage > minThreshold) {
-      const commonText = commonWords.join(' ');
-      if (commonText.length > bestOverlap.length) {
-        bestOverlap = { length: commonText.length, text: commonText, type: 'word-overlap' };
+      if (wordOverlapPercentage > minThreshold) {
+        const commonText = commonWords.join(' ');
+        if (commonText.length > bestOverlap.length) {
+          bestOverlap = { length: commonText.length, text: commonText, type: 'word-overlap' };
+        }
       }
     }
   }
