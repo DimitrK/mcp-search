@@ -37,6 +37,7 @@ export async function fetchAndPersistDocument(
         last_modified: existing?.last_modified,
         last_crawled: nowIso,
         content_hash: existing?.content_hash,
+        metadata: existing?.metadata ?? null,
       },
       { correlationId: cid }
     );
@@ -61,6 +62,7 @@ export async function fetchAndPersistDocument(
       last_modified: res.lastModified ?? existing?.last_modified,
       last_crawled: nowIso,
       content_hash: contentHash,
+      metadata: null,
     },
     { correlationId: cid }
   );

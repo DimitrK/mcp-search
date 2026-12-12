@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeEach, jest } from '@jest/globals';
 import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPersist';
 import { clearEnvironmentCache } from '../../src/config/environment';
+import { getDocument, upsertDocument } from '../../src/core/vector/store/duckdbVectorStore';
 
 // Simple mock that works around method chaining issues
 const mockRequest = jest.fn() as jest.MockedFunction<any>;
@@ -19,15 +20,16 @@ jest.mock('undici', () => ({
 }));
 jest.mock('@duckdb/node-api', () => {
   let storedDoc: Record<string, unknown> | null = null;
-  const run = jest.fn(async (sql: string) => {
+  const run = jest.fn(async (sql: string, params?: unknown[]) => {
     if (/INSERT OR REPLACE INTO documents/i.test(sql)) {
       storedDoc = {
-        url: 'https://ex.com',
-        title: 'Example',
-        etag: 'e1',
-        last_modified: '2024-01-01',
-        last_crawled: '2024-01-01T00:00:00.000Z',
-        content_hash: '64ec88ca00b268e5ba1a35678a1b5316d212f4f366b2477232534a8aeca37f3c',
+        url: params?.[0],
+        title: params?.[1],
+        etag: params?.[2],
+        last_modified: params?.[3],
+        last_crawled: params?.[4],
+        content_hash: params?.[5],
+        metadata: params?.[6],
       };
     }
   });
@@ -97,5 +99,77 @@ describe('fetchAndPersistDocument integration (200→304)', () => {
     expect(r2.statusCode).toBe(304);
     expect(r2.notModified).toBe(true);
     expect(r2.contentHash).toBe(r1.contentHash);
+  });
+
+  test('15 conditional GET returning 304 preserves stored metadata unchanged', async () => {
+    const metadata = {
+      title: 'Stored',
+      siteName: null,
+      byline: null,
+      publishedAt: null,
+      modifiedAt: null,
+      lang: 'en',
+      canonicalUrl: null,
+      wordCount: 2,
+      truncated: false,
+      sources: {
+        title: 'inferred' as const,
+        siteName: null,
+        byline: null,
+        publishedAt: null,
+        modifiedAt: null,
+        lang: 'inferred' as const,
+        canonicalUrl: null,
+      },
+    };
+    await upsertDocument({ url: 'https://example.com/a', title: 'Stored', etag: 'e1', metadata });
+    mockRequest.mockImplementation(() =>
+      Promise.resolve({
+        statusCode: 304,
+        headers: {},
+        body: {
+          text: () => Promise.resolve(''),
+          arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
+        },
+      })
+    );
+    await fetchAndPersistDocument('https://example.com/a');
+    expect((await getDocument('https://example.com/a'))?.metadata).toEqual(metadata);
+  });
+
+  test('200 body replacement without extraction clears stale metadata', async () => {
+    const metadata = {
+      title: 'Old',
+      siteName: null,
+      byline: null,
+      publishedAt: null,
+      modifiedAt: null,
+      lang: null,
+      canonicalUrl: null,
+      wordCount: 1,
+      truncated: false,
+      sources: {
+        title: 'inferred' as const,
+        siteName: null,
+        byline: null,
+        publishedAt: null,
+        modifiedAt: null,
+        lang: null,
+        canonicalUrl: null,
+      },
+    };
+    await upsertDocument({ url: 'https://example.com/a', title: 'Old', metadata });
+    mockRequest.mockImplementation(() =>
+      Promise.resolve({
+        statusCode: 200,
+        headers: {},
+        body: {
+          text: () => Promise.resolve('<p>new</p>'),
+          arrayBuffer: () => Promise.resolve(new TextEncoder().encode('<p>new</p>').buffer),
+        },
+      })
+    );
+    await fetchAndPersistDocument('https://example.com/a');
+    expect((await getDocument('https://example.com/a'))?.metadata).toBeNull();
   });
 });
