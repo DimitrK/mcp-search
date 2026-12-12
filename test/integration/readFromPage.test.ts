@@ -1,9 +1,14 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from '@jest/globals';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from '@jest/globals';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import pino from 'pino';
+import { clearEnvironmentCache } from '../../src/config/environment';
 import { handleReadFromPage } from '../../src/handlers/readFromPage';
 import { createChildLogger } from '../../src/utils/logger';
 import { closeGlobalPool } from '../../src/core/vector/store/pool';
-import { deleteDocument, getDocument } from '../../src/core/vector/store/documents';
-import { deleteChunksByUrl } from '../../src/core/vector/store/chunks';
+import { getDocument } from '../../src/core/vector/store/documents';
+import * as chunkStore from '../../src/core/vector/store/chunks';
 import * as connection from '../../src/core/vector/store/connection';
 import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
 import { normalizeUrl } from '../../src/utils/urlValidator';
@@ -93,6 +98,35 @@ function pause() {
   return { pending, resume };
 }
 
+function pausePageRetrieval(url: string, queries?: string[]) {
+  const reached = pause();
+  const proceed = pause();
+  const firstQuery = pause();
+  const all = chunkStore.getAllChunksByUrl;
+  const search = SimilaritySearchManager.prototype.searchSimilar;
+  const gate = queries
+    ? jest.spyOn(SimilaritySearchManager.prototype, 'searchSimilar').mockImplementation(
+        async function (this: SimilaritySearchManager, readUrl, query, ...args) {
+          if (readUrl === url && query === queries[1]) {
+            await firstQuery.pending;
+            reached.resume();
+            await proceed.pending;
+          }
+          const results = await search.call(this, readUrl, query, ...args);
+          if (readUrl === url && query === queries[0]) firstQuery.resume();
+          return results;
+        }
+      )
+    : jest.spyOn(chunkStore, 'getAllChunksByUrl').mockImplementation(async (readUrl, options) => {
+        if (readUrl === url) {
+          reached.resume();
+          await proceed.pending;
+        }
+        return all(readUrl, options);
+      });
+  return { reached: reached.pending, resume: proceed.resume, restore: () => gate.mockRestore() };
+}
+
 function requestTargetsEmbeddings(call: MockRequestCall): boolean {
   const request = call[0];
 
@@ -113,16 +147,26 @@ describe('readFromPage Integration', () => {
   // Generate unique URLs for each test to prevent interference
   let testUrl: string;
   let normalizedTestUrl: string;
+  let directory: string;
+  const originalEnvironment = process.env;
 
-  beforeAll(() => {
-    // Set required environment variables for tests
-    process.env.EMBEDDING_SERVER_URL = 'http://localhost:8080';
-    process.env.EMBEDDING_SERVER_API_KEY = 'test-key';
-    process.env.EMBEDDING_MODEL_NAME = 'test-model';
-    process.env.SIMILARITY_THRESHOLD = '0.7'; // Lower threshold for tests
+  beforeAll(async () => {
+    directory = await mkdtemp(join(tmpdir(), 'mcp-read-page-'));
+    process.env = {
+      ...originalEnvironment,
+      DATA_DIR: directory,
+      VECTOR_DB_MODE: 'inline',
+      CONCURRENCY: '2',
+      SKIP_VSS_INSTALL: '1',
+      EMBEDDING_SERVER_URL: 'http://localhost:8080',
+      EMBEDDING_SERVER_API_KEY: 'test-key',
+      EMBEDDING_MODEL_NAME: 'test-model',
+      SIMILARITY_THRESHOLD: '0.7',
+    };
+    clearEnvironmentCache();
   });
 
-  beforeEach(async () => {
+  beforeEach(() => {
     // Generate unique URL for this test to prevent interference between tests
     testUrl = `https://example.com/test-article-${Date.now()}-${Math.random().toString(36).substring(7)}`;
     normalizedTestUrl = normalizeUrl(testUrl);
@@ -144,18 +188,15 @@ describe('readFromPage Integration', () => {
     mockClientRequest = mockUndici.Client().request as MockRequest;
     mockUndiciRequest = mockUndici.request as MockRequest;
 
-    // Clean up any existing test data for this unique URL (should be empty, but just in case)
-    await deleteChunksByUrl(normalizedTestUrl);
-    await deleteDocument(normalizedTestUrl);
-
     // Clear mock call history but preserve implementations
     jest.clearAllMocks();
   });
 
   afterAll(async () => {
-    // Final cleanup - each test has unique URLs, so no specific cleanup needed
-    // Just close the connection pool
     await closeGlobalPool();
+    process.env = originalEnvironment;
+    clearEnvironmentCache();
+    await rm(directory, { recursive: true, force: true });
   });
 
   describe('Index refresh consistency', () => {
@@ -215,7 +256,7 @@ describe('readFromPage Integration', () => {
     );
 
     it('retries an unindexed URL without a validator after its first index fails', async () => {
-      const input = { url: testUrl, query: ['body-new', 'absent'] };
+      const input = { url: testUrl, query: ['body-new', ' absent '] };
       const manager = jest.spyOn(SimilaritySearchManager, 'create').mockResolvedValueOnce(null);
       try {
         mockClientRequest.mockResolvedValueOnce(versionedPage('new'));
@@ -243,58 +284,42 @@ describe('readFromPage Integration', () => {
       async mode => {
         const input = { url: testUrl, includeMetadata: true };
         const query = mode === 'multi-query' ? ['first query', 'second query'] : undefined;
-        const firstQuery = pause();
-        const retrieving = pause();
-        const continueRead = pause();
-        const refreshFetching = pause();
-        let vectorReads = 0;
-        let pausedFullRead = false;
-        const all = connection.promisifyAll;
-        const gate = jest
-          .spyOn(connection, 'promisifyAll')
-          .mockImplementation(async (conn, sql, params) => {
-            if (query && sql.includes('ORDER BY embedding')) {
-              if (++vectorReads === 1) {
-                const rows = await all(conn, sql, params);
-                firstQuery.resume();
-                return rows;
-              }
-              await firstQuery.pending;
-              retrieving.resume();
-              await continueRead.pending;
-            } else if (!query && !pausedFullRead && sql.includes('ORDER BY created_at')) {
-              pausedFullRead = true;
-              retrieving.resume();
-              await continueRead.pending;
-            }
-            return all(conn, sql, params);
-          });
-        mockClientRequest.mockResolvedValueOnce(versionedPage('old'));
-        const reader = handleReadFromPage({ ...input, query }, logger);
+        const gate = pausePageRetrieval(normalizedTestUrl, query);
+        const readerProgress = jest.fn(async (_progress: number) => {});
+        const refreshProgress = jest.fn(async (_progress: number) => {});
+        const refreshLog = jest.fn((_line: string) => {});
+        const refreshLogger = pino({ level: 'debug' }, { write: refreshLog });
+        mockClientRequest
+          .mockResolvedValueOnce(versionedPage('old'))
+          .mockResolvedValueOnce(versionedPage('new'));
+        const reader = handleReadFromPage({ ...input, query }, logger, {
+          sendProgress: readerProgress,
+        });
+        let refresh: typeof reader | undefined;
         try {
-          await Promise.race([retrieving.pending, reader]);
-          mockClientRequest.mockImplementationOnce(async () => {
-            refreshFetching.resume();
-            return versionedPage('new');
+          await expect(Promise.race([gate.reached.then(() => 'retrieval'), reader])).resolves.toBe(
+            'retrieval'
+          );
+          refresh = handleReadFromPage({ ...input, forceRefresh: true }, refreshLogger, {
+            sendProgress: refreshProgress,
           });
-          const refresh = handleReadFromPage({ ...input, forceRefresh: true }, logger);
-          // If the refresh can start while retrieval is paused, give it time to commit.
-          const started = await Promise.race([
-            refreshFetching.pending.then(() => true),
-            new Promise<false>(resolve => setImmediate(() => resolve(false))),
-          ]);
-          if (started) await refresh;
-          continueRead.resume();
+          expect(refreshLog.mock.calls.map(([line]) => JSON.parse(line))).toContainEqual(
+            expect.objectContaining({ url: normalizedTestUrl, msg: 'Waiting for page read' })
+          );
+          gate.resume();
           const [readResult, refreshedResult] = (await Promise.all([reader, refresh])).map(
             parseReadFromPageResult
           );
-          expect(['title-old', 'title-new']).toContain(readResult.title);
-          expect(readResult.metadata).toMatchObject({ title: readResult.title });
-          const expectedBody = readResult.title === 'title-old' ? 'body-old' : 'body-new';
+          const completed = readerProgress.mock.calls.findIndex(([progress]) => progress === 100);
+          expect(refreshProgress.mock.calls[0]).toEqual([0, 100, 'Checking cache...']);
+          expect(refreshProgress.mock.invocationCallOrder[0]).toBeGreaterThan(
+            readerProgress.mock.invocationCallOrder[completed]
+          );
+          expect(readResult).toMatchObject({ title: 'title-old', metadata: { title: 'title-old' } });
           expect(readResult.queries).toHaveLength(query?.length ?? 1);
           for (const result of readResult.queries) {
             expect(result.results.length).toBeGreaterThan(0);
-            for (const chunk of result.results) expect(chunk.text).toContain(expectedBody);
+            for (const chunk of result.results) expect(chunk.text).toContain('body-old');
           }
           expect(refreshedResult).toMatchObject({
             title: 'title-new',
@@ -302,12 +327,92 @@ describe('readFromPage Integration', () => {
           });
           expect(refreshedResult.queries[0].results[0]?.text).toContain('body-new');
         } finally {
-          continueRead.resume();
-          await reader;
-          gate.mockRestore();
+          gate.resume();
+          await Promise.allSettled([reader, refresh]);
+          gate.restore();
         }
       }
     );
+  });
+
+  describe.each(['inline', 'thread', 'process'])('Embedding dimension changes in %s mode', mode => {
+    let dimensionDirectory: string;
+    let suiteEnvironment: NodeJS.ProcessEnv;
+
+    beforeEach(async () => {
+      await closeGlobalPool();
+      suiteEnvironment = process.env;
+      dimensionDirectory = await mkdtemp(join(tmpdir(), 'mcp-read-dimension-'));
+      process.env = {
+        ...suiteEnvironment,
+        DATA_DIR: dimensionDirectory,
+        VECTOR_DB_MODE: mode,
+        VECTOR_DB_WORKER_PATH: resolve('src/core/vector/store/worker/db-worker.js'),
+      };
+      clearEnvironmentCache();
+    });
+
+    afterEach(async () => {
+      await closeGlobalPool();
+      process.env = suiteEnvironment;
+      clearEnvironmentCache();
+      await rm(dimensionDirectory, { recursive: true, force: true });
+    });
+
+    it.each(['full-page', 'multi-query'])('invalidates a paused %s response', async shape => {
+      const query = shape === 'multi-query' ? ['first query', 'second query'] : undefined;
+      const input = { url: testUrl, query };
+      let dimension = 3;
+      mockUndiciRequest.mockImplementation(async () => ({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: createJsonBody({ data: [{ embedding: Array(dimension).fill(0.5) }] }),
+      }));
+      mockClientRequest.mockResolvedValueOnce(versionedPage('old'));
+      if (!query) {
+        const initial = parseReadFromPageResult(await handleReadFromPage(input, logger));
+        expect(initial.queries[0].results[0]?.text).toContain('body-old');
+        mockClientRequest.mockResolvedValueOnce(notModified('"old"'));
+      }
+      const gate = pausePageRetrieval(normalizedTestUrl, query);
+      const reader = handleReadFromPage(input, logger);
+      try {
+        await expect(Promise.race([gate.reached.then(() => 'retrieval'), reader])).resolves.toBe(
+          'retrieval'
+        );
+        expect((await getDocument(normalizedTestUrl))?.etag).toBe('"old"');
+        if (!query) expect(requestEtag(mockClientRequest.mock.lastCall?.[0])).toBe('"old"');
+
+        dimension = 4;
+        mockClientRequest.mockResolvedValueOnce(versionedPage('other'));
+        const other = parseReadFromPageResult(
+          await handleReadFromPage({ url: `${testUrl}-other` }, logger)
+        );
+        expect(other.queries[0].results[0]?.text).toContain('body-other');
+
+        gate.resume();
+        expect(await reader).toMatchObject({
+          isError: true,
+          structuredContent: { error: { code: 'internal_error' } },
+        });
+        expect(await getDocument(normalizedTestUrl)).toBeNull();
+      } finally {
+        gate.resume();
+        await reader;
+        gate.restore();
+      }
+
+      mockClientRequest.mockImplementationOnce(async options =>
+        requestEtag(options) ? notModified('"old"') : versionedPage('new')
+      );
+      const retried = parseReadFromPageResult(await handleReadFromPage(input, logger));
+      expect(requestEtag(mockClientRequest.mock.lastCall?.[0])).toBeUndefined();
+      expect(retried.title).toBe('title-new');
+      expect(retried.queries).toHaveLength(query?.length ?? 1);
+      for (const result of retried.queries) {
+        expect(result.results[0]?.text).toContain('body-new');
+      }
+    });
   });
 
   describe('Complete Pipeline', () => {

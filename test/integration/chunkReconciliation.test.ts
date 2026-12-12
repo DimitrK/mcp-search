@@ -164,8 +164,12 @@ describe('Chunk reconciliation', () => {
   test.each([3, 4])(
     'a failed later insert batch rolls back the refresh with %i-dimensional embeddings',
     async dimension => {
-      await service.storeWithEmbeddings(url, makeChunks(url, 'Previous index.'));
-      await service.storeWithEmbeddings(otherUrl, makeChunks(otherUrl, 'Another page.'));
+      await service.storeWithEmbeddings(url, makeChunks(url, 'Previous index.'), {
+        document: { etag: '"original"' },
+      });
+      await service.storeWithEmbeddings(otherUrl, makeChunks(otherUrl, 'Another page.'), {
+        document: { etag: '"other"' },
+      });
       const original = await getAllChunksByUrl(url);
       const other = await getAllChunksByUrl(otherUrl);
 
@@ -180,6 +184,8 @@ describe('Chunk reconciliation', () => {
 
       expect(await getAllChunksByUrl(url)).toEqual(original);
       expect(await getAllChunksByUrl(otherUrl)).toEqual(other);
+      expect((await getDocument(url))?.etag).toBe('"original"');
+      expect((await getDocument(otherUrl))?.etag).toBe('"other"');
       expect((await service.searchSimilar(url, 'search', 5)).map(chunk => chunk.text)).toEqual([
         'Previous index.',
       ]);

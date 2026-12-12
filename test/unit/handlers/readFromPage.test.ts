@@ -1,10 +1,14 @@
-import { describe, test, expect, beforeAll } from '@jest/globals';
+import { describe, test, expect, beforeAll, beforeEach } from '@jest/globals';
 import { handleReadFromPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
 import { fetchUrl } from '../../../src/core/content/httpContentFetcher';
 import { SimilaritySearchManager } from '../../../src/core/similarity/similaritySearchManager';
 import { TimeoutError } from '../../../src/mcp/errors';
 import { extractContent } from '../../../src/core/content/htmlContentExtractor';
+import { upsertDocument, type DocumentRow } from '../../../src/core/vector/store/documents';
+import type { StoreWithEmbeddingsOptions } from '../../../src/core/vector/embeddingIntegrationService';
+
+const mockDocuments = new Map<string, DocumentRow>();
 
 // Mock all external dependencies for unit testing
 jest.mock('../../../src/core/content/httpContentFetcher', () => ({
@@ -53,8 +57,10 @@ jest.mock('../../../src/core/vector/embeddingProvider', () => ({
 }));
 
 jest.mock('../../../src/core/vector/store/documents', () => ({
-  getDocument: jest.fn().mockResolvedValue(null),
-  upsertDocument: jest.fn().mockResolvedValue(undefined),
+  getDocument: jest.fn(async (url: string) => mockDocuments.get(url) ?? null),
+  upsertDocument: jest.fn(async (doc: DocumentRow) => {
+    mockDocuments.set(doc.url, doc);
+  }),
 }));
 
 jest.mock('../../../src/core/vector/store/chunks', () => ({
@@ -77,7 +83,9 @@ jest.mock('../../../src/core/vector/store/chunks', () => ({
 
 jest.mock('../../../src/core/vector/embeddingIntegrationService', () => ({
   EmbeddingIntegrationService: jest.fn().mockImplementation(() => ({
-    storeWithEmbeddings: jest.fn().mockResolvedValue(undefined),
+    storeWithEmbeddings: jest.fn(async (url: string, _chunks: unknown, options?: StoreWithEmbeddingsOptions) => {
+      if (options?.document) await upsertDocument({ ...options.document, url });
+    }),
     searchSimilar: jest.fn().mockResolvedValue([
       {
         id: 'test-chunk-1',
@@ -92,6 +100,8 @@ jest.mock('../../../src/core/vector/embeddingIntegrationService', () => ({
 
 describe('Read From Page Handler', () => {
   const mockLogger = createChildLogger('test');
+
+  beforeEach(() => mockDocuments.clear());
 
   beforeAll(() => {
     // Set required environment variables

@@ -9,7 +9,7 @@ import { similaritySearch, getAllChunksByUrl } from '../core/vector/store/chunks
 import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId, withTiming } from '../utils/logger';
 import { getEnvironment } from '../config/environment';
-import { EmbeddingError } from '../mcp/errors';
+import { DatabaseError, EmbeddingError } from '../mcp/errors';
 import { toolErrorResult, UrlInputError, type WarningCode, type ToolResult } from '../core/errors';
 import { sha256Hex } from '../utils/contentHash';
 import { SimilaritySearchManager } from '../core/similarity/similaritySearchManager';
@@ -31,13 +31,14 @@ function isQueryEmpty(query: string | string[] | undefined): boolean {
 
 const pendingReadsByUrl = new Map<string, Promise<void>>();
 
-async function acquirePageRead(url: string): Promise<() => void> {
+async function acquirePageRead(url: string, log: pino.Logger): Promise<() => void> {
   const previous = pendingReadsByUrl.get(url);
   let release!: () => void;
   const pending = new Promise<void>(resolve => {
     release = resolve;
   });
   pendingReadsByUrl.set(url, pending);
+  if (previous) log.debug({ url }, 'Waiting for page read');
   await previous;
   return () => {
     if (pendingReadsByUrl.get(url) === pending) pendingReadsByUrl.delete(url);
@@ -89,7 +90,7 @@ export async function handleReadFromPage(
   const warnings: WarningCode[] = [];
 
   // Keep the conditional request, index replacement and all queries on the same page version.
-  const releasePageRead = await acquirePageRead(normalizedUrl);
+  const releasePageRead = await acquirePageRead(normalizedUrl, childLogger);
   try {
     // Phase 1: Content Fetching & Caching Logic
     await context?.sendProgress(0, 100, 'Checking cache...');
@@ -280,7 +281,7 @@ export async function handleReadFromPage(
           if (unindexedChunks) {
             const chunks = unindexedChunks;
             return queries.map(query => {
-              const terms = query.toLowerCase().split(/\s+/);
+              const terms = query.trim().toLowerCase().split(/\s+/);
               return {
                 query,
                 results: chunks
@@ -388,6 +389,11 @@ export async function handleReadFromPage(
     await context?.sendProgress(90, 100, 'Building response...');
     if (!documentMetadata) {
       throw new Error('Internal error: documentMetadata was not set during processing');
+    }
+
+    // Another URL may have reset this model's index while we were retrieving results.
+    if (!unindexedChunks && !(await getDocument(normalizedUrl, { correlationId }))) {
+      throw new DatabaseError('Stored page index was invalidated during retrieval');
     }
 
     const response: ReadFromPageOutputType = {

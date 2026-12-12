@@ -60,6 +60,9 @@ export async function ensureEmbeddingConfigOnConnection(
           `Embedding dimension changed for model ${modelName} - recreating chunks table. ` +
             `This will delete all cached embeddings for this model.`
         );
+        // The replacement table discards every URL's index for this model.
+        // Remove its cached metadata and validators in the same transaction.
+        await promisifyRun(conn, 'DELETE FROM documents');
       }
 
       // Handle chunks table creation/recreation
