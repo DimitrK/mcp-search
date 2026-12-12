@@ -787,6 +787,7 @@ interface SearchInput {
   query: string | string[]; // Search queries
   resultsPerQuery?: number; // 1-50, default 5; adapters cap to provider API limits
   minimal?: boolean; // Return compact normalized result fields, default true
+  includeMetadata?: boolean; // Attach metadata to crawled results, default false; minimal: true overrides it
   enableSimilaritySearch?: boolean; // Enrich top results with page chunks, default true
   topic?: 'general' | 'news' | 'finance'; // Provider hint; Tavily supports all values, Brave supports news filtering
   searchDepth?: 'basic' | 'advanced' | 'fast' | 'ultra-fast'; // Tavily-only provider hint
@@ -809,12 +810,13 @@ interface ReadFromPageInput {
   query?: string | string[]; // Optional. Omit to return all page chunks in document order
   forceRefresh?: boolean; // Skip cache, default false
   maxResults?: number; // 1-50, default 8. Ignored when query is omitted
-  includeMetadata?: boolean; // Extra metadata, default false
+  includeMetadata?: boolean; // Structured page metadata, default true
 }
 
 interface ReadFromPageOutput {
   url: string;
-  title?: string;
+  title: string | null;
+  metadata?: PageMetadata | null; // Omitted only when includeMetadata is false; null for old stored rows
   lastCrawled: string;
   queries: Array<{
     query: string;
@@ -828,6 +830,8 @@ interface ReadFromPageOutput {
   note?: string; // Degradation notices
 }
 ```
+
+`PageMetadata` contains nullable `title`, `siteName`, `byline`, `publishedAt`, `modifiedAt`, `lang`, and `canonicalUrl`; nullable `wordCount` and `truncated`; and `sources` for the seven declared fields. A source is `json-ld`, `meta`, `inferred`, or `null`. Dates are UTC ISO-8601 strings. The metadata title equals the response title. Search adds the same object to each crawled result when `includeMetadata: true` and `minimal: false`, even when no chunks match. `minimal: true` always omits metadata. Old stored rows return `metadata: null`.
 
 ## 🏗️ Contributing
 

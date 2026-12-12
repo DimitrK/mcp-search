@@ -72,6 +72,7 @@ export const SearchInput = z.object({
   query: z.union([z.string(), z.array(z.string())]),
   resultsPerQuery: z.number().int().min(1).max(50).default(5),
   minimal: z.boolean().default(true).optional(),
+  includeMetadata: z.boolean().default(false),
   enableSimilaritySearch: z.boolean().default(true).optional(),
   topic: z.enum(['general', 'news', 'finance']).default('general').optional(),
   searchDepth: z.enum(['basic', 'advanced', 'fast', 'ultra-fast']).default('basic').optional(),
@@ -93,7 +94,7 @@ export const ReadFromPageInput = z.object({
   query: z.union([z.string(), z.array(z.string())]).optional(),
   forceRefresh: z.boolean().default(false).optional(),
   maxResults: z.number().int().min(1).max(50).default(8).optional(),
-  includeMetadata: z.boolean().default(false).optional(),
+  includeMetadata: z.boolean().default(true),
 });
 
 export const RelevantChunk = z.object({
@@ -105,7 +106,8 @@ export const RelevantChunk = z.object({
 
 export const ReadFromPageOutput = z.object({
   url: z.string().url(),
-  title: z.string().optional(),
+  title: z.string().nullable(),
+  metadata: z.unknown().nullable().optional(),
   lastCrawled: z.string(),
   queries: z.array(
     z.object({
@@ -202,6 +204,7 @@ LIMIT ?;
 - Accepts `string | string[]`; when array, executes batches up to `CONCURRENCY`. `resultsPerQuery` applies per item; total results = `x * n`.
 - Adapters normalize provider-specific responses into shared `items` entries containing `title`, `link`, `displayLink`, `snippet`, and `formattedUrl`.
 - Provider-specific payloads are retained under `raw` when available.
+- `includeMetadata` defaults to `false` and attaches stored page metadata to crawled results, even without matching chunks. `minimal: true` omits metadata regardless of `includeMetadata`.
 
 ### `web.readFromPage` Behavior
 
@@ -225,7 +228,8 @@ LIMIT ?;
 
 - Both modes respect caching; `forceRefresh` bypasses cache
 - Output includes `lastCrawled` timestamp
-- `includeMetadata` returns additional context (section paths, stats)
+- `includeMetadata` defaults to `true`; `false` omits the metadata object. Old document rows return `metadata: null`.
+- `metadata` has nullable `title`, `siteName`, `byline`, `publishedAt`, `modifiedAt`, `lang`, `canonicalUrl`, `wordCount`, and `truncated`. `sources` records `json-ld`, `meta`, `inferred`, or `null` for the seven declared fields only. The top-level title equals `metadata.title` when metadata is present. Dates are UTC ISO-8601 strings.
 
 ### Caching & Invalidation
 
