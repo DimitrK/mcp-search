@@ -67,7 +67,7 @@ function describeIssue(issue: Issue, value: unknown): Problem {
 export function invalidToolArguments(issues: readonly Issue[], input: unknown): McpError {
   const problems = new Map<string, Problem & { path: Path }>();
 
-  function collect(issue: Issue, parent: Path = []) {
+  function collect(issue: Issue, parent: Path = []): void {
     const path = [
       ...parent,
       ...issue.path.map(key => (typeof key === 'symbol' ? String(key) : key)),

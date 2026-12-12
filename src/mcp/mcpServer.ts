@@ -31,7 +31,7 @@ export const mcpServer = new Server(
   }
 );
 
-function toolInputSchema(schema: z.ZodObject) {
+function toolInputSchema(schema: z.ZodObject): z.core.JSONSchema.JSONSchema {
   const { $schema, ...inputSchema } = z.toJSONSchema(schema, {
     io: 'input',
     target: 'draft-7',
