@@ -36,4 +36,6 @@ export const MCP_TOOL_DESCRIPTIONS = {
   READ_FROM_PAGE:
     'Extract and retrieve web page content. Two modes: (1) With query - semantic search returns relevant chunks with similarity scores. Use specific terms (e.g., "ZK rollup advantages"), combine 2-4 related queries for best results. Avoid single words. (2) Without query (omit/empty) - returns ALL chunks in document order, no scoring. Supports caching and forceRefresh. Structured metadata is included by default, with title, siteName, byline, publishedAt, modifiedAt, lang, canonicalUrl, wordCount, truncated, and per-field sources for the seven declared fields. Set includeMetadata: false to omit it. Old stored documents return metadata: null. ' +
     ERROR_DESCRIPTION,
+  SCREENSHOT:
+    'Capture a rendered HTTP(S) page as a JPEG image without indexing it. Choose viewport (default), content, or fullPage. Full-page capture stops at 4000 CSS pixels. Width, height, quality and image payload are bounded. Consent overlays are dismissed only by reject or close controls when dismissOverlays is true. Returns text metadata followed by an image block; success has no structuredContent. Private addresses are blocked.',
 } as const;

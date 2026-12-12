@@ -12,6 +12,7 @@ import {
 } from './selectors';
 import { cleanRenderedCssFromText } from './textCleaner';
 import { MarkdownConverter } from './markdownConverter';
+import { browserContextOptions } from './browserContext';
 
 const TIMEOUTS = {
   BROWSER_LAUNCH: 10000,
@@ -331,10 +332,10 @@ export async function extractWithSpa(
 
       context = await withTimeout(
         browser.newContext({
+          ...browserContextOptions(SPA_EXTRACTION_OPTIONS.viewport),
           userAgent: SPA_EXTRACTION_OPTIONS.userAgent,
           locale: SPA_EXTRACTION_OPTIONS.locale,
           timezoneId: SPA_EXTRACTION_OPTIONS.timezoneId,
-          viewport: SPA_EXTRACTION_OPTIONS.viewport,
           deviceScaleFactor: SPA_EXTRACTION_OPTIONS.deviceScaleFactor,
           extraHTTPHeaders: SPA_EXTRACTION_OPTIONS.extraHTTPHeaders,
           ignoreHTTPSErrors: SPA_EXTRACTION_OPTIONS.ignoreHTTPSErrors,

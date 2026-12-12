@@ -187,6 +187,17 @@ export const SearchOutput = z.object({
 });
 
 // web.readFromPage tool schemas
+export const ScreenshotInput = z.object({
+  url: z.string().describe('HTTP(S) URL to navigate to; URL fragments are preserved'),
+  capture: z.enum(['viewport', 'content', 'fullPage']).default('viewport'),
+  width: z.number().int().min(320).max(1920).default(1280),
+  height: z.number().int().min(240).max(1200).default(800),
+  quality: z.number().int().min(40).max(90).default(80),
+  dismissOverlays: z.boolean().default(true),
+});
+
+export type ScreenshotInputType = z.infer<typeof ScreenshotInput>;
+
 export const ReadFromPageInput = z.object({
   url: z.string().describe('The HTTP(S) URL of the web page to extract and search content from'),
   query: z
