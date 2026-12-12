@@ -6,6 +6,7 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprot
 import { APP_NAME, APP_VERSION, MCP_TOOL_DESCRIPTIONS } from '../config/constants';
 import { generateCorrelationId, createChildLogger, withTiming } from '../utils/logger';
 import { handleMcpError } from './errors';
+import { invalidToolArguments } from './invalidToolArguments';
 import { SearchInput, ReadFromPageInput, ScreenshotInput } from './schemas';
 import { handleWebSearch, handleReadFromPage, handleScreenshot } from '../handlers/index';
 
@@ -115,7 +116,9 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async request => {
     }
   } catch (error) {
     childLogger.error({ error, tool: request.params.name }, 'Tool call failed');
-    if (error instanceof ZodError) throw new McpError(ErrorCode.InvalidParams, error.message);
+    if (error instanceof ZodError) {
+      throw invalidToolArguments(error.issues, request.params.arguments);
+    }
     throw handleMcpError(error, `Tool call: ${request.params.name}`);
   }
 });

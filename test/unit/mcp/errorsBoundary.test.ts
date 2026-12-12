@@ -1,31 +1,116 @@
+import { z as zod3 } from 'zod/v3';
 import { mcpServer } from '../../../src/mcp/mcpServer';
-import { handleReadFromPage } from '../../../src/handlers';
-import { ReadFromPageInput } from '../../../src/mcp/schemas';
+import { handleReadFromPage, handleScreenshot, handleWebSearch } from '../../../src/handlers';
+import { invalidToolArguments } from '../../../src/mcp/invalidToolArguments';
+import { ReadFromPageInput, ScreenshotInput, SearchInput } from '../../../src/mcp/schemas';
 import { toToolError, toolErrorCodes, toolErrorResult } from '../../../src/core/errors';
 
 jest.mock('../../../src/handlers', () => ({
   handleReadFromPage: jest.fn(),
   handleWebSearch: jest.fn(),
+  handleScreenshot: jest.fn(),
 }));
 
-const boundary = (mcpServer as unknown as {
-  _requestHandlers: Map<string, (request: unknown) => Promise<unknown>>;
-})._requestHandlers.get('tools/call')!;
-const callRead = (args: unknown) => boundary({ method: 'tools/call', params: { name: 'web.readFromPage', arguments: args } });
+const boundary = (
+  mcpServer as unknown as {
+    _requestHandlers: Map<string, (request: unknown) => Promise<unknown>>;
+  }
+)._requestHandlers.get('tools/call')!;
+const callTool = (name: string, args: unknown) =>
+  boundary({ method: 'tools/call', params: { name, arguments: args } });
+const callRead = (args: unknown) => callTool('web.readFromPage', args);
+
+const validationCases = [
+  {
+    tool: 'web.readFromPage',
+    args: {},
+    message: 'url: Required',
+    issues: [{ path: ['url'], code: 'required', message: 'Required' }],
+  },
+  {
+    tool: 'web.readFromPage',
+    args: { url: 123 },
+    message: 'url: Expected string, received number',
+    issues: [{ path: ['url'], code: 'invalid_type', message: 'Expected string, received number' }],
+  },
+  {
+    tool: 'web.screenshot',
+    args: { url: 'https://example.com', width: 319, capture: 'desktop' },
+    message: 'capture: Expected an allowed value, width: Value is out of bounds',
+    issues: [
+      { path: ['capture'], code: 'invalid_value', message: 'Expected an allowed value' },
+      { path: ['width'], code: 'out_of_bounds', message: 'Value is out of bounds' },
+    ],
+  },
+  {
+    tool: 'web.search',
+    args: { query: false },
+    message: 'query: Value does not match any allowed type',
+    issues: [
+      { path: ['query'], code: 'invalid_union', message: 'Value does not match any allowed type' },
+    ],
+  },
+  {
+    tool: 'web.search',
+    args: { query: [17, false] },
+    message:
+      'query[0]: Expected string, received number, query[1]: Expected string, received boolean',
+    issues: [
+      { path: ['query', 0], code: 'invalid_type', message: 'Expected string, received number' },
+      { path: ['query', 1], code: 'invalid_type', message: 'Expected string, received boolean' },
+    ],
+  },
+] as const;
 
 describe('MCP error boundary', () => {
-  test('15. Missing url argument remains JSON-RPC InvalidParams', async () => {
-    jest.mocked(handleReadFromPage).mockImplementation(async args => {
-      ReadFromPageInput.parse(args);
-      throw new Error('unreachable');
-    });
-    await expect(callRead({})).rejects.toMatchObject({ code: -32602 });
+  test.each(validationCases)(
+    '$tool rejects with InvalidParams for $message',
+    async ({ tool, args, message, issues }) => {
+      const handlers = {
+        'web.readFromPage': { handler: handleReadFromPage, schema: ReadFromPageInput },
+        'web.screenshot': { handler: handleScreenshot, schema: ScreenshotInput },
+        'web.search': { handler: handleWebSearch, schema: SearchInput },
+      };
+      const { handler, schema } = handlers[tool];
+      jest.mocked(handler).mockImplementationOnce(async input => {
+        schema.parse(input);
+        throw new Error('Expected validation to fail');
+      });
+      await expect(callTool(tool, args)).rejects.toMatchObject({
+        code: -32602,
+        message: `MCP error -32602: Invalid tool arguments (${message})`,
+        data: { issues },
+      });
+    }
+  );
+
+  test('formats Zod 3 and Zod 4 issues identically regardless of issue order', () => {
+    const oldValidators = {
+      'web.readFromPage': zod3.object({ url: zod3.string() }),
+      'web.screenshot': zod3.object({
+        url: zod3.string(),
+        width: zod3.number().int().min(320).max(1920),
+        capture: zod3.enum(['viewport', 'content', 'fullPage']).default('viewport'),
+      }),
+      'web.search': zod3.object({ query: zod3.union([zod3.string(), zod3.array(zod3.string())]) }),
+    };
+    for (const { tool, args, message, issues } of validationCases) {
+      const result = oldValidators[tool].safeParse(args);
+      expect(result.success).toBe(false);
+      if (result.success) throw new Error('Expected Zod 3 validation to fail');
+      const error = invalidToolArguments([...result.error.issues].reverse(), args);
+      expect(error).toMatchObject({
+        code: -32602,
+        message: `MCP error -32602: Invalid tool arguments (${message})`,
+        data: { issues },
+      });
+    }
   });
 
   test('Contract: every error code crosses the MCP boundary with identical text and structured payload', async () => {
     for (const code of toolErrorCodes) {
       jest.mocked(handleReadFromPage).mockResolvedValueOnce(toolErrorResult(undefined, { code }));
-      const response = await callRead({ url: 'https://example.com' }) as {
+      const response = (await callRead({ url: 'https://example.com' })) as {
         isError: boolean;
         content: Array<{ text: string }>;
         structuredContent: unknown;
@@ -36,10 +121,32 @@ describe('MCP error boundary', () => {
       expect((response.structuredContent as { error: { code: string } }).error.code).toBe(code);
     }
   });
-  test('Transport codes classify nested DNS, TLS, and undici timeouts without message parsing', () => {
-    expect(toToolError(Object.assign(new Error('opaque'), { code: 'ENOTFOUND' })).code).toBe('network_error');
-    expect(toToolError(Object.assign(new Error('opaque'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' })).code).toBe('network_error');
-    expect(toToolError(Object.assign(new Error('opaque'), { cause: Object.assign(new Error('opaque'), { code: 'UND_ERR_CONNECT_TIMEOUT' }) })).code).toBe('timeout');
-  });
 
+  test.each([
+    ['invalid_url', 'The URL is invalid.'],
+    ['blocked_address', 'Access to a private or metadata address is blocked.'],
+  ] as const)('preserves the authored %s tool error text', async (code, message) => {
+    jest.mocked(handleReadFromPage).mockResolvedValueOnce(toolErrorResult(undefined, { code }));
+    const error = { code, message };
+    await expect(callRead({ url: 'https://example.com' })).resolves.toEqual({
+      isError: true,
+      structuredContent: { error },
+      content: [{ type: 'text', text: JSON.stringify({ error }) }],
+    });
+  });
+  test('Transport codes classify nested DNS, TLS, and undici timeouts without message parsing', () => {
+    expect(toToolError(Object.assign(new Error('opaque'), { code: 'ENOTFOUND' })).code).toBe(
+      'network_error'
+    );
+    expect(
+      toToolError(Object.assign(new Error('opaque'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' })).code
+    ).toBe('network_error');
+    expect(
+      toToolError(
+        Object.assign(new Error('opaque'), {
+          cause: Object.assign(new Error('opaque'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+        })
+      ).code
+    ).toBe('timeout');
+  });
 });
