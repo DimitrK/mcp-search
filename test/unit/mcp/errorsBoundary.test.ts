@@ -43,6 +43,15 @@ const validationCases = [
     ],
   },
   {
+    tool: 'web.screenshot',
+    args: { url: 'https://example.com/viewport', width: 319, height: 239 },
+    message: 'height: Value is out of bounds, width: Value is out of bounds',
+    issues: [
+      { path: ['height'], code: 'out_of_bounds', message: 'Value is out of bounds' },
+      { path: ['width'], code: 'out_of_bounds', message: 'Value is out of bounds' },
+    ],
+  },
+  {
     tool: 'web.search',
     args: { query: false },
     message: 'query: Value does not match any allowed type',
@@ -90,6 +99,7 @@ describe('MCP error boundary', () => {
       'web.screenshot': zod3.object({
         url: zod3.string(),
         width: zod3.number().int().min(320).max(1920),
+        height: zod3.number().int().min(240).max(1200).default(800),
         capture: zod3.enum(['viewport', 'content', 'fullPage']).default('viewport'),
       }),
       'web.search': zod3.object({ query: zod3.union([zod3.string(), zod3.array(zod3.string())]) }),
