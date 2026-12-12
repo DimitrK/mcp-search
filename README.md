@@ -12,6 +12,7 @@ A **production-ready** Model Context Protocol (MCP) server for web search and se
 
 - 🔍 **Search Provider Adapters**: Google Custom Search, Brave Search, DuckDuckGo, or Tavily with normalized results
 - 🧠 **Semantic Page Reading**: Extract and chunk content with embedding-based similarity search
+- 📸 **Rendered Screenshots**: Capture viewport, content, or full page as a bounded JPEG without indexing
 - 💾 **Local Vector Caching**: DuckDB + VSS extension for persistent, fast retrieval
 - 🛡️ **Production Security**: Input validation, content filtering, graceful degradation
 - 📊 **Observability**: Structured logging, correlation IDs, performance metrics
@@ -31,7 +32,7 @@ Follow this guide to create your Google Search API credentials: [Programmable Se
 
 #### Install Playwright (optional - enables crawling SPAs)
 
-The default `npx @dimitrk/mcp-search` setup runs without Playwright. To enable browser-backed SPA extraction in an npm-based MCP config, install the Chromium browser once and include Playwright in the same `npx` execution environment as the MCP package:
+The default `npx @dimitrk/mcp-search` setup runs without Playwright. To enable browser-backed SPA extraction and `web.screenshot` in an npm-based MCP config, install the Chromium browser once and include Playwright in the same `npx` execution environment as the MCP package:
 
 ```bash
 npx playwright@1.60.0 install --with-deps chromium
@@ -803,6 +804,31 @@ interface SearchOutput {
 }
 ```
 
+#### `web.screenshot`
+
+Captures a live HTTP(S) page in a fresh Chromium context. The default `viewport` mode includes visible page controls; `content` captures the first matching content area; `fullPage` captures from the top of the document to at most 4,000 CSS pixels. This tool does not write documents, chunks, embeddings, or cache entries.
+
+```typescript
+const shot = await client.callTool({
+  name: 'web.screenshot',
+  arguments: { url: 'https://example.com/#/route', capture: 'viewport' },
+});
+// shot.content[0] is text JSON metadata; shot.content[1] is a JPEG image block.
+```
+
+| Input | Default | Range |
+| --- | --- | --- |
+| `url` | required | HTTP(S); fragments preserved |
+| `capture` | `viewport` | `viewport`, `content`, `fullPage` |
+| `width` | 1280 | 320–1920 CSS px |
+| `height` | 800 | 240–1200 CSS px; viewport mode only |
+| `quality` | 80 | 40–90 JPEG quality |
+| `dismissOverlays` | true | Reject or close recognised consent overlays only |
+
+The first text block contains `url` (the final URL), optional `requestedUrl` after a redirect, `capture`, encoded `width` and `height`, `bytes`, `truncated`, optional `downscaled`, and `warnings`. The second block is `{type: 'image', mimeType: 'image/jpeg', data: '<base64>'}`. Successful screenshots have no `structuredContent`; failures use the standard error envelope and have no image.
+
+The screenshot is limited to 1.15 million pixels, a 1,568 px longest edge, and 1,500,000 base64 characters. `truncated` means page content exceeded the 4,000 CSS px capture limit; `downscaled` means image dimensions were reduced. A near-uniform frame is retried once and may return `possibly_blank`. The tool blocks private, local, and cloud metadata addresses on navigation and subresource requests. Hostname checks do not prevent DNS rebinding; Chromium is launched with its sandbox disabled in this environment.
+
 #### `web.readFromPage`
 
 ```typescript
@@ -847,6 +873,7 @@ A tool-level failure returns `isError: true`. `content[0].text` is JSON containi
 | --- | --- |
 | `invalid_url` | URL cannot be parsed or is not HTTP(S) |
 | `unsupported_scheme` | Unsupported URL scheme such as `file:`, `data:`, `javascript:`, or `ftp:` |
+| `blocked_address` | Screenshot URL or subresource resolves to a blocked address by hostname or IP literal |
 | `invalid_input` | Non-schema input validation failure |
 | `auth_required` | HTTP 401 or a 403 page with a login or paywall marker |
 | `forbidden` | HTTP 403 without a login marker |

@@ -2,10 +2,11 @@
 
 ### Overview
 
-- **Purpose**: Provide two MCP tools that help agents search the web and retrieve relevant or complete content from webpages with local semantic caching.
+- **Purpose**: Provide three MCP tools for web search, page reading with local semantic caching, and rendered screenshots.
 - **Tools**:
   - `web.search`: Configured search provider adapter, batched queries, normalized responses.
   - `web.readFromPage`: Fetch/extract/chunk/embed/store content for a URL with two modes: (1) With query - return semantically matched chunks, (2) Without query - return all content chunks in document order.
+  - `web.screenshot`: Navigate a real page in Chromium and return a bounded JPEG with text metadata, without indexing.
 - **Key decisions**:
   - Embedded store: DuckDB + VSS extension.
   - Embeddings: HTTP provider (OpenAI-compatible) for MVP.
@@ -208,6 +209,16 @@ LIMIT ?;
 - Provider-specific payloads are retained under `raw` when available.
 - `includeMetadata` defaults to `false` and attaches stored page metadata to crawled results, even without matching chunks. `minimal: true` omits metadata regardless of `includeMetadata`.
 
+### `web.screenshot` Behavior
+
+Input: `url` (required HTTP(S), fragments preserved), `capture` (`viewport` by default, `content`, or `fullPage`), `width` (320–1920, default 1280), `height` (240–1200, default 800, viewport only), `quality` (40–90, default 80), and `dismissOverlays` (default true). There is no `store` option. Browser context configuration is shared with SPA extraction; screenshot navigation does not use fetched HTML or run extractor cleanup.
+
+A successful call has exactly two blocks: text JSON metadata first, JPEG image second. Metadata contains final `url`, `requestedUrl` only after a redirect, `capture`, encoded `width`, `height`, `bytes`, `truncated`, optional `downscaled`, and `warnings`. Success has no `structuredContent`. Failures have the standard error envelope and no image.
+
+Full-page and content capture stop at 4,000 CSS px. Raster output fits 1.15 MP and a 1,568 px longest edge; JPEG base64 is at most 1,500,000 characters. Encoding starts at requested quality, retries at at most 65 if needed, then progressively reduces dimensions from the original capture. `truncated` marks cut page content; `downscaled` marks reduced pixels. A near-uniform image is retried once after one second and then succeeds with `possibly_blank` if still uniform.
+
+The browser uses reduced motion, disabled screenshot animations, hidden caret, font readiness and a bounded settle. Recognised consent banners may be rejected or closed; a banner with no safe control is hidden and reported as `consent_overlay_hidden`. Accept controls, authentication gates, paywalls, and ambiguous dialogs are untouched. A fresh context is used for each call. Initial URLs, redirects and subresources are checked for loopback, RFC 1918, link-local, CGNAT, IPv6 ULA, localhost and cloud metadata destinations. The 30 second call deadline includes the browser work, and the browser closes after each call. DNS rebinding remains outside hostname checking; Chromium sandboxing is disabled in this environment.
+
 ### `web.readFromPage` Behavior
 
 **Two operational modes:**
@@ -259,6 +270,7 @@ Tool-level failures are normal MCP tool results with `isError: true`. `content[0
 | Code | Condition |
 | --- | --- |
 | `invalid_url` | Malformed, empty, or non-HTTP(S) URL after normalization |
+| `blocked_address` | Screenshot target or subresource is a private, local, or cloud metadata address |
 | `unsupported_scheme` | Explicit unsupported scheme (`file:`, `data:`, `javascript:`, `ftp:`) |
 | `invalid_input` | Non-URL input validation beyond schema checks |
 | `auth_required` | 401, or 403 with a login or paywall marker |
@@ -306,7 +318,7 @@ A failed crawl retains its provider item fields and adds `error`, including `sta
 - **Package.json**: Proper `exports` map, `bin` entry for CLI, peer dependencies for optional packages.
 - **Tests**: Jest (`ts-jest`) with comprehensive coverage:
   - **Unit tests**: extractor, chunker, hasher, embedding provider, DB queries, token estimation
-  - **Integration tests**: both MCP tools with mocked HTTP (`nock`) and HTML fixtures
+  - **Integration tests**: search and page-reading tools with mocked HTTP (`nock`) and HTML fixtures
   - **Golden tests**: deterministic chunk IDs and content extraction
   - **Error handling tests**: all error scenarios and fallback behaviors
 - **CI/CD**: GitHub Actions with lint, typecheck, test matrix on Node 22/24; automated npm publish on git tags.
@@ -318,7 +330,7 @@ A failed crawl retains its provider item fields and adds `error`, including `sta
 - **Tool Registration**: MCP tool descriptions and input schemas; no output schema is advertised.
 - **Error Responses**: Mirrored tool error payloads in text and structured content.
 - **Protocol Version**: Target latest MCP protocol version with backward compatibility considerations.
-- **Tool Descriptions**: Clear, agent-friendly descriptions for both tools explaining their purpose and usage.
+- **Tool Descriptions**: Clear, agent-friendly descriptions for all tools explaining their purpose and usage.
 - **Schema Validation**: Strict input validation using Zod schemas before processing.
 - **Debugging Support**: Compatible with MCP library's debugging tools and inspector for development and troubleshooting.
 
@@ -338,6 +350,7 @@ src/
   handlers/
     webSearch.ts                   # web.search tool implementation
     readFromPage.ts                # web.readFromPage tool implementation
+    screenshot.ts                  # web.screenshot tool implementation
   core/
     errors/                       # Tool error codes, mapping, and envelopes
     search/
