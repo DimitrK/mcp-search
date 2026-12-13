@@ -18,7 +18,7 @@ import {
   eligible,
   type Plan,
 } from '../mcp/results/envelope';
-import { allocate, reserve, type Offer } from '../mcp/results/allocation';
+import { allocate, type Offer } from '../mcp/results/allocation';
 import type { Item, SearchPayload, Condition, Source } from '../mcp/results/contract';
 
 function safeError(error: ToolError, minimal?: boolean) {
@@ -37,8 +37,7 @@ interface Candidate {
 type SearchOffer = Offer & { id?: string };
 type Ranked = { score?: number; id?: string };
 
-// Only headings span query groups here. Reservation and growth compare
-// query positions in the allocator.
+// The allocator merges sorted query streams by score and query position.
 function compareRanked(a: Ranked, b: Ranked, queryOrder = 0) {
   const order = (b.score ?? 0.5) - (a.score ?? 0.5) || queryOrder;
   if (order) return order;
@@ -46,15 +45,6 @@ function compareRanked(a: Ranked, b: Ranked, queryOrder = 0) {
   if (a.id === undefined || b.id === undefined)
     return Number(a.id === undefined) - Number(b.id === undefined);
   return a.id.length - b.id.length || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-}
-
-// A reservation can reach past tied provider fields to the references below.
-function compareOffers(a: SearchOffer[], b: SearchOffer[]) {
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    const order = compareRanked(a[i], b[i]);
-    if (order) return order;
-  }
-  return b.length - a.length;
 }
 
 export async function handleWebSearch(
@@ -129,11 +119,10 @@ export async function handleWebSearch(
       item: Item;
       offers: SearchOffer[];
       group: number;
+      display: Pick<Item, 'displayLink' | 'formattedUrl'>;
     }[] = [];
     type Reference = NonNullable<Item['inPageMatchingReferences']>['relevantChunks'][number];
     const headings: { chunk: Reference; path: string[]; group: number }[] = [];
-    const optional: { item: Item; displayLink?: string; formattedUrl?: string }[] = [];
-    const groups: SearchOffer[][] = queries.map(() => []);
     let omitted = false;
     const valid: (Candidate & { url: string })[] = [];
     for (const candidate of candidates.sort((a, b) => a.rank - b.rank)) {
@@ -228,13 +217,11 @@ export async function handleWebSearch(
       }
       offer(raw.title, v => (item.title = v));
       offer(raw.snippet, v => (item.snippet = v));
-      projected.push({ source, item, items, group, offers });
-      if (!input.minimal)
-        optional.push({
-          item,
-          ...(typeof raw.displayLink === 'string' && { displayLink: raw.displayLink }),
-          ...(typeof raw.formattedUrl === 'string' && { formattedUrl: raw.formattedUrl }),
-        });
+      const display = {
+        ...(typeof raw.displayLink === 'string' && { displayLink: raw.displayLink }),
+        ...(typeof raw.formattedUrl === 'string' && { formattedUrl: raw.formattedUrl }),
+      };
+      projected.push({ source, item, items, group, offers, display });
     }
     // Complete all eligibility checks before allocation. A later denial also
     // removes earlier occurrences of the same normalized source.
@@ -246,16 +233,9 @@ export async function handleWebSearch(
         omitted = true;
       }
     }
-    // Score only eligible sources. Interleave the best remaining item of
-    // each query, including the cost of its actual top-ranked evidence.
-    const ranked = queries.map(() => [] as typeof projected);
-    for (const candidate of projected) {
-      if (!eligible(candidate.source)) continue;
-      candidate.offers.sort(compareRanked);
-      ranked[candidate.group].push(candidate);
-    }
-    for (const list of ranked) list.sort((a, b) => compareOffers(a.offers, b.offers));
-    const admit = ({ item, source, items, offers, group }: (typeof projected)[number]) => {
+    // Trial prefixes pay for the link, its source and its coverage on first use.
+    // The allocator unwinds trials in reverse order, including failed openings.
+    const attach = ({ item, source, items }: (typeof projected)[number]) => {
       const fresh = !plan.sources.includes(source);
       if (fresh) plan.sources.push(source);
       items.push(item);
@@ -267,27 +247,68 @@ export async function handleWebSearch(
       if (item.outcome) conditions.push(item.outcome);
       if (item.retrieval?.semanticCoverage === 'partial')
         conditions.push('semantic_coverage_partial');
-      if (!fits(plan)) {
+      return () => {
         items.pop();
         conditions.length = priorConditions;
         plan.partial = priorPartial;
         if (fresh) plan.sources.pop();
-        omitted = true;
-        return false;
-      }
-      groups[group].push(...offers);
-      return true;
+      };
     };
-    // Admit the first affordable link for each query before reserving any
-    // text. Keep those reservations in place while trying additional links.
-    for (const list of ranked) {
-      while (list.length) if (admit(list.shift()!)) break;
+    const links = projected.filter(link => eligible(link.source));
+    const ranked = links.flatMap(link => {
+      const { item, offers, group } = link;
+      let detach: (() => void) | undefined;
+      return offers.map(offer => ({
+        ...offer,
+        group,
+        link,
+        set(value: string) {
+          if (value && !detach) detach = attach(link);
+          offer.set(value);
+          if (!item.title && !item.snippet && !item.inPageMatchingReferences) {
+            detach?.();
+            detach = undefined;
+          }
+        },
+      }));
+    });
+    ranked.sort((a, b) => {
+      const order = compareRanked(a, b, a.group - b.group);
+      // Only tied provider fields need the page's best reference for ordering.
+      if (order || a.id !== undefined) return order;
+      return compareRanked(a.link.offers[0], b.link.offers[0]);
+    });
+    const rankedLinks = [...new Set(ranked.map(offer => offer.link))];
+    // Partition the full ranking only for the shared per-query preference.
+    const groups = queries.map((_, i) => ranked.filter(offer => offer.group === i));
+    // At a zero-byte shared boundary, price room for the other queries too.
+    // These empty items exist only for the fit check. Any winning offer pays
+    // its own actual cost and can come from any link in the query.
+    const probes = queries.flatMap((_, i) =>
+      rankedLinks
+        .filter(link => link.group === i)
+        .sort((a, b) => Buffer.byteLength(a.item.link) - Buffer.byteLength(b.item.link))
+        .slice(0, 1)
+    );
+    const fitsPreference = () => {
+      const undo = probes.filter(link => !link.items.length).map(attach);
+      const ok = fits(plan);
+      for (const detach of undo.reverse()) detach();
+      return ok;
+    };
+    const lengths = allocate(plan, groups, {
+      sources: [...records.values()],
+      fitsPreference: probes.length > 1 && fitsPreference() ? fitsPreference : undefined,
+    });
+    // Empty provider results can still carry a URL, a miss or an error.
+    for (const link of rankedLinks) {
+      if (link.items.includes(link.item)) continue;
+      const detach = attach(link);
+      if (!fits(plan)) {
+        detach();
+        omitted = true;
+      }
     }
-    const reserved = reserve(plan, groups);
-    for (let rank = 0; ranked.some(list => list[rank]); rank++)
-      for (const list of ranked) if (list[rank]) admit(list[rank]);
-    for (const group of groups) group.sort(compareRanked);
-    const lengths = allocate(plan, groups, reserved);
     // Keep the truncation notice reserved until all optional paths have been tried.
     headings.sort((a, b) => compareRanked(a.chunk, b.chunk, a.group - b.group));
     for (const { chunk, path } of headings) {
@@ -298,11 +319,13 @@ export async function handleWebSearch(
         omitted = true;
       }
     }
-    plan.truncated = omitted || groups.flat().some(o => (lengths.get(o) ?? 0) < o.text.length);
+    plan.truncated = omitted || ranked.some(o => (lengths.get(o) ?? 0) < o.text.length);
     // Display labels are optional and must never displace evidence.
-    for (const { item, ...fields } of optional) {
-      if (!plan.sources.some(s => s.sourceId === item.sourceId && eligible(s))) continue;
-      Object.assign(item, fields);
+    const optional = input.minimal ? [] : links.filter(link => link.items.includes(link.item));
+    const best = (item: Item) => item.inPageMatchingReferences?.relevantChunks[0] ?? item;
+    optional.sort((a, b) => compareRanked(best(a.item), best(b.item), a.group - b.group));
+    for (const { item, display } of optional) {
+      Object.assign(item, display);
       if (!fits(plan)) {
         delete item.displayLink;
         delete item.formattedUrl;

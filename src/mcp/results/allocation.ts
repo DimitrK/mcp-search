@@ -27,8 +27,7 @@ function maximum(low: number, high: number, accepts: (n: number) => boolean) {
 
 // Measure all queries together, including links, reference containers, JSON
 // escaping and per-source rounding. Short queries leave their unused space free.
-export function reserve(plan: Plan, groups: Offer[][]) {
-  const allowed = new Set(plan.sources.filter(eligible).map(s => s.sourceId));
+function reserve(groups: Offer[][], allowed: Set<string>, fitsPreference: () => boolean) {
   const lengths = new Map<Offer, number>();
   const candidates = groups.slice();
   const preference = 100 * 4;
@@ -63,7 +62,7 @@ export function reserve(plan: Plan, groups: Offer[][]) {
         if (value.length < text.length) break;
       }
     }
-    return fits(plan);
+    return fitsPreference();
   };
   let shared = maximum(0, preference, trial);
   while (shared < preference) {
@@ -73,7 +72,7 @@ export function reserve(plan: Plan, groups: Offer[][]) {
       caps[i] = shared;
       const next = group.find(o => (lengths.get(o) ?? 0) < o.text.length);
       if (!next) return [];
-      const opening = next.searchField === 'chunk' && !lengths.has(next);
+      const opening = !!next.searchField && !lengths.has(next);
       return [{ i, next, opening }];
     });
     // Rank by score, then original query position, independent of ID length.
@@ -105,8 +104,24 @@ export function reserve(plan: Plan, groups: Offer[][]) {
   return lengths;
 }
 
-export function allocate(plan: Plan, groups: Offer[][], lengths = reserve(plan, groups)) {
-  const allowed = new Set(plan.sources.filter(eligible).map(s => s.sourceId));
+export function allocate(
+  plan: Plan,
+  groups: Offer[][],
+  {
+    sources = plan.sources,
+    fitsPreference = () => fits(plan),
+  }: {
+    sources?: Plan['sources'];
+    fitsPreference?: () => boolean;
+  } = {}
+) {
+  // Search projects a source into the plan only while it has selected evidence.
+  const allowed = new Set(sources.filter(eligible).map(s => s.sourceId));
+  // A single search query has no competing floor. Grow in rank order directly.
+  const lengths =
+    groups.length === 1 && groups[0][0]?.searchField
+      ? new Map<Offer, number>()
+      : reserve(groups, allowed, fitsPreference);
   const allowance = effectiveLimits().sourceTokens * 4;
   const grow = (offer: Offer) => {
     checkDeadline();

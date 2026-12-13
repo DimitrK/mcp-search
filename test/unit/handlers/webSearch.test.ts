@@ -1092,31 +1092,34 @@ describe('search projection and admission', () => {
     }
   });
 
-  async function orderedLinks(letters: string[], mode: 'reservation' | 'headings') {
-    const headings = mode === 'headings';
+  type Match = typeof hit & { sectionPath?: string[] };
+  type LinkFixture = {
+    a: Match[];
+    b: Match[];
+    linkBytes?: number;
+    limits?: { evidenceTokens?: number; resultTokens?: number; sourceTokens?: number };
+    minimal?: boolean;
+  };
+
+  async function orderedLinks(letters: ('a' | 'b')[], fixture: LinkFixture) {
+    const { linkBytes = 1223, limits = {}, minimal } = fixture;
     const items = letters.map(letter => ({
-      ...item,
-      link: ('https://example.com/doc' + letter).padEnd(headings ? 26 : 1223, 'x'),
+      link: ('https://example.com/doc' + letter).padEnd(linkBytes, 'x'),
+      displayLink: 'example.com/doc' + letter,
+      formattedUrl: ('https://example.com/doc' + letter).padEnd(26, 'x'),
       title: 'T',
       snippet: 'S',
-      ...(!headings && { score: 1 }),
+      ...(linkBytes === 1223 && { score: 1 }),
     }));
     const search = jest
       .fn<SearchProvider['search']>()
       .mockResolvedValue(mockProviderResponse('test', { provider: 'tavily', items }));
     MockedCreateSearchProvider.mockReturnValue({ name: 'tavily', displayName: 'Tavily', search });
-    for (const letter of letters) {
-      const chunk = {
-        ...hit,
-        id: letter.repeat(64),
-        ...(headings && { sectionPath: [letter.repeat(256)] }),
-      };
+    for (const letter of letters)
       mockLoadPage.mockResolvedValueOnce(
-        page({ queries: [{ results: [chunk] }], lastCrawled: '2026' })
+        page({ queries: [{ results: fixture[letter] }], lastCrawled: '2026' })
       );
-    }
-    const run = () => handleWebSearch({ query: 'test', minimal: true }, log);
-    const limits = headings ? { evidenceTokens: 100 } : { resultTokens: 7444 / 4 };
+    const run = () => handleWebSearch({ query: 'test', ...(minimal && { minimal }) }, log);
     const result = await withCall(run, undefined, limits);
     const body = JSON.parse(result.content[0].text);
     expect(body).toEqual(result.structuredContent);
@@ -1126,7 +1129,6 @@ describe('search projection and admission', () => {
       reason: 'continuation_unavailable',
     });
     const serialized = JSON.stringify(result);
-    expect(Buffer.byteLength(serialized)).toBe(headings ? 3594 : 7444);
     const returned = body.payload.queries[0].result.items;
     expect(returned).toMatchObject([
       { title: 'T', snippet: 'S' },
@@ -1135,27 +1137,100 @@ describe('search projection and admission', () => {
     const chunks = [];
     for (const entry of returned)
       chunks.push(...(entry.inPageMatchingReferences?.relevantChunks ?? []));
-    return { serialized, chunks };
+    const bytes = Buffer.byteLength(serialized);
+    const displays = returned.filter(
+      (entry: typeof item) => entry.displayLink || entry.formattedUrl
+    );
+    return { serialized, chunks, bytes, displays };
   }
 
-  test('tied provider offers compare their best references before reservation', async () => {
-    const forward = await orderedLinks(['a', 'b'], 'reservation');
-    const reversed = await orderedLinks(['b', 'a'], 'reservation');
-    for (const { chunks } of [forward, reversed]) expect(chunks).toMatchObject([hit]);
+  async function bothOrders(fixture: LinkFixture, bytes: number, expected: Match[]) {
+    const forward = await orderedLinks(['a', 'b'], fixture);
+    const reversed = await orderedLinks(['b', 'a'], fixture);
+    for (const result of [forward, reversed]) {
+      expect(result.chunks).toMatchObject(expected);
+      expect(result.bytes).toBe(bytes);
+    }
     expect(reversed.serialized).toBe(forward.serialized);
+    return forward;
+  }
+
+  const later = { ...hit, id: 'b'.repeat(64) };
+  const tied = { a: [hit], b: [later], minimal: true, limits: { resultTokens: 7444 / 4 } };
+  const headed = {
+    a: [{ ...hit, sectionPath: ['a'.repeat(256)] }],
+    b: [{ ...later, sectionPath: ['b'.repeat(256)] }],
+    linkBytes: 26,
+    limits: { evidenceTokens: 100 },
+  };
+
+  test('tied provider offers compare their best references before reservation', async () => {
+    await bothOrders(tied, 7444, [hit]);
   });
 
   test('optional headings follow reference order when links are reversed', async () => {
-    const forward = await orderedLinks(['a', 'b'], 'headings');
-    const reversed = await orderedLinks(['b', 'a'], 'headings');
-    for (const { chunks } of [forward, reversed]) {
-      expect(chunks).toMatchObject([
-        { ...hit, sectionPath: ['a'.repeat(256)] },
-        { ...hit, id: 'b'.repeat(64) },
+    const { chunks } = await bothOrders({ ...headed, minimal: true }, 3594, [headed.a[0], later]);
+    expect(chunks[1]).not.toHaveProperty('sectionPath');
+  });
+
+  describe('global evidence selection in either link order', () => {
+    // Each source has 1,228 bytes. The URL, title and snippet leave three,
+    // so the four-byte opening fails even though the next reference fits.
+    const apple = { ...hit, id: '0'.repeat(64), text: '🍏' };
+    const limits = { ...tied.limits, sourceTokens: 307 };
+
+    test('#24 an unaffordable opening cannot give its sibling priority over a', async () => {
+      await bothOrders({ ...tied, b: [apple, later], limits }, 7444, [hit]);
+    });
+
+    test('#26 b beats a lower score sharing the open container on a', async () => {
+      const second = { ...later, score: 0.98 };
+      const third = { ...hit, id: 'c'.repeat(64), score: 0.97 };
+      await bothOrders({ a: [hit, third], b: [second], minimal: true }, 7872, [hit, second]);
+    });
+
+    test('#27 display fields follow the best retained reference with default minimal', async () => {
+      const { displays } = await bothOrders(headed, 3756, [headed.a[0], later]);
+      expect(displays).toMatchObject([
+        {
+          link: 'https://example.com/docaxx',
+          displayLink: 'example.com/doca',
+          formattedUrl: 'https://example.com/docaxx',
+        },
       ]);
-      expect(chunks[1]).not.toHaveProperty('sectionPath');
+    });
+
+    test('a failed top score cannot reserve space for a lower-scoring fallback', async () => {
+      const b = [
+        { ...apple, score: 0.999 },
+        { ...later, score: 0.9 },
+      ];
+      await bothOrders({ ...tied, b, limits }, 7444, [hit]);
+    });
+  });
+
+  test('an unaffordable reference cannot lock in the cost of its link', async () => {
+    // Either link fits alone, but even both empty items would exceed the wire budget.
+    const a = { ...item, link: item.link.padEnd(1223, 'a') };
+    const b = { ...item, link: item.link.padEnd(2200, 'b') };
+    const oversized = { ...hit, id: '0'.repeat(4000), score: 0.999 };
+    for (const pair of [
+      [a, b],
+      [b, a],
+    ]) {
+      fixture(pair);
+      for (const link of pair) {
+        const results = link === a ? [hit] : [oversized, { ...later, score: 0.9 }];
+        mockLoadPage.mockResolvedValueOnce(page({ queries: [{ results }], lastCrawled: '2026' }));
+      }
+      const result = await handleWebSearch({ query: 'test', minimal: true }, log);
+      const body = JSON.parse(result.content[0].text);
+      expect(body).toEqual(result.structuredContent);
+      expect(body.delivery.outcome).toBe('truncated');
+      expect(body.payload.queries[0].result.items).toMatchObject([
+        { link: a.link, inPageMatchingReferences: { relevantChunks: [hit] } },
+      ]);
     }
-    expect(reversed.serialized).toBe(forward.serialized);
   });
 
   test('optional headings rank score before query position and query position before ID', async () => {
