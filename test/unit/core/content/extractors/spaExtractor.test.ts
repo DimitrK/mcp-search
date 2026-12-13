@@ -354,6 +354,61 @@ describe('SpaExtractor', () => {
   );
 
   browserTest(
+    'keeps the previous section when a heading contains only a hidden child',
+    async () => {
+      const url = 'https://example.com/hidden-child';
+      const html = `<main><h1>Guide</h1><h2>Setup</h2>
+        <h2><span hidden>Hidden child</span></h2>
+        <p>needle ${'More text. '.repeat(60)}</p></main>`;
+      const extraction = await extractWithSpa(html, { url });
+      expect(extraction.textContent).toMatch(/^Guide Setup needle /);
+      expect(extraction.sectionPaths).toEqual(['Guide', 'Setup']);
+      expect(extraction.textHeadings).toEqual([
+        { level: 1, text: 'Guide', position: 0 },
+        { level: 2, text: 'Setup', position: 'Guide '.length },
+      ]);
+      const page = rememberPageText(url, extraction, extractMetadata(html, { url, extraction }));
+      const { matches } = findOnPage(page, {
+        pattern: 'needle',
+        caseSensitive: true,
+        wholeWord: true,
+        contextChars: 20,
+        maxResults: 1,
+      });
+      expect(matches).toMatchObject([
+        { sectionPath: ['Guide', 'Setup'], offset: 'Guide Setup '.length },
+      ]);
+    }
+  );
+
+  browserTest.each(['title', 'content'])(
+    'preserves find paths and offsets when MathML matches .%s',
+    async className => {
+      const url = `https://example.com/mathml-${className}`;
+      const html = `<div id="app"><h1>Guide</h1>
+        <p><math><mn class="${className}">42</mn></math></p>
+        <h2>Results</h2><p>needle ${'More text. '.repeat(60)}</p></div>`;
+      const extraction = await extractWithSpa(html, { url });
+      expect(extraction.textContent).toMatch(/^Guide 42 Results needle /);
+      expect(extraction.textHeadings).toEqual([
+        { level: 1, text: 'Guide', position: 0 },
+        { level: 2, text: 'Results', position: 'Guide 42 '.length },
+      ]);
+      const page = rememberPageText(url, extraction, extractMetadata(html, { url, extraction }));
+      const { matches } = findOnPage(page, {
+        pattern: 'needle',
+        caseSensitive: true,
+        wholeWord: true,
+        contextChars: 20,
+        maxResults: 1,
+      });
+      expect(matches).toMatchObject([
+        { text: 'needle', sectionPath: ['Guide', 'Results'], offset: 'Guide 42 Results '.length },
+      ]);
+    }
+  );
+
+  browserTest(
     'extracts JavaScript-rendered content successfully',
     async () => {
       const result = await extractWithSpa(jsGeneratedContent, {

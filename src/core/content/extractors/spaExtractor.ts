@@ -242,8 +242,8 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
       ];
       let contentElement = document.body;
       for (const selector of contentSelectors) {
-        const element = document.querySelector<HTMLElement>(selector);
-        if (element && renderedText(element).trim()) {
+        const element = document.querySelector(selector);
+        if (element instanceof HTMLElement && renderedText(element).trim()) {
           contentElement = element;
           break;
         }
@@ -253,7 +253,8 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
       // place until after innerText so sibling selectors still match.
       const headings: HTMLElement[] = [];
       const hiddenHeadings: HTMLElement[] = [];
-      document.querySelectorAll<HTMLElement>(selectors.headings).forEach(heading => {
+      document.querySelectorAll(selectors.headings).forEach(heading => {
+        if (!(heading instanceof HTMLElement)) return;
         if (getComputedStyle(heading).visibility !== 'visible' || !renderedText(heading).trim()) {
           hiddenHeadings.push(heading);
         } else if (heading.matches('h1,h2,h3,h4,h5,h6')) {
