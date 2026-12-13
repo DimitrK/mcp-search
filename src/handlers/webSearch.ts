@@ -20,13 +20,6 @@ function safeError(error: ToolError, minimal?: boolean) {
   const clean = toToolError(null, { code, status: error.status, retryAfterMs: error.retryAfterMs });
   return minimal ? minimalToolError(clean) : clean;
 }
-function identity(link: string) {
-  try {
-    return normalizeUrl(link);
-  } catch {
-    return link;
-  }
-}
 interface Candidate {
   raw: SearchResultItem;
   query: string;
@@ -119,7 +112,7 @@ export async function handleWebSearch(
         omitted = true;
         continue;
       }
-      const url = identity(raw.link);
+      const url = normalizeUrl(raw.link);
       const source = records.get(url) ?? record('s' + nextId++);
       records.set(url, source);
       if (!eligible(source)) continue;
@@ -135,10 +128,10 @@ export async function handleWebSearch(
       };
       const offers: Offer[] = [];
       const offer = (text: string, set: (v: string) => void, priority = score ?? 0.5) =>
-        offers.push({ sourceId, text, set, score: priority });
+        offers.push({ sourceId, text, set, score: priority, stream: item });
       offer(raw.title, v => (item.title = v));
       offer(raw.snippet, v => (item.snippet = v));
-      if (rank < 3 && input.enableSimilaritySearch !== false) {
+      if (query.trim() && rank < 3 && input.enableSimilaritySearch !== false) {
         try {
           await context?.sendProgress(20 + rank * 20, 100, 'page_fetch');
           const page = await loadPage(
@@ -150,7 +143,7 @@ export async function handleWebSearch(
           if (page.retrieval.semanticCoverage === 'partial')
             conditions.push('semantic_coverage_partial');
           const chunks = page.payload.queries[0].results;
-          if (!chunks.length) {
+          if (!chunks.length && query.trim()) {
             conditions.push('no_relevant_content');
             item.outcome = 'no_relevant_content';
           }

@@ -7,6 +7,7 @@ import { fits } from './publish';
 export interface Offer {
   sourceId: string;
   score: number;
+  stream?: object;
   text: string;
   set: (prefix: string) => void;
 }
@@ -56,7 +57,16 @@ export function allocate(plan: Plan, groups: Offer[][]) {
     }
   }
   // Preserve each ranked stream's order across continuations.
-  const queues = groups.map(group => group.filter(o => lengths.get(o) !== o.text.length));
+  const streams = new Map<object, Offer[]>();
+  for (const group of groups)
+    for (const offer of group) {
+      if ((lengths.get(offer) ?? 0) === offer.text.length) continue;
+      const key = offer.stream ?? group;
+      const stream = streams.get(key) ?? [];
+      stream.push(offer);
+      streams.set(key, stream);
+    }
+  const queues = [...streams.values()];
   while (queues.some(q => q.length)) {
     const queue = queues.filter(q => q.length).sort((a, b) => b[0].score - a[0].score)[0];
     const offer = queue.shift()!;

@@ -71,12 +71,16 @@ export function readPage(
         score: c.score ?? 0,
         set(value) {
           if (!value) q.results.splice(index, 1);
-          else q.results[index] = { ...c, text: value };
+          else {
+            const { sectionPath: _path, ...fields } = c;
+            q.results[index] = { ...fields, text: value };
+          }
         },
       })
     );
   });
-  if (!fits(plan) || (payload.title?.length ?? 0) > 256) payload.title = null;
+  // Optional title and headings cannot prevent forward progress.
+  payload.title = null;
   const lengths = allocate(plan, groups);
   let progress = false,
     more = false;
@@ -94,7 +98,24 @@ export function readPage(
       pos.offset = 0;
     }
   }
-  plan.cursor =
-    more && progress && plan.cursor ? issue(state, positions, session, previous) : undefined;
+  if (more && progress && plan.cursor) {
+    // Probe the next page's smallest complete code point before advertising
+    // continuation. A very large mandatory query can exhaust all capacity.
+    const next: ReadPayload = {
+      ...payload,
+      queries: payload.queries.map(q => ({ ...q, results: [] })),
+    };
+    const usable = positions.some(({ index, offset }, i) => {
+      const chunk = original.queries[i].results[index];
+      const cp = chunk?.text.codePointAt(offset);
+      if (cp === undefined) return false;
+      const { sectionPath: _path, ...fields } = chunk;
+      next.queries[i].results = [{ ...fields, text: String.fromCodePoint(cp) }];
+      const ok = fits({ ...plan, payload: next });
+      next.queries[i].results = [];
+      return ok;
+    });
+    plan.cursor = usable ? issue(state, positions, session, previous) : undefined;
+  } else delete plan.cursor;
   return publish(plan);
 }

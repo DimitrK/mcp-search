@@ -86,7 +86,7 @@ export function invalidateContinuations(url?: string, replacementHash?: string) 
 }
 function seal(state: PageState, session: string): Snapshot | undefined {
   const bytes = serialize(state);
-  if (bytes.length > 16 * 1024 * 1024) return;
+  if (bytes.length > Math.min(16 * 1024 * 1024, scope().budget.limits.textBytes)) return;
   const iv = randomBytes(12);
   const owner = scopeId(session);
   const document = sha256Hex(normalizeUrl(state.input.url));

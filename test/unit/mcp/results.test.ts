@@ -62,6 +62,7 @@ function interpret(body: Body) {
     policy: s.policyVersion,
     origin: s.origin,
     classification: s.classification,
+    omitted: s.findingsOmitted,
     sources,
   };
 }

@@ -63,7 +63,7 @@ export function findOnPage({ text, headings }: PageText, options: FindInputType)
   // For short ASCII literals in small pages native search avoids a JS
   // callback per code point. A case expansion would shift the UTF-16 offsets,
   // so retain KMP whenever folding changes length, or for non-ASCII literals.
-  const short = text.length <= 4096 && /^[\x00-\x7F]{1,32}$/.test(options.pattern);
+  const short = text.length <= 4096 && /^[\x20-\x7E]{1,32}$/.test(options.pattern);
   const folded = short && !options.caseSensitive ? text.toLowerCase() : text;
   if (short && folded.length === text.length) {
     checkDeadline();

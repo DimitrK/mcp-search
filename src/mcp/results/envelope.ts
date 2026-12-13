@@ -93,7 +93,11 @@ export function security(sources: Source[], compact = true): Body['security'] {
       findingsOmitted: 0,
     };
   }
-  return { ...header, sources };
+  return {
+    ...header,
+    sources,
+    findingsOmitted: sources.reduce<number>((sum, s) => sum + s.findingsOmitted, 0),
+  };
 }
 export interface Plan {
   sources: Source[];

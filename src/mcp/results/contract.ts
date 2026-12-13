@@ -64,7 +64,7 @@ const security = z.union([
     decision: z.enum(['allow', 'restrict']),
     findingsOmitted: z.literal(0),
   }),
-  z.strictObject({ ...header, sources: z.array(SourceRecord) }),
+  z.strictObject({ ...header, sources: z.array(SourceRecord), findingsOmitted: count }),
 ]);
 const condition = z.enum([
   'more_available',
