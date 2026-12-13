@@ -2426,7 +2426,7 @@ test('restart guidance lists the default for both worker modes', async () => {
   expect(readme).toMatch(/\|\s*`VECTOR_DB_RESTART_ON_CRASH`\s*\|[^|]*\|\s*`true`/);
 });
 
-test('retry exhausting the next query warns and returns its lexical match', async () =>
+test("retry preserves the sibling's first submission", async () =>
   withStore(async settings => {
     const received: string[][] = [];
     const endpoint = await fixture(async (req, res) => {
@@ -2444,22 +2444,23 @@ test('retry exhausting the next query warns and returns its lexical match', asyn
     configure({ ...settings, EMBEDDING_SERVER_URL: endpoint, MAX_QUERIES: '2', CONCURRENCY: '1' });
     await authorizeEndpoints();
     const result = body(await handleReadFromPage({ url, query: ['first', 'needle'] }, logger));
-    expect(received).toEqual([[expect.stringContaining('visible needle')], ['first'], ['first']]);
+    expect(received).toEqual([[expect.stringContaining('visible needle')], ['first'], ['needle']]);
     expect(result.warnings).toContain('embedding_unavailable');
     expect(result.queries[0]).toMatchObject({
       query: 'first',
-      outcome: 'semantic_match',
-      method: 'semantic',
-      results: [{ score: 1 }],
-    });
-    expect(result.queries[0].warnings).toBeUndefined();
-    expect(result.queries[1]).toMatchObject({
-      outcome: 'lexical_match',
+      outcome: 'no_match',
       method: 'lexical',
+      results: [],
+      note: 'no_match',
       warnings: ['embedding_unavailable'],
-      query: 'needle',
-      results: [{ text: expect.stringContaining('visible needle'), score: 0.5 }],
     });
+    expect(result.queries[1]).toMatchObject({
+      query: 'needle',
+      outcome: 'hybrid_match',
+      method: 'hybrid',
+      results: [{ text: expect.stringContaining('visible needle'), score: 1 }],
+    });
+    expect(result.queries[1].warnings).toBeUndefined();
   }));
 
 test('direct embedding spends a query slot before its first POST', async () => {

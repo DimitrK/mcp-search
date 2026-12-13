@@ -13,6 +13,7 @@ import { replaceChunksForUrl, similaritySearch } from '../../src/core/vector/sto
 import { getDocument } from '../../src/core/vector/store/documents';
 import { closeGlobalPool, getPool } from '../../src/core/vector/store/pool';
 import { handleReadFromPage, handleWebSearch } from '../../src/handlers';
+import { EmbeddingError } from '../../src/mcp/errors';
 import type { ReadFromPageOutputType } from '../../src/mcp/schemas';
 import { createLogger } from '../../src/utils/logger';
 
@@ -326,6 +327,107 @@ test('304 hybrid merge counts both consolidated sources once and retains unique 
       { id: 'c', text: 'needle in independent material', score: 0.5 },
     ],
   });
+});
+
+test('304 reports the selected cosines and labels the merged maximum (#50)', async () => {
+  const { read, index, responses } = await fixture('304');
+  const overlap = 'Computers learn from examples and improve with experience.';
+  await index([
+    ['a', 'Start ' + overlap, [1, 0]],
+    ['b', overlap + ' Final', [4, 3]],
+  ]);
+  const expected = {
+    score: 1,
+    scoreKind: 'merged_max',
+    sourceScores: [
+      { id: 'a', score: 1 },
+      { id: 'b', score: expect.closeTo(0.8, 6) },
+    ],
+  };
+  const result = await read(['synonym'], 2);
+  expect(result.queries[0].results).toMatchObject([expected]);
+  const search = JSON.parse((await handleWebSearch({ query: 'synonym' }, logger)).content[0].text);
+  const item = search.queries[0].result.items[0];
+  expect(item.inPageMatchingReferences.relevantChunks).toMatchObject([expected]);
+  expect(responses).toEqual([200, 304, 304]);
+});
+
+test('304 word overlap retains the only lexical suffix with spare capacity (#51)', async () => {
+  const { read, index } = await fixture('304');
+  const common = 'learning algorithms improve through repeated observations';
+  await index([
+    ['a', 'First ' + common + ' needle', [1, 0]],
+    ['b', 'Second ' + common + ' conclusion', [4, 3]],
+  ]);
+  const result = await read(['needle'], 3);
+  expect(result.queries[0]).toMatchObject({ outcome: 'hybrid_match', method: 'hybrid' });
+  const texts = result.queries[0].results.map(chunk => chunk.text);
+  expect(texts.filter(text => text.includes('needle'))).toHaveLength(1);
+  expect(texts.join(' ')).toContain('conclusion');
+  expect(result.warnings ?? []).toEqual([]);
+});
+
+test.each([
+  { ceiling: 'queries', MAX_QUERIES: '3', MAX_EMBEDDING_INPUTS: '4' },
+  { ceiling: 'inputs', MAX_QUERIES: '4', MAX_EMBEDDING_INPUTS: '3' },
+])('serial batches keep a fixed retry allocation under three $ceiling (#43)', async settings => {
+  const { read, replies, posts } = await fixture('304', {
+    MAX_QUERIES: settings.MAX_QUERIES,
+    MAX_EMBEDDING_INPUTS: settings.MAX_EMBEDDING_INPUTS,
+  });
+  for (const [first, second] of [['needle', 'sibling'], ['sibling', 'needle']]) {
+    replies.set(second, [503, [1, 0]]);
+    const control = await read([first, second]);
+    replies.set(first, [503, [1, 0]]);
+    replies.set(second, [503, [1, 0]]);
+    posts.length = 0;
+    const contested = await read([first, second]);
+    expect(contested.queries[1]).toEqual(control.queries[1]);
+    expect(contested.queries).toMatchObject([
+      { query: first, ...hybrid },
+      {
+        query: second,
+        method: 'lexical',
+        outcome: 'lexical_match',
+        results: [{ score: 0.5 }],
+        warnings: ['embedding_unavailable'],
+      },
+    ]);
+    expect(posts).toEqual([first, first, second]);
+  }
+});
+
+test('same-hash rebuild during admission never ranks a stale width (#44)', async () => {
+  const { url, index } = await fixture('fresh');
+  await index([['old', 'needle', [1, 0]]]);
+  const pool = await getPool();
+  // Hold the only lease and queue the rebuild before starting the width-2 read.
+  // The read validates against the old admission before either can access DuckDB.
+  const lease = await pool.acquire();
+  const statements = jest.spyOn(lease, 'all');
+  const acquire = pool.acquire.bind(pool);
+  let queued!: () => void;
+  const waiting = new Promise<void>(resolve => (queued = resolve));
+  jest.spyOn(pool, 'acquire').mockImplementationOnce(() => {
+    const connection = acquire();
+    queued();
+    return connection;
+  });
+  const rebuild = replaceChunksForUrl(
+    url,
+    [{ id: 'new', text: 'needle', tokens: 1, embedding: [1, 0, 0] }],
+    {
+      document: { content_hash: 'contract' },
+      embeddingConfig: { modelName: original.EMBEDDING_MODEL_NAME!, dimension: 3 },
+    }
+  );
+  await waiting;
+  const stale = Promise.allSettled([similaritySearch(url, [1, 0], 1, 2)]);
+  pool.release(lease);
+  await rebuild;
+  expect(await stale).toMatchObject([{ status: 'rejected', reason: expect.any(EmbeddingError) }]);
+  expect(statements.mock.calls.filter(([sql]) => sql.includes('<=>'))).toHaveLength(0);
+  expect(await similaritySearch(url, [1, 0, 0], 1)).toMatchObject([{ id: 'new', score: 1 }]);
 });
 
 test.each([true, false])(
