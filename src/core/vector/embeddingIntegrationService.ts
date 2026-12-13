@@ -19,7 +19,7 @@ export interface StoreWithEmbeddingsOptions {
 
 /**
  * Integration service that connects the embedding provider with vector storage.
- * Handles the end-to-end flow of generating embeddings and storing them in DuckDB VSS.
+ * Handles the end-to-end flow of generating embeddings and storing them in DuckDB.
  */
 export class EmbeddingIntegrationService {
   private readonly embeddingProvider: EmbeddingProvider;
@@ -40,7 +40,7 @@ export class EmbeddingIntegrationService {
   ): Promise<void> {
     requireIndex();
     if (chunks.length === 0) {
-      this.log.debug({ url }, 'No chunks to process, skipping embedding generation');
+      this.log.debug({}, 'No chunks to process, skipping embedding generation');
       await replaceChunksForUrl(url, [], opts);
       return;
     }
@@ -51,7 +51,6 @@ export class EmbeddingIntegrationService {
     await withTiming(log, 'embedding-integration.storeWithEmbeddings', async () => {
       log.info(
         {
-          url,
           chunkCount: chunks.length,
           totalTokens: chunks.reduce((sum, chunk) => sum + chunk.tokens, 0),
         },
@@ -73,10 +72,7 @@ export class EmbeddingIntegrationService {
           }
         );
       } catch (error) {
-        log.error(
-          { error: (error as Error).message, url, chunkCount: chunks.length },
-          'Failed to generate embeddings'
-        );
+        log.error({ reason: 'embedding_unavailable' }, 'Failed to generate embeddings');
         throw error;
       }
 
@@ -100,7 +96,6 @@ export class EmbeddingIntegrationService {
         });
         log.info(
           {
-            url,
             storedChunks: chunkRows.length,
             dimension,
             modelName,
@@ -108,10 +103,7 @@ export class EmbeddingIntegrationService {
           'Successfully stored chunks with embeddings'
         );
       } catch (error) {
-        log.error(
-          { error: (error as Error).message, url, chunkCount: chunkRows.length },
-          'Failed to store chunks in database'
-        );
+        log.error({ reason: 'failed' }, 'Failed to store chunks in database');
         throw error;
       }
     });
@@ -132,7 +124,7 @@ export class EmbeddingIntegrationService {
 
     requireIndex();
     return await withTiming(log, 'embedding-integration.searchSimilar', async () => {
-      log.debug({ url, queryLength: queryText.length, limit }, 'Starting similarity search');
+      log.debug({ limit }, 'Starting similarity search');
 
       // Step 1: Generate embedding for query text
       let queryEmbedding: number[];
@@ -159,7 +151,6 @@ export class EmbeddingIntegrationService {
 
         log.info(
           {
-            url,
             resultsCount: results.length,
             limit,
             averageScore:
@@ -172,10 +163,7 @@ export class EmbeddingIntegrationService {
 
         return results;
       } catch (error) {
-        log.error(
-          { error: (error as Error).message, url, limit },
-          'Failed to perform similarity search'
-        );
+        log.error({ reason: 'failed' }, 'Failed to perform similarity search');
         throw error;
       }
     });
@@ -189,10 +177,7 @@ export class EmbeddingIntegrationService {
       await this.embeddingProvider.close();
       this.log.debug({}, 'Embedding integration service closed');
     } catch (error) {
-      this.log.warn(
-        { error: (error as Error).message },
-        'Error closing embedding provider - continuing anyway'
-      );
+      this.log.warn({ reason: 'failed' }, 'Error closing embedding provider - continuing anyway');
       // Don't throw - cleanup failures shouldn't crash the application
     }
   }

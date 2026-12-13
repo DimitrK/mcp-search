@@ -515,3 +515,105 @@ test('large DOM processing is terminated on expiry and the next invocation fetch
   expect(hits).toBe(2);
   expect(getPageText(url + '/')).toBeUndefined();
 });
+
+test('embedding timeout reserves time for lexical recovery and closes the socket', async () => {
+  let disconnected = false;
+  const page = await fixture((_req, res) => res.end('<main>needle visible</main>'), true);
+  const endpoint = await fixture((_req, res) => {
+    res.on('close', () => {
+      disconnected = true;
+    });
+    res.writeHead(200).write('[');
+  });
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, REQUEST_TIMEOUT_MS: '1600' });
+  await authorizeEndpoints();
+  const result = body(await handleReadFromPage({ url: page, query: 'needle' }, logger));
+  expect(result.queries[0].results[0].text).toContain('visible');
+  expect(result.warnings).toContain('embedding_unavailable');
+  expect(capabilityState().capabilities.semanticSearch).toBe(true);
+  await wait(50);
+  expect(disconnected).toBe(true);
+});
+
+test('embedding retries and successive batches cannot exceed the input ceiling', async () => {
+  let hits = 0;
+  const endpoint = await fixture((_req, res) => {
+    hits++;
+    res.writeHead(500).end('{}');
+  });
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, MAX_EMBEDDING_INPUTS: '2' });
+  await authorizeEndpoints();
+  await withCall(async () => {
+    await expect(embedder(endpoint).embed(['a', 'b'])).rejects.toThrow('limit_exceeded');
+    await expect(embedder(endpoint).embed(['c'])).rejects.toThrow('limit_exceeded');
+    expect(scope().budget.used.embeddingInputs).toBe(2);
+  });
+  expect(hits).toBe(1);
+});
+
+test.each(['google', 'brave', 'duckduckgo', 'tavily'] as const)(
+  '%s adapter enforces its service shape and meters compressed errors',
+  async provider => {
+    const requests: string[] = [];
+    const data = gzipSync('x'.repeat(66000));
+    const endpoint = await fixture((req, res) => {
+      requests.push(req.method + ' ' + req.url?.split('?')[0]);
+      res.writeHead(503, { 'Content-Encoding': 'gzip' }).end(data);
+    });
+    configure({
+      SEARCH_PROVIDER: provider,
+      SEARCH_PROVIDER_URL: endpoint + '/search',
+      ALLOW_SEARCH_DISCLOSURE: 'true',
+      MAX_DECOMPRESSED_BYTES: '65000',
+      MAX_WIRE_BYTES: '65000',
+    });
+    await authorizeEndpoints();
+    const result = body(
+      await handleWebSearch({ query: 'fixture', topic: 'news', timeRange: 'week' }, logger)
+    );
+    expect(result.queries[0].error.code).toBe('limit_exceeded');
+    expect(requests).toEqual([provider === 'tavily' ? 'POST /search' : 'GET /search']);
+  }
+);
+
+test('page text and chunk limits apply before cache admission or embedding', async () => {
+  const page = await fixture(
+    (_req, res) =>
+      res.end('<main>' + '<p>technical notes about data and research. </p>'.repeat(40) + '</main>'),
+    true
+  );
+  let hits = 0;
+  const endpoint = await fixture((_req, res) => {
+    hits++;
+    res.end('{}');
+  });
+  for (const settings of [
+    { MAX_TEXT_BYTES: '48' },
+    { MAX_CHUNKS: '1', EMBEDDING_TOKENS_SIZE: '32' },
+  ]) {
+    configure({ ...trusted, ALLOW_RETENTION: 'true', EMBEDDING_SERVER_URL: endpoint, ...settings });
+    await authorizeEndpoints();
+    const result = body(await handleReadFromPage({ url: page, query: 'data' }, logger));
+    expect(result.error.code).toBe('limit_exceeded');
+    expect(getPageText(page + '/')).toBeUndefined();
+  }
+  expect(hits).toBe(0);
+});
+
+test('concurrent transient calls share neither partial content nor a failure', async () => {
+  let hits = 0;
+  const url = await fixture((_req, res) => {
+    const seq = ++hits;
+    setTimeout(
+      () => res.writeHead(seq === 1 ? 503 : 200).end('<main>content version ' + seq + '</main>'),
+      30
+    );
+  }, true);
+  const read = async () =>
+    body(await handleReadFromPage({ url, find: { pattern: 'content' } }, logger));
+  const results = await Promise.all([read(), read()]);
+  expect(results.find(r => r.error)?.error.status).toBe(503);
+  expect(results.find(r => r.matches)?.matches[0].context).toContain('version 2');
+  expect((await read()).matches[0].context).toContain('version 3');
+  expect(getPageText(url + '/')).toBeUndefined();
+});

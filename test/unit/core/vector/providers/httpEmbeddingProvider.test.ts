@@ -104,7 +104,9 @@ describe('HttpEmbeddingProvider', () => {
             model: 'text-embedding-3-small',
             input: ['test text'],
           }),
-        }), 'embedding', 30000
+        }),
+        'embedding',
+        20000
       );
     });
 
@@ -347,8 +349,9 @@ describe('HttpEmbeddingProvider', () => {
             model: 'text-embedding-3-small',
             input: ['test text'],
           }),
-
-        }), 'embedding', 30000
+        }),
+        'embedding',
+        20000
       );
     });
   });

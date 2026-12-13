@@ -77,7 +77,11 @@ async function isolated(job: Job, render: () => Promise<ExtractionResult>): Prom
           render()
             .then(
               result => worker.postMessage(result),
-              () => worker.postMessage(null)
+              error => {
+                if (error instanceof ControlError && error.reason === 'limit_exceeded')
+                  reject(error);
+                else worker.postMessage(null);
+              }
             )
             .catch(fail);
         } else if (message.kind === 'result') resolve(message.value);
@@ -119,7 +123,16 @@ export async function preparePage(html: string, url: string, find: boolean, maxT
   };
   const render = () => extractWithSpa(html, { url });
   const run = html.length > 32768 || (html.match(/</g)?.length ?? 0) > 512 ? isolated : processPage;
-  const result = await run(job, render);
+  requireLimit(job.maxText > 0 && (find || job.maxChunks > 0));
+  const result = await run(job, render).catch(error => {
+    // A worker that hits a cap cannot report exact partial work. Don't spend
+    // the same allowance again on subsequent enrichment pages.
+    if (error instanceof ControlError && error.reason === 'limit_exceeded') {
+      budget.used.textBytes = budget.limits.textBytes;
+      budget.used.chunks = budget.limits.chunks;
+    }
+    throw error;
+  });
   budget.charge('textBytes', result.bytes);
   budget.charge('chunks', result.chunks.length);
   return result;

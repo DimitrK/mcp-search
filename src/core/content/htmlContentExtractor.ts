@@ -8,7 +8,7 @@ import {
 import { extractWithRaw } from './extractors/rawExtractor';
 import type { ExtractionResult, ExtractorOptions } from './types/extraction';
 import { createChildLogger, generateCorrelationId, withTiming } from '../../utils/logger';
-import { BrowserFailureError } from '../errors';
+import { BrowserFailureError, ControlError } from '../errors';
 import { TimeoutError, ExtractionError } from '../../mcp/errors';
 
 export const JS_HEAVY_HOSTS = [
@@ -87,6 +87,7 @@ export async function extractContent(
         };
       }
     } catch (cause) {
+      if (cause instanceof ControlError && cause.reason === 'limit_exceeded') throw cause;
       browserError = cause;
       logger.warn({ cause }, 'Browser extraction failed');
     }

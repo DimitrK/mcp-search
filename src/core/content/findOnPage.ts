@@ -1,3 +1,4 @@
+import { checkDeadline } from '../security/budget';
 import type { PageText } from './pageTextCache';
 import type { FindInputType, FindPageOutputType } from '../../mcp/schemas';
 
@@ -50,7 +51,9 @@ export function findOnPage({ text, headings }: PageText, options: FindInputType)
   let previousEnd = 0;
   let end = 0;
   let length = 0;
+  let checkpoint = 0;
   for (const char of text) {
+    if ((checkpoint++ & 4095) === 0) checkDeadline();
     const current = key(char);
     end += char.length;
     while (length && current !== pattern[length]) length = prefixes[length - 1];

@@ -62,7 +62,25 @@ const EnvironmentSchema = z
     ) {
       ctx.addIssue({ code: 'custom', message: 'Embedding configuration required' });
     }
-    if (!env.ALLOW_SEARCH_DISCLOSURE) return;
+    for (const key of ['SEARCH_PROVIDER_URL', 'EMBEDDING_SERVER_URL'] as const) {
+      const raw = env[key];
+      if (!raw || !URL.canParse(raw)) continue;
+      const url = new URL(raw);
+      if (
+        !['http:', 'https:'].includes(url.protocol) ||
+        url.username ||
+        url.password ||
+        raw.includes('?') ||
+        raw.includes('#')
+      ) {
+        ctx.addIssue({ code: 'custom', path: [key], message: 'Invalid service endpoint' });
+      }
+    }
+    if (
+      !env.ALLOW_SEARCH_DISCLOSURE ||
+      [env.INPUT_CLASSIFICATION, env.DEPLOYMENT_CLASSIFICATION].includes('confidential')
+    )
+      return;
     if (env.SEARCH_PROVIDER === 'google') {
       if (!env.SEARCH_ENGINE_API_KEY) {
         ctx.addIssue({

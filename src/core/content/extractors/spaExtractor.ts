@@ -152,6 +152,7 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
   const marker = randomUUID();
   const extractedData = await page.evaluate(
     (selectors: {
+      maxBytes: number;
       allNonTextual: string;
       deferred: string;
       noise: string;
@@ -293,6 +294,13 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
         document.querySelectorAll(selectors.headings).forEach(collectSection);
       }
 
+      const cleanedHtml = contentElement.innerHTML;
+      if (
+        cleanedHtml.length > selectors.maxBytes ||
+        markedText.length > selectors.maxBytes ||
+        sectionPaths.reduce((sum, heading) => sum + heading.length, 0) > selectors.maxBytes
+      )
+        return null;
       return {
         title,
         markedText,
@@ -303,10 +311,11 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
         sectionPaths,
         lang,
         contentLength: textContent.length,
-        cleanedHtml: contentElement.innerHTML,
+        cleanedHtml,
       };
     },
     {
+      maxBytes: budget.limits.decodedBytes,
       allNonTextual: ALL_NON_TEXTUAL_SELECTORS,
       deferred: `head, ${STYLE_SELECTORS}`,
       noise: NOISE_SELECTORS,
@@ -317,7 +326,11 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
       marker,
     }
   );
-  requireLimit(Buffer.byteLength(extractedData.cleanedHtml) <= budget.limits.decodedBytes);
+  requireLimit(
+    extractedData !== null &&
+      Buffer.byteLength(extractedData.cleanedHtml) <= budget.limits.decodedBytes &&
+      Buffer.byteLength(extractedData.markedText) <= budget.limits.textBytes - budget.used.textBytes
+  );
   return { ...extractedData, renderedHtml, marker };
 }
 

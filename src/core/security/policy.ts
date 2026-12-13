@@ -95,7 +95,7 @@ async function pin(raw: string): Promise<Endpoint> {
   return { url: url.href, addresses: await resolveHost(host(url)) };
 }
 export function embeddingUrl(base: string) {
-  return base.replace(/\/$/, '') + '/v1/embeddings';
+  return new URL(base).href.replace(/\/$/, '') + '/v1/embeddings';
 }
 export async function authorizeEndpoints() {
   const env = getEnvironment();

@@ -4,6 +4,7 @@ import { withTiming, createChildLogger, generateCorrelationId } from '../../../u
 import { serviceRequest } from '../../security/fetchGuard';
 import { embeddingUrl } from '../../security/policy';
 import { withCall, delay, scope, requireLimit } from '../../security/budget';
+import { ceilings } from '../../security/limits';
 import { ControlError } from '../../errors';
 
 interface EmbeddingRequest {
@@ -53,7 +54,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
     this.modelName = config.modelName;
     // dimension will be auto-detected on first request
     this.batchSize = config.batchSize || 8; // Conservative default
-    this.timeoutMs = config.timeoutMs || 30000; // 30 second default - sensible for embeddings
+    this.timeoutMs = config.timeoutMs ?? ceilings.pageMs;
   }
 
   getDimension(): number {
@@ -122,6 +123,11 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
    */
   private async makeRequest(body: EmbeddingRequest, isRetry = false): Promise<EmbeddingResponse> {
     try {
+      // Preserve time for lexical fallback even if the embedding service stalls.
+      const { end, page, budget } = scope();
+      const reserve = page ? Math.min(500, Math.ceil(budget.limits.pageMs / 4)) : 0;
+      const available = Math.floor(end - performance.now()) - reserve;
+      if (available <= 0) throw new EmbeddingError('timeout');
       const response = await serviceRequest(
         embeddingUrl(this.serverUrl),
         {
@@ -130,7 +136,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
           body: JSON.stringify(body),
         },
         'embedding',
-        this.timeoutMs
+        Math.min(this.timeoutMs, available)
       );
       if (response.statusCode >= 500 && !isRetry) {
         await delay(500 + Math.random() * 1000);

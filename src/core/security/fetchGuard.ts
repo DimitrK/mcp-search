@@ -59,6 +59,7 @@ async function readBody(body: Readable, encoding: string) {
       await pipeline(body, meter, createBrotliDecompress(), sink, { signal });
       break;
     default:
+      body.on('error', () => {}).destroy();
       throw new ControlError('limit_exceeded');
   }
   return Buffer.concat(pieces, decoded);
