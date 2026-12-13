@@ -453,3 +453,86 @@ Snapshots:   0 total
 Time:        325.029 s, estimated 574 s
 Ran all test suites.
 ```
+
+## Round 12
+
+### Greedy allocation
+
+[Search](../../src/mcp/results/search.ts) filters ineligible sources, sorts references with their full paths, and builds the ranked candidates once. The admission key omits display labels and paths. Equal references within one link retain the order of the full references. The heading pass compares the originals before attempting the optional paths. Labels for identical copies are sorted only during display.
+
+When identical, higher-scoring provider fields lead multiple links in a query, the distinguishing evidence is their reference. Each reference opens with its own title and snippet. If that opening fails it costs nothing. Standalone copies follow the last reference in that tie. A failed or partial title blocks its snippet. URL-only items use remaining capacity after text. Omitted evidence and paths mark the plan truncated. Policy withholding still has separate source counts and conditions.
+
+[Allocation](../../src/mcp/results/allocation.ts) takes the next whole scalar from the least served query within 400 UTF-8 bytes. Score then caller position break ties. A scalar crossing 400 competes at ordinary rank. The first scalar pays for the actual item, source and field through [publication](../../src/mcp/results/publish.ts). Subsequent scalars pay the escaped delta in both copies and the change in each shared source's rounded tokens. Final publication still validates the entire response.
+
+Removed `referenceAllowance`, `remainingTextBytes`, the reference-container budget and minimum item and common-source charges. Removed `bindProviders` from trial and final rendering. Removed `maximum`, surrogate backtracking in `prefix`, `nextScalar`, both midpoint searches, peer batches, growth trials and rollback. No unadmitted query has a framing allowance.
+
+[Page reads](../../src/mcp/results/pages.ts#L105-L148) copy the incoming positions. Issuance requires more data, returned text, a strictly greater chunk index or offset for a query that returned text, and a usable next scalar. Positions retain JavaScript string indices for the existing replay API. The apple costs four bytes and advances the offset by two. [Cursor tests](../unit/mcp/cursors.test.ts#L193-L256) assert the exact offset, strict progress through resumption, reconstructed text and absence of an empty or terminal cursor.
+
+### Reproductions
+
+The supplied patch was committed unchanged in `419f912`. Both files retain it byte for byte. All eight tests failed by assertion against `20098e8`. A temporary Jest transform loaded production files from `69da2a0` using Git objects. Five passed there. Both #35 tests count separately. All eight pass at `d471920`.
+
+| Finding | Observed at `20098e8` | `69da2a0` | Result after the change |
+| --- | --- | --- | --- |
+| #33 | An impossible 879-byte URL removed a. At 880 bytes a returned. | Passed | a survives both sizes and orders. |
+| #34 | c lost T and S when the unreturned URL grew to 1,223 bytes. | Passed | b wins with its own fields and c retains T and S. |
+| #35 | The reference lost 🍏 before three or four trailing bytes. The one-token page returned no results. | Both passed | Both retain 🍏. The page resumes at offset 2. |
+| #36 | The lower score crossed the preference, producing 400 and 403 bytes. | Passed | The higher score takes the remaining token, yielding 404 and 399. |
+| #37 | The higher score kept xx while the lower score kept six bytes. | Failed | The higher score retains xx🍏 in both field layouts. |
+| #38 | A hidden label switched 1,017 bytes and a miss condition to 1,189 bytes without it. | Failed | Suppressed labels leave evidence and conditions unchanged. |
+| #39 | The surviving path changed from zz to aa under reversal. | Failed | aa wins both directions. |
+
+### Generator
+
+The existing 3,072 permutation comparisons, 2,370 winner comparisons and 648 admission steps all pass. The 277 new fixtures bring the total to 6,367. Each new fixture has a separate Jest assertion case. The eight review tests and two extra checks for visible duplicate labels and a withheld title are outside that count.
+
+| Axis | Fixtures | Failed at `20098e8` | Failed after |
+| --- | ---: | ---: | ---: |
+| #33 impossible URL, 875 through 883 bytes | 9 | 5 | 0 |
+| #34 competing URL, 1,195 through 1,223 in four-byte steps | 8 | 7 | 0 |
+| URL, title, snippet, reference and path at consecutive token boundaries, 6 through 12 tokens | 28 | 0 | 0 |
+| #35 four-byte prefixes across three fields and six suffix lengths | 72 | 6 | 0 |
+| #35 paged prefixes at offsets 0 and 4, plus two empty reads | 50 | 4 | 0 |
+| #36 one to four bytes remaining before 400, four scalar widths in three fields | 48 | 18 | 0 |
+| #37 four equal prefix lengths, four widths, split and joined fields | 32 | 9 | 0 |
+| #38 three enrichment positions against position four, two hidden fields and three result ceilings | 18 | 18 | 0 |
+| #39 equal IDs and text with four widths and three path depths | 12 | 12 | 0 |
+| Total new | 277 | 79 | 0 |
+
+### Mutations
+
+Each mutation ran in isolation through a temporary Jest transform against the two allocation and cursor test files. The title filters selected each finding by number. The two original gates also ran the winner and one-token properties. Counts below are Jest tests. No compilation or setup failure counted.
+
+| Finding | Substitution | Failed | Passed | Skipped |
+| --- | --- | ---: | ---: | ---: |
+| #24 | Give the highest reference's provider priority even if the reference cannot open | 8 | 0 | 322 |
+| #29 | Remove sources also offered to another query | 7 | 0 | 323 |
+| #33 | Restore the previous reference allowance as an opening limit | 6 | 4 | 320 |
+| #34 | Restore the previous provider binding in projections | 8 | 1 | 321 |
+| #34 | Resolve identical providers by URL alone | 9 | 0 | 321 |
+| #35 | Reject four-byte openings | 32 | 92 | 206 |
+| #35 | Issue the incoming position again | 48 | 76 | 206 |
+| #36 | Check only bytes already consumed against 400 | 19 | 30 | 281 |
+| #37 | Prefer the narrower next scalar at equal consumption | 25 | 8 | 297 |
+| #38 | Compare display metadata before link evidence | 19 | 1 | 310 |
+| #39 | Remove the section path comparison | 13 | 0 | 317 |
+
+At each of 0.99, 0.995 and 0.999, #24 lost 301 sibling and 301 sole-provider comparisons. #29 lost 96 unused and 64 contested aliases at each score. The totals remain 1,806 and 480. Each mutation also failed 96 of the 648 one-token steps, respectively intervening providers and multibyte openings.
+
+### Legacy expectation
+
+[Repricing an earlier fallback preserves the best affordable fourth match](../unit/handlers/webSearch.test.ts#L1048-L1060) remains unchanged and fails. Round 7 mutation 153 explicitly required advance charges for missing items. In a separate trace the first three ranked openings used 3,460, 5,660 and 7,338 cumulative wire bytes against 7,444. The fourth query's two reference openings required 8,886 and 8,730. Even its first snippet scalar required 8,268. The test expects the second query's affordable 467-byte ID to be replaced by its 64-byte fallback and the third query's reference to be omitted. A greedy walk accepts both earlier openings. The helper dereferences the absent fourth item before comparing scores.
+
+### Verification
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` exited 0. Prettier also checked both edited tests. No offline latency run was performed.
+
+The full run used `npm test -- --runInBand --setupFilesAfterEnv '<rootDir>/test/setup.ts' /tmp/round12data.cjs`. The temporary second setup assigned only `process.env.DATA_DIR = process.env.ROUND12_DATA` with a fresh temporary directory. Test selection, thresholds and timeouts were unchanged. The command exited 1 with the single failure above.
+
+```text
+Test Suites: 1 failed, 1 skipped, 63 passed, 64 of 65 total
+Tests:       1 failed, 37 skipped, 1131 passed, 1169 total
+Snapshots:   0 total
+Time:        311.061 s
+Ran all test suites.
+```
