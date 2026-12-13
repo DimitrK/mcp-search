@@ -46,7 +46,11 @@ import { textBytes } from '../../src/core/content/textBytes';
 import { getPageText } from '../../src/core/content/pageTextCache';
 import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
 import * as documents from '../../src/core/vector/store/documents';
-import { ensureEmbeddingConfig, clearEmbeddingConfig } from '../../src/core/vector/store/meta';
+import {
+  ensureEmbeddingConfig,
+  ensureEmbeddingConfigOnConnection,
+  clearEmbeddingConfig,
+} from '../../src/core/vector/store/meta';
 import {
   deleteChunkById,
   deleteChunksByUrl,
@@ -2609,4 +2613,60 @@ test('inline cancellation drains and closes an already submitted native open', a
     });
     await expect(withCall(() => Promise.all([getPool(), sibling]))).rejects.toThrow('sibling');
     expect(closeSync).toHaveBeenCalledTimes(1);
+  }));
+
+test.each(['ensure', 'clear'])(
+  'unknown retention denies config %s before opening a database',
+  async action =>
+    withStore(async settings => {
+      configure({ ...settings, DOCUMENT_CLASSIFICATION: 'unknown' });
+      const create = jest.spyOn(DuckDBInstance, 'create');
+      const write =
+        action === 'ensure' ? ensureEmbeddingConfig('model', 2) : clearEmbeddingConfig();
+      await expect(write).rejects.toThrow('disclosure_denied');
+      expect(create).not.toHaveBeenCalled();
+    })
+);
+
+test.each(['initial', 'dimension'])(
+  'connection config rejects an unknown decision on %s write',
+  async action =>
+    withStore(async settings => {
+      const pool = await getPool();
+      if (action === 'dimension') {
+        await replaceChunksForUrl(
+          'https://example.test/record',
+          ['a', 'b'].map(id => ({ id, text: id, tokens: 1, embedding: [1, 0] })),
+          {
+            embeddingConfig: { modelName: 'model', dimension: 2 },
+          }
+        );
+      }
+      const contents = () =>
+        pool.withConnection(async conn => ({
+          meta: await promisifyAll(conn, 'SELECT * FROM meta ORDER BY key'),
+          documents: await promisifyAll(conn, 'SELECT url FROM documents'),
+          chunks: await promisifyAll(conn, 'SELECT id FROM chunks ORDER BY id'),
+        }));
+      const before = await contents();
+      expect(before.chunks).toHaveLength(action === 'dimension' ? 2 : 0);
+      configure({ ...settings, INPUT_CLASSIFICATION: 'unknown' });
+      const error = await pool
+        .runInTransaction(conn => ensureEmbeddingConfigOnConnection(conn, 'model', 3))
+        .catch(e => e);
+      expect(await contents()).toEqual(before);
+      expect(error).toMatchObject({ reason: 'disclosure_denied' });
+    })
+);
+
+test('config clear rechecks retention after acquiring its transaction', async () =>
+  withStore(async settings => {
+    await ensureEmbeddingConfig('model', 2);
+    const pool = await getPool();
+    const pending = clearEmbeddingConfig();
+    configure({ ...settings, INPUT_CLASSIFICATION: 'unknown' });
+    await expect(pending).rejects.toThrow('disclosure_denied');
+    expect(
+      await pool.withConnection(conn => promisifyAll(conn, 'SELECT * FROM meta'))
+    ).toHaveLength(2);
   }));

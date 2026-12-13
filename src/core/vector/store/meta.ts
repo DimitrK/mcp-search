@@ -1,5 +1,5 @@
 import { getEnvironment } from '../../../config/environment';
-import { invalidateIndexes } from '../../security/policy';
+import { invalidateIndexes, requireRetention } from '../../security/policy';
 import { DatabaseError } from '../../../mcp/errors';
 import {
   promisifyAll,
@@ -16,6 +16,7 @@ export async function ensureEmbeddingConfig(
   dimension: number,
   opts?: { correlationId?: string }
 ): Promise<void> {
+  requireRetention();
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const deployment = getEnvironment();
   const pool = await getPool(opts);
@@ -44,6 +45,7 @@ export async function ensureEmbeddingConfigOnConnection(
         `SELECT value FROM meta WHERE key='embedding_dim'`
       );
 
+      requireRetention();
       const existingModel = modelRows[0]?.value;
       const existingDim = dimRows[0]?.value ? Number(dimRows[0].value) : undefined;
 
@@ -115,6 +117,7 @@ export async function ensureEmbeddingConfigOnConnection(
 }
 
 export async function clearEmbeddingConfig(opts?: { correlationId?: string }): Promise<void> {
+  requireRetention();
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const deployment = getEnvironment();
   const pool = await getPool(opts);
@@ -123,6 +126,7 @@ export async function clearEmbeddingConfig(opts?: { correlationId?: string }): P
     'db.clearEmbeddingConfig',
     async () =>
       pool.runInTransaction(async conn => {
+        requireRetention();
         // Clear all embedding-related data for clean slate
         await promisifyRun(conn, `DROP TABLE IF EXISTS chunks;`);
         await promisifyRun(
