@@ -81,7 +81,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
 
     return withCall(async () => {
       const { budget } = scope();
-      requireLimit(texts.length <= budget.limits.embeddingInputs - budget.used.embeddingInputs);
+      requireLimit(texts.length <= budget.remaining('embeddingInputs'));
       const log = createChildLogger(generateCorrelationId());
       const results: number[][] = [];
       for (const batch of this.createBatches(texts)) {
@@ -139,7 +139,9 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
         Math.min(this.timeoutMs, available)
       );
       if (response.statusCode >= 500 && !isRetry) {
-        await delay(500 + Math.random() * 1000);
+        const backoff = 500 + Math.random() * 1000;
+        if (performance.now() + backoff >= end - reserve) throw new EmbeddingError('timeout');
+        await delay(backoff);
         return this.makeRequest(body, true);
       }
       if (response.statusCode < 200 || response.statusCode >= 300)

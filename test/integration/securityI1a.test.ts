@@ -639,3 +639,106 @@ test.each([
     expect(chromium.launch).toHaveBeenCalledTimes(1);
   }
 );
+
+test('round nested acquisitions spend a page each and reductions constrain the parent balance', async () => {
+  const page = await fixture((_req, res) => res.end('ok'), true);
+  await withCall(
+    async () => {
+      await expect(withPage(() => fetchUrl(page))).rejects.toThrow('limit_exceeded');
+    },
+    undefined,
+    { pages: 1 }
+  );
+  await withCall(
+    async () => {
+      const parent = scope().budget;
+      parent.charge('chunks', 2);
+      await withCall(
+        async () => {
+          scope().budget.charge('chunks');
+          expect(() => scope().budget.charge('chunks')).toThrow('limit_exceeded');
+        },
+        undefined,
+        { chunks: 1 }
+      );
+      expect(parent.used.chunks).toBe(3);
+      await expect(withCall(async () => 42, AbortSignal.abort())).rejects.toThrow(TimeoutError);
+      await withCall(
+        async () => {
+          scope().budget.charge('chunks');
+          expect(() => scope().budget.charge('chunks')).toThrow();
+        },
+        undefined,
+        { chunks: 3 }
+      );
+    },
+    undefined,
+    { chunks: 4 }
+  );
+});
+
+import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
+test('round direct similarity validates the whole batch and shares embedding inputs', async () => {
+  let hits = 0;
+  const endpoint = await fixture((_req, res) => {
+    hits++;
+    res.writeHead(400).end('{}');
+  });
+  configure({
+    ...trusted,
+    ALLOW_RETENTION: 'true',
+    EMBEDDING_SERVER_URL: endpoint,
+    MAX_QUERIES: '1',
+    MAX_EMBEDDING_INPUTS: '1',
+  });
+  await authorizeEndpoints();
+  const manager = (await SimilaritySearchManager.create(logger))!;
+  const url = 'https://example.test/record';
+  await expect(manager.searchMultiple(['a', 'b'], url, 1)).rejects.toThrow('limit_exceeded');
+  await expect(manager.searchMultiple(['π'.repeat(513)], url, 1)).rejects.toThrow('limit_exceeded');
+  expect(hits).toBe(0);
+  configure({
+    ...trusted,
+    ALLOW_RETENTION: 'true',
+    EMBEDDING_SERVER_URL: endpoint,
+    MAX_EMBEDDING_INPUTS: '1',
+  });
+  await authorizeEndpoints();
+  await manager.searchMultiple(['a', 'b'], url, 1);
+  expect(hits).toBe(1);
+  await manager.close();
+});
+
+test('round aggregate reservation includes retained responses and caller reductions', () => {
+  expect(() => new Budget({ memoryBytes: 1 })).toThrow('invalid_limit_combination');
+  configure({
+    MAX_WIRE_BYTES: '1024',
+    MAX_DECOMPRESSED_BYTES: '32768',
+    MAX_TEXT_BYTES: '512',
+    MAX_BUFFER_BYTES: '67072',
+    CONCURRENCY: '1',
+  });
+  expect(getEnvironment).toThrow();
+});
+test('round late 503 preserves lexical fallback', async () => {
+  const endpoint = await fixture(async (_req, res) => {
+    await wait(250);
+    res.writeHead(503).end('{}');
+  });
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint });
+  await authorizeEndpoints();
+  await expect(
+    withCall(
+      () =>
+        withPage(async () => {
+          try {
+            await embedder(endpoint).embed(['a']);
+          } catch {
+            return 'lexical';
+          }
+        }),
+      undefined,
+      { pageMs: 600 }
+    )
+  ).resolves.toBe('lexical');
+});

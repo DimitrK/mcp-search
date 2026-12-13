@@ -214,7 +214,7 @@ async function retrieve(
       : null;
   const existing = eligibleRecord(key, stored?.content_hash) ? stored : null;
   await context?.sendProgress(10, 100, 'page_fetch');
-  const response = await fetchUrl(url, existing?.etag ? { etag: existing.etag } : {});
+  const response = await fetchUrl(url, existing?.etag ? { etag: existing.etag } : {}, true);
   checkDeadline();
   let document: DocumentRow;
   let results: Matches | undefined;
@@ -252,9 +252,7 @@ async function retrieve(
         sectionPath: sectionPath.length ? [sectionPath.join(' > ')] : undefined,
       }));
       const canEmbed =
-        policy.embed &&
-        chunks.length + queries.length <=
-          budget.limits.embeddingInputs - budget.used.embeddingInputs;
+        policy.embed && chunks.length + queries.length <= budget.remaining('embeddingInputs');
       if (canEmbed && policy.retain) {
         try {
           await context?.sendProgress(50, 100, 'embed');

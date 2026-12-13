@@ -56,10 +56,14 @@ export function operatorLimits(env: Record<keyof typeof limitSettings, number>):
     callMs: env.CALL_TIMEOUT_MS,
     memoryBytes: env.MAX_BUFFER_BYTES,
   };
+  return validateLimits(limits);
+}
+function validateLimits(limits: Limits) {
   // Reserve one compressed body and both streaming and contiguous decoded buffers per slot.
   const buffers = limits.concurrency * (limits.wireBytes + 2 * limits.decodedBytes);
   if (
-    buffers + limits.textBytes > limits.memoryBytes ||
+    buffers + Math.max(limits.textBytes, limits.queries * limits.decodedBytes) >
+      limits.memoryBytes ||
     limits.pageMs > limits.callMs ||
     limits.concurrency > Math.max(limits.pages, limits.queries) ||
     limits.wireBytes > limits.decodedBytes
@@ -76,5 +80,5 @@ export function reduceLimits(base: Limits, requested: Partial<Limits>): Limits {
     effective[key] = Math.min(ceilings[key], base[key], value);
   }
   effective.pageMs = Math.min(effective.pageMs, effective.callMs);
-  return Object.freeze(effective);
+  return validateLimits(effective);
 }

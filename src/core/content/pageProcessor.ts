@@ -118,8 +118,8 @@ export async function preparePage(html: string, url: string, find: boolean, maxT
     url,
     find,
     maxTokens,
-    maxChunks: budget.limits.chunks - budget.used.chunks,
-    maxText: budget.limits.textBytes - budget.used.textBytes,
+    maxChunks: budget.remaining('chunks'),
+    maxText: budget.remaining('textBytes'),
   };
   const render = () => extractWithSpa(html, { url });
   const run = html.length > 32768 || (html.match(/</g)?.length ?? 0) > 512 ? isolated : processPage;
@@ -128,8 +128,8 @@ export async function preparePage(html: string, url: string, find: boolean, maxT
     // A worker that hits a cap cannot report exact partial work. Don't spend
     // the same allowance again on subsequent enrichment pages.
     if (error instanceof ControlError && error.reason === 'limit_exceeded') {
-      budget.used.textBytes = budget.limits.textBytes;
-      budget.used.chunks = budget.limits.chunks;
+      budget.charge('textBytes', budget.remaining('textBytes'));
+      budget.charge('chunks', budget.remaining('chunks'));
     }
     throw error;
   });

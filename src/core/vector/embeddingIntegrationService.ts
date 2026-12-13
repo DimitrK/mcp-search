@@ -1,5 +1,5 @@
 import { flows } from '../security/policy';
-import { checkDeadline } from '../security/budget';
+import { checkDeadline, withCall, scope } from '../security/budget';
 import { ControlError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
 import { replaceChunksForUrl, similaritySearch, type DocumentRow } from './store';
@@ -122,50 +122,53 @@ export class EmbeddingIntegrationService {
     const correlationId = opts?.correlationId || generateCorrelationId();
     const log = createChildLogger(correlationId);
 
-    requireIndex();
-    return await withTiming(log, 'embedding-integration.searchSimilar', async () => {
-      log.debug({ limit }, 'Starting similarity search');
+    return withCall(async () => {
+      scope().budget.queries(queryText);
+      requireIndex();
+      return await withTiming(log, 'embedding-integration.searchSimilar', async () => {
+        log.debug({ limit }, 'Starting similarity search');
 
-      // Step 1: Generate embedding for query text
-      let queryEmbedding: number[];
-      try {
-        const queryEmbeddings = await this.embeddingProvider.embed([queryText]);
-        queryEmbedding = queryEmbeddings[0];
+        // Step 1: Generate embedding for query text
+        let queryEmbedding: number[];
+        try {
+          const queryEmbeddings = await this.embeddingProvider.embed([queryText]);
+          queryEmbedding = queryEmbeddings[0];
 
-        log.debug(
-          {
-            dimension: queryEmbedding.length,
-            model: this.embeddingProvider.getModelName(),
-          },
-          'Generated query embedding'
-        );
-      } catch (error) {
-        log.error({ reason: 'query_embedding_failed' }, 'Failed to generate query embedding');
-        throw error;
-      }
+          log.debug(
+            {
+              dimension: queryEmbedding.length,
+              model: this.embeddingProvider.getModelName(),
+            },
+            'Generated query embedding'
+          );
+        } catch (error) {
+          log.error({ reason: 'query_embedding_failed' }, 'Failed to generate query embedding');
+          throw error;
+        }
 
-      // Step 2: Perform similarity search in vector database
-      try {
-        requireIndex();
-        const results = await similaritySearch(url, queryEmbedding, limit, queryEmbedding.length);
+        // Step 2: Perform similarity search in vector database
+        try {
+          requireIndex();
+          const results = await similaritySearch(url, queryEmbedding, limit, queryEmbedding.length);
 
-        log.info(
-          {
-            resultsCount: results.length,
-            limit,
-            averageScore:
-              results.length > 0
-                ? results.reduce((sum, r) => sum + r.score, 0) / results.length
-                : 0,
-          },
-          'Similarity search completed'
-        );
+          log.info(
+            {
+              resultsCount: results.length,
+              limit,
+              averageScore:
+                results.length > 0
+                  ? results.reduce((sum, r) => sum + r.score, 0) / results.length
+                  : 0,
+            },
+            'Similarity search completed'
+          );
 
-        return results;
-      } catch (error) {
-        log.error({ reason: 'failed' }, 'Failed to perform similarity search');
-        throw error;
-      }
+          return results;
+        } catch (error) {
+          log.error({ reason: 'failed' }, 'Failed to perform similarity search');
+          throw error;
+        }
+      });
     });
   }
 

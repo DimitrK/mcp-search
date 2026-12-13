@@ -27,10 +27,14 @@ export async function fetchAndPersistDocument(
     const stored = hasDecision(key) ? await getDocument(url, { correlationId: cid }) : null;
     const existing = eligibleRecord(key, stored?.content_hash) ? stored : null;
 
-    const res = await fetchUrl(url, {
-      etag: existing?.etag,
-      lastModified: existing?.last_modified,
-    });
+    const res = await fetchUrl(
+      url,
+      {
+        etag: existing?.etag,
+        lastModified: existing?.last_modified,
+      },
+      true
+    );
 
     const nowIso = new Date().toISOString();
 

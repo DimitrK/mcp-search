@@ -123,7 +123,12 @@ export abstract class BatchedSearchProvider implements SearchProvider {
     options?: SearchProviderOptions
   ): Promise<SearchQueryResult> {
     await this.acquireRateLimit();
-    return withRequest(() => this.searchSingle(query, options));
+    return withRequest(async () => {
+      const result = await this.searchSingle(query, options);
+      // Completed batches and extracted pages share the retained text pool.
+      scope().budget.charge('textBytes', Buffer.byteLength(JSON.stringify(result)));
+      return result;
+    });
   }
 
   private async acquireRateLimit(): Promise<void> {

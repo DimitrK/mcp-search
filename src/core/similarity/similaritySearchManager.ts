@@ -1,3 +1,4 @@
+import { withCall, scope, requireLimit } from '../security/budget';
 import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
 import { HttpStatusError } from '../errors';
 import type pino from 'pino';
@@ -144,64 +145,67 @@ export class SimilaritySearchManager {
     maxResults: number,
     options: SimilaritySearchOptions = {}
   ): Promise<ConsolidatedChunk[]> {
-    const env = getEnvironment();
-    const childLogger = this.logger.child({
-      correlationId: options.correlationId,
-      maxResults,
-    });
-
-    try {
-      childLogger.debug('Performing similarity search');
-
-      // Generate embeddings and search
-      const searchResults = await this.embeddingService.searchSimilar(
-        url,
-        query,
+    return withCall(async () => {
+      scope().budget.queries(query);
+      const env = getEnvironment();
+      const childLogger = this.logger.child({
+        correlationId: options.correlationId,
         maxResults,
-        options
-      );
+      });
 
-      // Filter by similarity threshold
-      const filteredResults = searchResults.filter(
-        result => result.score >= env.SIMILARITY_THRESHOLD
-      );
+      try {
+        childLogger.debug('Performing similarity search');
 
-      // Consolidate overlapping chunks
-      const consolidatedResults = consolidateOverlappingChunks(filteredResults);
+        // Generate embeddings and search
+        const searchResults = await this.embeddingService.searchSimilar(
+          url,
+          query,
+          maxResults,
+          options
+        );
 
-      childLogger.debug(
-        {
-          totalResults: searchResults.length,
-          filteredResults: filteredResults.length,
-          consolidatedResults: consolidatedResults.length,
-          threshold: env.SIMILARITY_THRESHOLD,
-        },
-        'Similarity search completed with consolidation'
-      );
+        // Filter by similarity threshold
+        const filteredResults = searchResults.filter(
+          result => result.score >= env.SIMILARITY_THRESHOLD
+        );
 
-      return consolidatedResults.map(result => ({
-        id: result.id,
-        text: result.text,
-        score: result.score,
-        section_path: result.section_path,
-      }));
-    } catch (error) {
-      this.queryFailed = true;
-      const classifiedError = this.classifyError(error, url);
+        // Consolidate overlapping chunks
+        const consolidatedResults = consolidateOverlappingChunks(filteredResults);
 
-      childLogger.warn(
-        {
-          error: classifiedError,
-          errorType: classifiedError.type,
-          retryable: classifiedError.retryable,
-        },
-        'Similarity search failed - returning empty results'
-      );
+        childLogger.debug(
+          {
+            totalResults: searchResults.length,
+            filteredResults: filteredResults.length,
+            consolidatedResults: consolidatedResults.length,
+            threshold: env.SIMILARITY_THRESHOLD,
+          },
+          'Similarity search completed with consolidation'
+        );
 
-      // Return empty results for graceful degradation
-      // Upstream can detect this and use fallback logic
-      return [];
-    }
+        return consolidatedResults.map(result => ({
+          id: result.id,
+          text: result.text,
+          score: result.score,
+          section_path: result.section_path,
+        }));
+      } catch (error) {
+        this.queryFailed = true;
+        const classifiedError = this.classifyError(error, url);
+
+        childLogger.warn(
+          {
+            error: classifiedError,
+            errorType: classifiedError.type,
+            retryable: classifiedError.retryable,
+          },
+          'Similarity search failed - returning empty results'
+        );
+
+        // Return empty results for graceful degradation
+        // Upstream can detect this and use fallback logic
+        return [];
+      }
+    });
   }
 
   /**
@@ -223,54 +227,61 @@ export class SimilaritySearchManager {
     maxResults: number,
     options: SimilaritySearchOptions & { concurrency?: number } = {}
   ): Promise<Map<string, ConsolidatedChunk[]>> {
-    const env = getEnvironment();
-    const concurrency = Math.min(options.concurrency || env.CONCURRENCY, env.CONCURRENCY);
-    const childLogger = this.logger.child({
-      correlationId: options.correlationId,
-      queryCount: queries.length,
-      concurrency,
+    return withCall(async () => {
+      const { budget } = scope();
+      budget.queries(queries);
+      const concurrency = Math.min(
+        options.concurrency ?? budget.limits.concurrency,
+        budget.limits.concurrency
+      );
+      requireLimit(Number.isSafeInteger(concurrency) && concurrency > 0);
+      const childLogger = this.logger.child({
+        correlationId: options.correlationId,
+        queryCount: queries.length,
+        concurrency,
+      });
+
+      childLogger.debug('Starting parallel similarity searches');
+
+      const results = new Map<string, ConsolidatedChunk[]>();
+
+      // Process queries in batches for controlled concurrency
+      await withTiming(childLogger, 'manager.searchMultiple', async () => {
+        for (let i = 0; i < queries.length; i += concurrency) {
+          const batch = queries.slice(i, i + concurrency);
+          const batchNumber = Math.floor(i / concurrency) + 1;
+
+          childLogger.debug({ batchNumber, batchSize: batch.length }, 'Processing query batch');
+
+          // TRUE parallel processing within batch
+          const batchResults = await Promise.allSettled(
+            batch.map(query => this.searchSimilar(url, query, maxResults, options))
+          );
+
+          // Collect results
+          batch.forEach((query, index) => {
+            const result = batchResults[index];
+            if (result.status === 'fulfilled') {
+              results.set(query, result.value);
+            } else {
+              childLogger.warn({ reason: 'query_failed' }, 'Query search failed in batch');
+              results.set(query, []); // Empty results for failed queries
+            }
+          });
+        }
+      });
+
+      childLogger.info(
+        {
+          totalQueries: queries.length,
+          successfulQueries: Array.from(results.values()).filter(r => r.length > 0).length,
+          successRate: `${((results.size / queries.length) * 100).toFixed(1)}%`,
+        },
+        'Parallel similarity searches completed'
+      );
+
+      return results;
     });
-
-    childLogger.debug('Starting parallel similarity searches');
-
-    const results = new Map<string, ConsolidatedChunk[]>();
-
-    // Process queries in batches for controlled concurrency
-    await withTiming(childLogger, 'manager.searchMultiple', async () => {
-      for (let i = 0; i < queries.length; i += concurrency) {
-        const batch = queries.slice(i, i + concurrency);
-        const batchNumber = Math.floor(i / concurrency) + 1;
-
-        childLogger.debug({ batchNumber, batchSize: batch.length }, 'Processing query batch');
-
-        // TRUE parallel processing within batch
-        const batchResults = await Promise.allSettled(
-          batch.map(query => this.searchSimilar(url, query, maxResults, options))
-        );
-
-        // Collect results
-        batch.forEach((query, index) => {
-          const result = batchResults[index];
-          if (result.status === 'fulfilled') {
-            results.set(query, result.value);
-          } else {
-            childLogger.warn({ reason: 'query_failed' }, 'Query search failed in batch');
-            results.set(query, []); // Empty results for failed queries
-          }
-        });
-      }
-    });
-
-    childLogger.info(
-      {
-        totalQueries: queries.length,
-        successfulQueries: Array.from(results.values()).filter(r => r.length > 0).length,
-        successRate: `${((results.size / queries.length) * 100).toFixed(1)}%`,
-      },
-      'Parallel similarity searches completed'
-    );
-
-    return results;
   }
 
   /**

@@ -25,7 +25,14 @@ export class Budget {
   };
   private active = 0;
   private activePages = 0;
-  constructor(reductions?: Partial<Limits>) {
+  constructor(
+    reductions?: Partial<Limits>,
+    private parent?: Budget
+  ) {
+    if (parent) {
+      this.limits = reduceLimits(parent.limits, reductions ?? {});
+      return;
+    }
     const env = getEnvironment();
     let base = settings.get(env);
     if (!base) {
@@ -34,11 +41,15 @@ export class Budget {
     }
     this.limits = reductions ? reduceLimits(base, reductions) : base;
   }
+  remaining(unit: Unit): number {
+    return Math.min(this.limits[unit] - this.used[unit], this.parent?.remaining(unit) ?? Infinity);
+  }
   charge(unit: Unit, count = 1) {
     checkDeadline();
     requireLimit(
       Number.isSafeInteger(count) && count >= 0 && this.used[unit] + count <= this.limits[unit]
     );
+    this.parent?.charge(unit, count);
     this.used[unit] += count;
   }
   queries(input?: string | string[]) {
@@ -53,13 +64,13 @@ export class Budget {
     this.charge('images');
     this.used.imageBytes += bytes;
   }
-  async slot<T>(work: () => Promise<T>, pages = false) {
+  async slot<T>(work: () => Promise<T>, pages = false): Promise<T> {
     const key = pages ? 'activePages' : 'active';
     checkDeadline();
     requireLimit(this[key] < this.limits.concurrency);
     this[key]++;
     try {
-      return await work();
+      return await (this.parent ? this.parent.slot(work, pages) : work());
     } finally {
       this[key]--;
     }
@@ -93,7 +104,8 @@ async function timed<T>(
   ms: number,
   work: () => Promise<T>,
   parent?: AbortSignal,
-  page?: Scope['page']
+  page?: Scope['page'],
+  extra?: AbortSignal
 ) {
   const controller = new AbortController();
   const end = Math.min(performance.now() + ms, scopes.getStore()?.end ?? Infinity);
@@ -108,7 +120,8 @@ async function timed<T>(
   };
   const timer = setTimeout(cancel, ms);
   parent?.addEventListener('abort', cancel, { once: true });
-  if (parent?.aborted) controller.abort(new TimeoutError('timeout', ms));
+  extra?.addEventListener('abort', cancel, { once: true });
+  if (parent?.aborted || extra?.aborted) controller.abort(new TimeoutError('timeout', ms));
   const { signal } = controller;
   try {
     return await scopes.run({ budget, end, signal, page }, async () => {
@@ -119,6 +132,7 @@ async function timed<T>(
     });
   } finally {
     clearTimeout(timer);
+    extra?.removeEventListener('abort', cancel);
     parent?.removeEventListener('abort', cancel);
     controller.abort(completed); // Detached callbacks cannot continue with a spent scope.
   }
@@ -128,17 +142,28 @@ export async function withCall<T>(
   signal?: AbortSignal,
   reductions?: Partial<Limits>
 ) {
-  if (scopes.getStore()) {
+  const current = scopes.getStore();
+  if (current) {
     checkDeadline();
-    return work();
+    if (!reductions && !signal) return work();
+    const budget = reductions ? new Budget(reductions, current.budget) : current.budget;
+
+    return timed(
+      budget,
+      current.page ? budget.limits.pageMs : budget.limits.callMs,
+      work,
+      current.signal,
+      current.page,
+      signal
+    );
   }
   const budget = new Budget(reductions);
   return timed(budget, budget.limits.callMs, work, signal);
 }
-export function withPage<T>(work: () => Promise<T>) {
+export function withPage<T>(work: () => Promise<T>, join = false) {
   return withCall(async () => {
     const { budget, signal, page } = scope();
-    if (page) return work();
+    if (page && join) return work();
     budget.charge('pages');
     return budget.slot(
       () => timed(budget, budget.limits.pageMs, work, signal, { requests: 0 }),
