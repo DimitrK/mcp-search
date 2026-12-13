@@ -5,6 +5,7 @@ import {
   SearchInput,
   type SearchOutputType,
   type ReadFromPageOutputType,
+  type RelevantChunkType,
   type SearchResultWithSimilarityType,
 } from '../mcp/schemas';
 import { getEnvironment } from '../config/environment';
@@ -28,7 +29,7 @@ import type { SearchProviderResult, SearchQueryResult } from '../core/search/sea
 interface PageSearch {
   warnings?: WarningCode[];
   retrieval?: Omit<ReadFromPageOutputType['queries'][number], 'results' | 'query'>;
-  chunks: Array<{ id: string; text: string; score: number; sectionPath?: string[] }>;
+  chunks: Array<RelevantChunkType & { score: number }>;
   lastCrawled?: string;
   metadata?: unknown;
   error?: ToolError;
@@ -185,6 +186,8 @@ export async function handleWebSearch(
             id: chunk.id,
             text: chunk.text,
             score: chunk.score,
+            scoreKind: chunk.scoreKind,
+            sourceScores: chunk.sourceScores,
             section_path: chunk.sectionPath?.join('|'),
           }));
           enhancedItems[index] = {

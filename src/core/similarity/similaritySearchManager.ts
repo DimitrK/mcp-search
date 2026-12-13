@@ -9,7 +9,10 @@ import {
   type StoreWithEmbeddingsOptions,
 } from '../vector/embeddingIntegrationService';
 import { createEmbeddingProvider } from '../vector/embeddingProvider';
-import { consolidateOverlappingChunks } from '../content/chunkConsolidator';
+import {
+  consolidateOverlappingChunks,
+  type ConsolidatableChunk,
+} from '../content/chunkConsolidator';
 import { withTiming } from '../../utils/logger';
 import type { ContentChunk } from '../content/chunker';
 import {
@@ -21,6 +24,30 @@ import {
   DatabaseConnectionError,
   RateLimitError,
 } from './types';
+
+// Consolidation groups text. Only the original ranked rows supply retrieval
+// scores, including for nested and complementary merges.
+function consolidateRanked(rows: ConsolidatableChunk[]): ConsolidatedChunk[] {
+  const selected = new Map(rows.map(({ id, score }, rank) => [id, { score, rank }]));
+  const results = consolidateOverlappingChunks(rows).map(chunk => {
+    const sources = chunk.sourceChunkIds
+      .map(id => ({ id, ...selected.get(id)! }))
+      .sort((a, b) => a.rank - b.rank);
+    const { rank, score } = sources[0];
+    return {
+      rank,
+      chunk: {
+        ...chunk,
+        score,
+        ...(sources.length > 1 && {
+          scoreKind: 'merged_max' as const,
+          sourceScores: sources.map(({ id, score }) => ({ id, score })),
+        }),
+      },
+    };
+  });
+  return results.sort((a, b) => a.rank - b.rank).map(result => result.chunk);
+}
 
 // Keep the direct Map API, while preserving duplicate queries and distinguishing
 // a rejected search from a successful empty ranking for the page handler.
@@ -185,7 +212,7 @@ export class SimilaritySearchManager {
         );
 
         // Consolidate overlapping chunks
-        const consolidatedResults = consolidateOverlappingChunks(filteredResults);
+        const consolidatedResults = consolidateRanked(filteredResults);
 
         childLogger.debug(
           {

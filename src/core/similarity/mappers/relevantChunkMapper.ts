@@ -8,6 +8,8 @@ export class RelevantChunkMapper {
       sourceChunkIds: chunk.sourceChunkIds,
       text: chunk.text,
       score: chunk.score,
+      scoreKind: chunk.scoreKind,
+      sourceScores: chunk.sourceScores,
       sectionPath: chunk.section_path ? chunk.section_path.split('|') : undefined,
     }));
   }

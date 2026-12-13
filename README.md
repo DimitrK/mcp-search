@@ -819,7 +819,9 @@ interface ReadFromPageOutput {
     results: Array<{
       id: string; // Stable chunk ID
       text: string; // Content text
-      score?: number; // Similarity score 0-1; omitted when query is omitted
+      score?: number; // Selected cosine, merged maximum, or 0.5 for lexical results
+      scoreKind?: 'merged_max'; // Only on merges. The score is the highest source cosine.
+      sourceScores?: Array<{ id: string; score: number }>; // Selected sources in rank order
       sectionPath?: string[]; // Document structure
     }>;
   }>;
