@@ -15,7 +15,7 @@ function prefix(text: string, n: number) {
   if (n < text.length && /[\uD800-\uDBFF]/.test(text.charAt(n - 1))) n--;
   return text.slice(0, n);
 }
-export function allocate(plan: Plan, groups: Offer[][]) {
+export function allocate(plan: Plan, groups: Offer[][], reserveOnly = false) {
   const allowed = new Set(plan.sources.filter(eligible).map(s => s.sourceId));
   const lengths = new Map<Offer, number>();
 
@@ -56,6 +56,7 @@ export function allocate(plan: Plan, groups: Offer[][]) {
       if (!left || (lengths.get(offer) ?? 0) < offer.text.length) break;
     }
   }
+  if (reserveOnly) return lengths;
   // Preserve each ranked stream's order across continuations.
   const streams = new Map<object, Offer[]>();
   for (const group of groups)

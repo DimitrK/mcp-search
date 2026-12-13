@@ -888,4 +888,48 @@ describe('search projection and admission', () => {
       queries: [{ error: { code: 'limit_exceeded' } }],
     });
   });
+
+  test('a stronger chunk outranks a long provider snippet', async () => {
+    fixture([{ ...item, snippet: 's'.repeat(4000), score: 0.5 }]);
+    mockLoadPage.mockResolvedValue(
+      page({
+        queries: [{ results: [{ id: 'strong', text: 'x'.repeat(2000), score: 0.99 }] }],
+        lastCrawled: '2026',
+      })
+    );
+    const result = await handleWebSearch({ query: 'test' }, log);
+    const entry = JSON.parse(result.content[0].text).payload.queries[0].result.items[0];
+    expect(entry.inPageMatchingReferences?.relevantChunks[0].text).toHaveLength(2000);
+    expect(entry.snippet.length).toBeLessThan(2000);
+  });
+  test('admission reserves enriched evidence for both queries before more links', async () => {
+    const queries = ['one', 'two'];
+    fixture([]).mockResolvedValue({
+      queries: queries.map(query => ({
+        query,
+        result: {
+          provider: 'google',
+          items: Array.from({ length: 10 }, (_, i) => ({
+            ...item,
+            link: item.link + query + i,
+            title: 'T',
+            snippet: 'S',
+          })),
+        },
+      })),
+    });
+    mockLoadPage.mockResolvedValue(
+      page({
+        queries: [{ results: [{ id: 'best', text: 'π'.repeat(400), score: 0.98 }] }],
+        lastCrawled: '2026',
+      })
+    );
+    const result = await handleWebSearch({ query: queries, resultsPerQuery: 10 }, log);
+    const body = JSON.parse(result.content[0].text);
+    expect(body.delivery.outcome).toBe('truncated');
+    for (const q of body.payload.queries) {
+      const best = q.result.items[0].inPageMatchingReferences?.relevantChunks[0];
+      expect(Buffer.byteLength(best?.text ?? '')).toBeGreaterThanOrEqual(400);
+    }
+  });
 });

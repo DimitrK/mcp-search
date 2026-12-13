@@ -17,7 +17,6 @@ import {
   classification,
   eligible,
   type Plan,
-  caps,
 } from '../mcp/results/envelope';
 import { allocate, type Offer } from '../mcp/results/allocation';
 import type { Item, SearchPayload, Condition, Source } from '../mcp/results/contract';
@@ -143,8 +142,6 @@ export async function handleWebSearch(
       const offers: Offer[] = [];
       const offer = (text: string, set: (v: string) => void, priority = score ?? 0.5) =>
         offers.push({ sourceId, text, set, score: priority, stream: item });
-      offer(raw.title, v => (item.title = v));
-      offer(raw.snippet, v => (item.snippet = v));
       const enrich = query.trim() && rank < 3 && input.enableSimilaritySearch !== false;
       if (enrich && confidential) {
         item.error = safeError(toToolError(null, { code: 'disclosure_denied' }), input.minimal);
@@ -158,7 +155,9 @@ export async function handleWebSearch(
           );
           if ('matches' in page) throw new Error('unexpected_literal');
           item.retrieval = page.retrieval;
-          const chunks = page.payload.queries[0].results;
+          const chunks = [...page.payload.queries[0].results].sort(
+            (a, b) => (b.score ?? 0.5) - (a.score ?? 0.5)
+          );
           if (!chunks.length) item.outcome = 'no_relevant_content';
           const refs: NonNullable<Item['inPageMatchingReferences']> = {
             sourceId,
@@ -174,7 +173,7 @@ export async function handleWebSearch(
                 if (refs.relevantChunks.length) item.inPageMatchingReferences = refs;
                 else delete item.inPageMatchingReferences;
               },
-              c.score
+              c.score ?? 0.5
             );
           }
         } catch (cause) {
@@ -188,6 +187,8 @@ export async function handleWebSearch(
           }
         }
       }
+      offer(raw.title, v => (item.title = v));
+      offer(raw.snippet, v => (item.snippet = v));
       projected.push({ source, item, items, group, offers });
       if (!input.minimal)
         optional.push({
@@ -206,8 +207,21 @@ export async function handleWebSearch(
         omitted = true;
       }
     }
-    for (const { item, source, items, offers, group } of projected) {
-      if (!eligible(source)) continue;
+    // Score only eligible sources. Interleave the best remaining item of
+    // each query, including the cost of its actual top-ranked evidence.
+    const ranked = queries.map(() => [] as typeof projected);
+    for (const candidate of projected) {
+      if (!eligible(candidate.source)) continue;
+      candidate.offers.sort((a, b) => b.score - a.score);
+      ranked[candidate.group].push(candidate);
+    }
+    for (const list of ranked) list.sort((a, b) => b.offers[0].score - a.offers[0].score);
+    const order = ranked
+      .flatMap(list => list.map((candidate, rank) => ({ candidate, rank })))
+      .sort((a, b) => a.rank - b.rank);
+    for (const {
+      candidate: { item, source, items, offers, group },
+    } of order) {
       const fresh = !plan.sources.includes(source);
       if (fresh) plan.sources.push(source);
       items.push(item);
@@ -219,17 +233,7 @@ export async function handleWebSearch(
       if (item.outcome) conditions.push(item.outcome);
       if (item.retrieval?.semanticCoverage === 'partial')
         conditions.push('semantic_coverage_partial');
-      // Reserve real evidence space while admitting additional source shells.
-      // Only reserve a preference if it fits alongside earlier queries.
-      if (!groups[group].length) {
-        const [title, snippet] = offers;
-        title.set(title.text.slice(0, caps.floor));
-        snippet.set(snippet.text.slice(0, caps.floor * 3));
-        if (!fits(plan)) {
-          title.set('');
-          snippet.set('');
-        }
-      }
+      if (!groups[group].length) allocate(plan, [offers], true);
       if (!fits(plan)) {
         items.pop();
         conditions.length = priorConditions;
@@ -240,7 +244,10 @@ export async function handleWebSearch(
       }
       groups[group].push(...offers);
     }
-    for (const group of groups) for (const o of group) o.set('');
+    for (const group of groups) {
+      for (const o of [...group].reverse()) o.set('');
+      group.sort((a, b) => b.score - a.score);
+    }
     const lengths = allocate(plan, groups);
     plan.truncated = omitted || groups.flat().some(o => (lengths.get(o) ?? 0) < o.text.length);
     // Display labels are optional and must never displace evidence.
