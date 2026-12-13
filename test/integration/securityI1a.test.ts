@@ -2846,3 +2846,26 @@ test('only the admitted concurrent embedding spends queries and inputs', async (
     expect(scope().budget.used).toMatchObject({ queries: 1, embeddingInputs: 1 });
   });
 });
+
+test.each(['inline', 'thread', 'process'])(
+  'unscoped %s transaction rolls back metadata across a public reset',
+  async mode =>
+    withStore(async settings => {
+      configure({
+        ...settings,
+        VECTOR_DB_MODE: mode,
+        VECTOR_DB_WORKER_PATH: join(process.cwd(), 'src/core/vector/store/worker/db-worker.js'),
+      });
+      const pool = await getPool();
+      const write = pool.runInTransaction(async conn => {
+        await ensureEmbeddingConfigOnConnection(conn, 'model', 2);
+        expect(await promisifyAll(conn, 'SELECT * FROM meta')).toHaveLength(2);
+        clearEnvironmentCache();
+        expect(flows().retain).toBe(true);
+      });
+      await expect(write).rejects.toMatchObject({ reason: 'disclosure_denied' });
+      expect(await pool.withConnection(conn => promisifyAll(conn, 'SELECT * FROM meta'))).toEqual(
+        []
+      );
+    })
+);

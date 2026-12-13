@@ -1,4 +1,5 @@
-import { checkDeadline, onCancel } from '../../security/budget';
+import { configurationGeneration } from '../../../config/environment';
+import { checkGeneration, checkDeadline, onCancel } from '../../security/budget';
 import {
   dbAll as defaultDbAll,
   dbRun as defaultDbRun,
@@ -206,6 +207,8 @@ export class WorkerDuckDbPool {
   }
 
   async runInTransaction<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {
+    // Bind even direct, unscoped writes to the decision at submission.
+    const generation = configurationGeneration();
     return this.withSession(async ops => {
       const conn = makeFakeConnection(ops, this.log, this.acquireTimeoutMs);
       // Wait for commit acknowledgement before releasing the lease.
@@ -215,6 +218,7 @@ export class WorkerDuckDbPool {
         checkDeadline();
         const result = await fn(conn);
         checkDeadline();
+        checkGeneration(generation);
         await this.runSql(transaction, 'COMMIT');
         return result;
       } catch (e) {

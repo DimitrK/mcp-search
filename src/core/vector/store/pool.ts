@@ -1,6 +1,12 @@
 import { setImmediate } from 'node:timers/promises';
-import { checkDeadline, currentSignal, onCancel, track } from '../../security/budget';
-import { getEnvironment } from '../../../config/environment';
+import { configurationGeneration, getEnvironment } from '../../../config/environment';
+import {
+  checkGeneration,
+  checkDeadline,
+  currentSignal,
+  onCancel,
+  track,
+} from '../../security/budget';
 import { initDuckDb, DuckDbDatabaseLike, DuckDbConnectionLike } from './connection';
 
 const GLOBAL_KEY = '__MPC_SEARCH__DUCKDB_POOL__';
@@ -113,6 +119,8 @@ export class DuckDbPool {
   }
 
   async runInTransaction<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
+    // Bind even direct, unscoped writes to the decision at submission.
+    const generation = configurationGeneration();
     // Write transactions may replace the same URL or reconfigure the shared chunks table.
     const transaction: Promise<T> = this.transactionTail.then(async () => {
       const conn = await this.acquire();
@@ -138,6 +146,7 @@ export class DuckDbPool {
           }),
         ]);
         checkDeadline();
+        checkGeneration(generation);
         await this.run(conn, 'COMMIT');
         return result;
       } catch (error) {

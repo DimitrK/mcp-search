@@ -170,12 +170,14 @@ export function onCancel(release: () => Promise<unknown>) {
   if (signal.aborted) cancel();
   return () => signal.removeEventListener('abort', cancel);
 }
+export function checkGeneration(generation: number) {
+  if (generation !== configurationGeneration()) throw new ControlError('disclosure_denied');
+}
 export function checkDeadline() {
   const current = scopes.getStore();
   if (!current) return;
   current.signal.throwIfAborted();
-  if (current.budget.generation !== configurationGeneration())
-    throw new ControlError('disclosure_denied');
+  checkGeneration(current.budget.generation);
   if (performance.now() >= current.end) throw new TimeoutError('timeout', 0);
 }
 export function delay(ms: number) {
