@@ -1,3 +1,7 @@
+import { resolveQuery, allPathsMissed, type SemanticAttempts } from '../core/similarity/retrieval';
+import { validateVector } from '../core/vector/validateVector';
+import { ceilings } from '../core/security/limits';
+import { requireLimit, type Budget } from '../core/security/budget';
 import { textBytes } from '../core/content/textBytes';
 import { type PageToken, withPage, scope, checkDeadline } from '../core/security/budget';
 import { flows, admitRecord, eligibleRecord, hasDecision } from '../core/security/policy';
@@ -28,29 +32,19 @@ import { SimilaritySearchManager } from '../core/similarity/similaritySearchMana
 import { RelevantChunkMapper } from '../core/similarity/mappers/relevantChunkMapper';
 import type { HandlerContext } from '../mcp/mcpServer';
 
-/**
- * Determines if a query parameter is effectively empty
- * Handles: undefined, null, empty string, empty array, arrays with empty/null elements
- */
-function isQueryEmpty(query: string | string[] | undefined): boolean {
-  if (query === undefined || query === null) return true;
-  if (typeof query === 'string') return query.trim() === '';
-  if (Array.isArray(query)) {
-    return query.length === 0 || query.every(q => !q || (typeof q === 'string' && q.trim() === ''));
-  }
-  return false;
-}
-
-function filterChunksByQuery<T extends { text: string }>(chunks: T[], query: string): T[] {
-  const terms = query
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(term => term.length > 0);
-
-  return chunks.filter(chunk => {
-    const text = chunk.text.toLowerCase();
-    return terms.some(term => text.includes(term));
-  });
+function admitQueries(input: ReadFromPageInputType['query'], budget: Budget) {
+  const list = Array.isArray(input) ? input : input === undefined ? [] : [input];
+  requireLimit(list.length <= ceilings.queries);
+  const queries: string[] = [];
+  const requested = list
+    .filter(q => q.trim())
+    .map(query => {
+      const fits = Buffer.byteLength(query) <= budget.limits.queryBytes;
+      const index =
+        fits && queries.length < budget.remaining('queries') ? queries.push(query) - 1 : -1;
+      return { query: fits ? query : '', index };
+    });
+  return { queries, requested };
 }
 
 const pendingReadsByUrl = new Map<string, Promise<void>>();
@@ -97,7 +91,7 @@ export async function handleReadFromPage(
   const input = ReadFromPageInput.parse(args);
   return withPage(async token => {
     const { budget } = scope();
-    budget.validateQueries(input.query);
+    const admission = admitQueries(input.query, budget);
     let url: string;
     try {
       url = normalizeUrl(input.url);
@@ -125,7 +119,7 @@ export async function handleReadFromPage(
     const release = flows().retain ? await acquirePageRead(url, log) : undefined;
     try {
       checkDeadline();
-      return await retrieve(input, url, log, correlationId, token, context);
+      return await retrieve(input, url, log, correlationId, token, admission, context);
     } finally {
       release?.();
     }
@@ -134,23 +128,13 @@ export async function handleReadFromPage(
 
 type Matches = ReadFromPageOutputType['queries'];
 
-function lexical(chunks: RelevantChunkType[], queries: string[], max: number): Matches {
-  if (!queries.length) return [{ query: '', results: chunks }];
-  return queries.map(query => ({
-    query,
-    results: filterChunksByQuery(chunks, query)
-      .slice(0, max)
-      .map(chunk => ({ ...chunk, score: 0.5 })),
-  }));
-}
-
-// Disclosure and retention are independent. If only disclosure is permitted,
-// compare vectors within this invocation without opening an index.
+// Share document vectors, never query failures. Preserve the single-query
+// mixed POST (and its retry accounting) when no sibling can be affected.
 async function rankTransient(
   chunks: RelevantChunkType[],
   queries: string[],
   max: number
-): Promise<Matches> {
+): Promise<SemanticAttempts> {
   const env = getEnvironment();
   const provider = await createEmbeddingProvider({
     type: 'http',
@@ -159,21 +143,36 @@ async function rankTransient(
     modelName: env.EMBEDDING_MODEL_NAME,
     batchSize: env.EMBEDDING_BATCH_SIZE,
   });
+  const dot = (a: number[], b: number[]) => a.reduce((sum, n, i) => sum + n * b[i], 0);
   try {
-    const vectors = await provider.embed([...queries, ...chunks.map(c => c.text)], queries.length);
-    const dot = (a: number[], b: number[]) => a.reduce((sum, n, i) => sum + n * b[i], 0);
-    return queries.map((query, i) => {
-      const q = vectors[i];
-      const results = chunks
-        .map((chunk, j) => {
-          const v = vectors[queries.length + j];
-          return { ...chunk, score: dot(q, v) / Math.sqrt(dot(q, q) * dot(v, v)) };
-        })
-        .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, max);
-      return { query, results };
-    });
+    const texts = chunks.map(c => c.text);
+    const mixed = queries.length === 1;
+    const vectors = mixed
+      ? await provider.embed([...queries, ...texts], 1)
+      : await provider.embed(texts);
+    const docs = mixed ? vectors.slice(1) : vectors;
+    const dimension = docs[0]?.length;
+    for (const v of docs) validateVector(v, dimension);
+    const norms = docs.map(v => Math.sqrt(dot(v, v)));
+    const attempts: SemanticAttempts = [];
+    for (const query of queries) {
+      try {
+        const q = mixed ? vectors[0] : (await provider.embed([query], 1, dimension))[0];
+        validateVector(q, dimension);
+        const norm = Math.sqrt(dot(q, q));
+        attempts.push(
+          chunks
+            .map((chunk, j) => ({ ...chunk, score: dot(q, docs[j]) / (norm * norms[j]) }))
+            .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, max)
+        );
+      } catch {
+        checkDeadline();
+        attempts.push(undefined);
+      }
+    }
+    return attempts;
   } finally {
     await provider.close();
   }
@@ -185,6 +184,7 @@ async function retrieve(
   log: pino.Logger,
   correlationId: string,
   token: PageToken,
+  { queries, requested }: ReturnType<typeof admitQueries>,
   context?: HandlerContext
 ) {
   const env = getEnvironment();
@@ -194,14 +194,16 @@ async function retrieve(
   let note: string | undefined;
   const degraded = () => {
     warnings.push('embedding_unavailable');
-    note = [note, 'Embedding service unavailable; returning content without semantic search']
+    note = [
+      note,
+      semantic.some(Boolean)
+        ? 'Semantic search unavailable for some queries'
+        : 'Embedding service unavailable; returning content without semantic search',
+    ]
       .filter(Boolean)
       .join('. ');
     log.warn({ reason: 'embedding_unavailable' });
   };
-  const queries = isQueryEmpty(input.query)
-    ? []
-    : (Array.isArray(input.query) ? input.query : [input.query!]).filter(q => q.trim());
   await context?.sendProgress(0, 100, 'cache_check');
   if (input.find && !input.forceRefresh && policy.retain) {
     const page = getPageText(url);
@@ -221,7 +223,8 @@ async function retrieve(
   checkDeadline();
   let document: DocumentRow;
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
-  let results: Matches | undefined;
+  let eligible: RelevantChunkType[] | undefined;
+  let semantic: SemanticAttempts = [];
   let manager: SimilaritySearchManager | null = null;
   try {
     if (response.notModified) {
@@ -235,7 +238,6 @@ async function retrieve(
         budget.charge('textBytes', textBytes(chunk.text) + textBytes(chunk.section_path));
       if (queries.length) {
         manager = await SimilaritySearchManager.create(log, { correlationId });
-        if (!manager) degraded();
       }
     } else {
       await context?.sendProgress(30, 100, 'extract');
@@ -266,7 +268,8 @@ async function retrieve(
         sectionPath: sectionPath.length ? [sectionPath.join(' > ')] : undefined,
       }));
       const canEmbed =
-        policy.embed && chunks.length + queries.length <= budget.remaining('embeddingInputs');
+        policy.embed &&
+        chunks.length + Number(queries.length > 0) <= budget.remaining('embeddingInputs');
       if (canEmbed && policy.retain) {
         try {
           await context?.sendProgress(50, 100, 'embed');
@@ -277,26 +280,22 @@ async function retrieve(
           admitRecord(key, fields.content_hash);
         } catch {
           checkDeadline();
-          degraded();
+          if (!queries.length) degraded();
           budget.queries(queries);
-          results = lexical(local, queries, input.maxResults);
+          eligible = local;
         }
       } else {
+        eligible = local;
         if (canEmbed && queries.length) {
           try {
-            results = await rankTransient(local, queries, input.maxResults);
+            semantic = await rankTransient(local, queries, input.maxResults);
           } catch {
             checkDeadline();
-            degraded();
           }
-        } else if (queries.length) {
-          budget.queries(queries);
-          degraded();
-        }
-        results ??= lexical(local, queries, input.maxResults);
+        } else budget.queries(queries);
       }
     }
-    if (!results) {
+    if (!eligible) {
       await context?.sendProgress(70, 100, 'retrieve');
       if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
       if (manager && queries.length) {
@@ -304,27 +303,20 @@ async function retrieve(
           const matches = await manager.searchMultiple(queries, url, input.maxResults, {
             correlationId,
           });
-          if (manager.queryFailed) throw new EmbeddingError('unavailable');
-          results = queries.map(query => ({
-            query,
-            results: RelevantChunkMapper.mapChunksToRelevant(matches.get(query) ?? []),
-          }));
+          semantic = matches.attempts.map(
+            chunks => chunks && RelevantChunkMapper.mapChunksToRelevant(chunks)
+          );
         } catch {
           checkDeadline();
-          degraded();
         }
-      }
-      if (!results) {
-        if (!manager) budget.queries(queries);
-        if (!eligibleRecord(key, document.content_hash))
-          throw new DatabaseError('unverified_record');
-        const all = cachedChunks ?? (await getAllChunksByUrl(url, { correlationId }));
-        results = lexical(
-          all.map(c => ({ id: c.id, text: c.text, sectionPath: c.section_path?.split('|') })),
-          queries,
-          input.maxResults
-        );
-      }
+      } else budget.queries(queries);
+      if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
+      const all = cachedChunks ?? (await getAllChunksByUrl(url, { correlationId }));
+      eligible = all.map(c => ({
+        id: c.id,
+        text: c.text,
+        sectionPath: c.section_path?.split('|'),
+      }));
       const current = await getDocument(url, { correlationId });
       if (
         !current ||
@@ -333,6 +325,14 @@ async function retrieve(
       )
         throw new DatabaseError('index_invalidated');
     }
+
+    const results: Matches = requested.length
+      ? requested.map(({ query, index }) =>
+          resolveQuery(query, semantic[index], index < 0 ? undefined : eligible, input.maxResults)
+        )
+      : [{ query: '', results: eligible }];
+    if (results.some(entry => entry.warnings?.includes('embedding_unavailable'))) degraded();
+    if (allPathsMissed(results)) note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
     for (const entry of results)
       for (const chunk of entry.results)
         budget.charge('textBytes', textBytes(chunk.text) + textBytes(chunk.sectionPath));

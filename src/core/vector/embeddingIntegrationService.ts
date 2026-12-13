@@ -1,3 +1,4 @@
+import { validateVector } from './validateVector';
 import { flows, hasDecision, eligibleRecord } from '../security/policy';
 import { checkDeadline, withCall, scope } from '../security/budget';
 import { ControlError } from '../errors';
@@ -84,6 +85,7 @@ export class EmbeddingIntegrationService {
         const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
 
         chunkRows.forEach((row, index) => {
+          validateVector(embeddings[index], dimension);
           row.embedding = embeddings[index];
         });
 
@@ -134,10 +136,15 @@ export class EmbeddingIntegrationService {
         // Step 1: Generate embedding for query text
         let queryEmbedding: number[];
         try {
-          const document = await getDocument(url);
+          const document = await getDocument(url, { includeDimension: true });
           requireIndex();
           if (!eligibleRecord(key, document?.content_hash)) return [];
-          const queryEmbeddings = await this.embeddingProvider.embed([queryText], 1);
+          const dimension = document?.embeddingDimension;
+          const queryEmbeddings =
+            dimension === undefined
+              ? await this.embeddingProvider.embed([queryText], 1)
+              : await this.embeddingProvider.embed([queryText], 1, dimension);
+          validateVector(queryEmbeddings[0], dimension);
           if (!eligibleRecord(key, document?.content_hash)) return [];
           queryEmbedding = queryEmbeddings[0];
 

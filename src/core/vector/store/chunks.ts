@@ -1,3 +1,4 @@
+import { validateVector } from '../validateVector';
 import { chargeStoredChunks } from '../../content/chunkBudget';
 import { randomUUID } from 'node:crypto';
 import { getEnvironment } from '../../../config/environment';
@@ -79,6 +80,7 @@ export async function replaceChunksForUrl(
   const rows = new Map<string, ChunkRow>();
   for (const chunk of chunks) {
     // Repeated text in the same section has the same ID. Keep its first position.
+    validateVector(chunk.embedding, opts?.embeddingConfig?.dimension);
     if (!rows.has(chunk.id)) rows.set(chunk.id, { ...chunk, url });
   }
 
@@ -164,6 +166,7 @@ export async function similaritySearch(
   requireRetention();
   const identity = await eligibleIndex(url);
   if (!identity) return [];
+  validateVector(embedding, dimension);
   const pool = await getPool();
   return await pool.withConnection(async conn => {
     // Embed array as literal to avoid DuckDB parameter issues with arrays

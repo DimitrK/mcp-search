@@ -21,6 +21,12 @@ import {
   RateLimitError,
 } from './types';
 
+// Keep the direct Map API, while preserving duplicate queries and distinguishing
+// a rejected search from a successful empty ranking for the page handler.
+class SearchBatch extends Map<string, ConsolidatedChunk[]> {
+  readonly attempts: (ConsolidatedChunk[] | undefined)[] = [];
+}
+
 /**
  * Unified manager for similarity search operations.
  *
@@ -46,7 +52,6 @@ import {
  * ```
  */
 export class SimilaritySearchManager {
-  queryFailed = false;
   private embeddingService: EmbeddingIntegrationService;
   private logger: pino.Logger;
 
@@ -143,7 +148,8 @@ export class SimilaritySearchManager {
     url: string,
     query: string,
     maxResults: number,
-    options: SimilaritySearchOptions = {}
+    options: SimilaritySearchOptions = {},
+    propagateFailure = false
   ): Promise<ConsolidatedChunk[]> {
     return withCall(async () => {
       scope().budget.validateQueries(query);
@@ -165,6 +171,8 @@ export class SimilaritySearchManager {
         );
 
         // Filter by similarity threshold
+        if (searchResults.some(row => !Number.isFinite(row.score)))
+          throw new DatabaseError('invalid_score');
         const filteredResults = searchResults.filter(
           result => result.score >= env.SIMILARITY_THRESHOLD
         );
@@ -189,7 +197,6 @@ export class SimilaritySearchManager {
           section_path: result.section_path,
         }));
       } catch (error) {
-        this.queryFailed = true;
         const classifiedError = this.classifyError(error);
 
         childLogger.warn(
@@ -201,8 +208,7 @@ export class SimilaritySearchManager {
           'Similarity search failed - returning empty results'
         );
 
-        // Return empty results for graceful degradation
-        // Upstream can detect this and use fallback logic
+        if (propagateFailure) throw error;
         return [];
       }
     });
@@ -226,7 +232,7 @@ export class SimilaritySearchManager {
     url: string,
     maxResults: number,
     options: SimilaritySearchOptions & { concurrency?: number } = {}
-  ): Promise<Map<string, ConsolidatedChunk[]>> {
+  ): Promise<SearchBatch> {
     return withCall(async () => {
       const { budget } = scope();
       budget.validateQueries(queries);
@@ -243,7 +249,7 @@ export class SimilaritySearchManager {
 
       childLogger.debug('Starting parallel similarity searches');
 
-      const results = new Map<string, ConsolidatedChunk[]>();
+      const results = new SearchBatch();
 
       // Process queries in batches for controlled concurrency
       await withTiming(childLogger, 'manager.searchMultiple', async () => {
@@ -255,19 +261,15 @@ export class SimilaritySearchManager {
 
           // TRUE parallel processing within batch
           const batchResults = await Promise.allSettled(
-            batch.map(query => this.searchSimilar(url, query, maxResults, options))
+            batch.map(query => this.searchSimilar(url, query, maxResults, options, true))
           );
 
           // Collect results
           batch.forEach((query, index) => {
             const result = batchResults[index];
-            if (result.status === 'fulfilled') {
-              results.set(query, result.value);
-            } else {
-              this.queryFailed = true;
-              childLogger.warn({ reason: 'query_failed' }, 'Query search failed in batch');
-              results.set(query, []); // Empty results for failed queries
-            }
+            const matches = result.status === 'fulfilled' ? result.value : undefined;
+            results.attempts.push(matches);
+            results.set(query, matches ?? []);
           });
         }
       });

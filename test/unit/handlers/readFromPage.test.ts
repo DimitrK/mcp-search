@@ -318,6 +318,7 @@ describe('Read From Page Handler', () => {
 
   describe('query term fallback', () => {
     const url = 'https://example.com/';
+    const degraded = { method: 'lexical', warnings: ['embedding_unavailable'] };
     const matchingChunk = {
       id: 'alpha',
       text: 'An Alpha match',
@@ -357,7 +358,7 @@ describe('Read From Page Handler', () => {
       const result = await handleReadFromPage({ url, query, maxResults: 3 }, mockLogger);
 
       expect(JSON.parse(result.content[0].text).queries).toEqual([
-        { query, results: [matchingChunk] },
+        { query, results: [matchingChunk], ...degraded, outcome: 'lexical_match' },
       ]);
     });
 
@@ -400,8 +401,20 @@ describe('Read From Page Handler', () => {
       expect(result).not.toHaveProperty('isError');
       expect(payload.warnings).toEqual(['embedding_unavailable']);
       expect(payload.queries).toEqual([
-        { query, results },
-        { query: 'beta', results: [{ id: 'beta', text: 'Beta content', score: 0.5 }] },
+        {
+          query,
+          results,
+          ...degraded,
+          ...(results.length
+            ? { outcome: 'lexical_match' }
+            : { outcome: 'no_match', note: 'no_match' }),
+        },
+        {
+          ...degraded,
+          outcome: 'lexical_match',
+          query: 'beta',
+          results: [{ id: 'beta', text: 'Beta content', score: 0.5 }],
+        },
       ]);
       expect(getAllChunksByUrl).toHaveBeenCalledTimes(1);
     });

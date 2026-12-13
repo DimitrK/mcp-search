@@ -184,7 +184,10 @@ export const SearchResultWithSimilarity = z.object({
   error: z.unknown().optional(),
 });
 
+const retrievalWarnings = z.array(z.enum(['embedding_unavailable', 'raw_fallback'])).optional();
+
 export const SearchOutput = z.object({
+  warnings: retrievalWarnings,
   queries: z.array(SearchResultWithSimilarity),
 });
 
@@ -273,6 +276,12 @@ export const ReadFromPageOutput = z.object({
     .array(
       z.object({
         query: z.string().describe('The search query that was executed'),
+        outcome: z
+          .enum(['semantic_match', 'hybrid_match', 'lexical_match', 'no_match', 'not_attempted'])
+          .optional(),
+        method: z.enum(['semantic', 'lexical', 'hybrid']).optional(),
+        warnings: retrievalWarnings,
+        note: z.string().optional(),
         results: z
           .array(RelevantChunk)
           .describe(
@@ -281,7 +290,7 @@ export const ReadFromPageOutput = z.object({
       })
     )
     .describe('Array of query results, one per input query'),
-  warnings: z.array(z.enum(['embedding_unavailable', 'raw_fallback'])).optional(),
+  warnings: retrievalWarnings,
   note: z
     .string()
     .optional()

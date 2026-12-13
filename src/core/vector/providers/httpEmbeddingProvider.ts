@@ -1,3 +1,4 @@
+import { validateVector } from '../validateVector';
 import { chargeEmbeddingBatch } from '../../content/chunkBudget';
 import { EmbeddingProvider, EmbeddingProviderConfig } from '../embeddingProvider';
 import { EmbeddingError } from '../../../mcp/errors';
@@ -75,7 +76,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   /**
    * Generate embeddings for an array of texts using batching
    */
-  async embed(texts: string[], queryCount = 0): Promise<number[][]> {
+  async embed(texts: string[], queryCount = 0, indexDimension?: number): Promise<number[][]> {
     requireLimit(Number.isSafeInteger(queryCount) && queryCount >= 0 && queryCount <= texts.length);
     if (texts.length === 0) {
       return [];
@@ -88,7 +89,11 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
       const results: number[][] = [];
       for (const batch of this.createBatches(texts)) {
         const batchResult = await withTiming(log, 'embedding.batch', () =>
-          this.embedBatch(batch, Math.min(batch.length, Math.max(0, queryCount - results.length)))
+          this.embedBatch(
+            batch,
+            Math.min(batch.length, Math.max(0, queryCount - results.length)),
+            indexDimension
+          )
         );
         chargeEmbeddingBatch(batchResult, results.length === 0);
         results.push(...batchResult);
@@ -113,14 +118,18 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   /**
    * Process a single batch of texts
    */
-  private async embedBatch(texts: string[], queries: number): Promise<number[][]> {
+  private async embedBatch(
+    texts: string[],
+    queries: number,
+    indexDimension?: number
+  ): Promise<number[][]> {
     const requestBody: EmbeddingRequest = {
       model: this.modelName,
       input: texts,
     };
 
     const response = await this.makeRequest(requestBody, queries);
-    return this.processResponse(response, texts.length);
+    return this.processResponse(response, texts.length, indexDimension);
   }
 
   /**
@@ -166,7 +175,11 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   /**
    * Process and validate API response
    */
-  private processResponse(response: EmbeddingResponse, expectedCount: number): number[][] {
+  private processResponse(
+    response: EmbeddingResponse,
+    expectedCount: number,
+    indexDimension?: number
+  ): number[][] {
     if (!response.data || !Array.isArray(response.data)) {
       throw new EmbeddingError('Invalid response format: missing data array', 'http');
     }
@@ -184,24 +197,9 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
     const embeddings: number[][] = [];
 
     for (const item of sortedData) {
-      if (
-        !Array.isArray(item.embedding) ||
-        !item.embedding.length ||
-        !item.embedding.every(Number.isFinite)
-      ) {
-        throw new EmbeddingError('Invalid embedding format: expected number array', 'http');
-      }
-
-      // Auto-detect dimension from first embedding
-      if (this.dimension === null) {
-        this.dimension = item.embedding.length;
-      } else if (item.embedding.length !== this.dimension) {
-        throw new EmbeddingError(
-          `Embedding dimension mismatch: expected ${this.dimension}, got ${item.embedding.length}`,
-          'http'
-        );
-      }
-
+      validateVector(item.embedding, indexDimension ?? this.dimension ?? undefined);
+      // A rejected first query must never set a cached index's dimension.
+      this.dimension ??= item.embedding.length;
       embeddings.push(item.embedding);
     }
 

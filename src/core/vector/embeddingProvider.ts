@@ -8,7 +8,11 @@ export abstract class EmbeddingProvider {
    * @param queryCount Leading query inputs to debit on each submission
    * @returns Promise resolving to array of embedding vectors (numbers[][])
    */
-  abstract embed(texts: string[], queryCount?: number): Promise<number[][]>;
+  abstract embed(
+    texts: string[],
+    queryCount?: number,
+    indexDimension?: number
+  ): Promise<number[][]>;
 
   /**
    * Get the dimension of embeddings produced by this provider

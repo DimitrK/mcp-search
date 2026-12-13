@@ -2446,7 +2446,17 @@ test('retry exhausting the next query warns and returns its lexical match', asyn
     const result = body(await handleReadFromPage({ url, query: ['first', 'needle'] }, logger));
     expect(received).toEqual([[expect.stringContaining('visible needle')], ['first'], ['first']]);
     expect(result.warnings).toContain('embedding_unavailable');
+    expect(result.queries[0]).toMatchObject({
+      query: 'first',
+      outcome: 'semantic_match',
+      method: 'semantic',
+      results: [{ score: 1 }],
+    });
+    expect(result.queries[0].warnings).toBeUndefined();
     expect(result.queries[1]).toMatchObject({
+      outcome: 'lexical_match',
+      method: 'lexical',
+      warnings: ['embedding_unavailable'],
       query: 'needle',
       results: [{ text: expect.stringContaining('visible needle'), score: 0.5 }],
     });
@@ -2920,4 +2930,141 @@ test('late native startup closes the real handle before nested cleanup failure r
     await opening.catch(() => {});
     expect(count).toBe(1);
     expect(error.message).toBe('cleanup_failed');
+  }));
+
+describe('§8.7.1 retrieval', () => {
+  test.each(['fresh', '304', 'transient'])(
+    '%s isolates a zero, wrong dimension and rejected sibling from a successful query',
+    async route =>
+      withStore(async settings => {
+        let cached = false;
+        const url = await fixture((req, res) => {
+          if (route === '304' && req.headers['if-none-match']) {
+            cached = true;
+            return res.writeHead(304).end();
+          }
+          res
+            .writeHead(200, { etag: '"v1"' })
+            .end('<article>' + 'needle '.repeat(30) + '</article>');
+        }, true);
+        let bad = [0, 0];
+        const endpoint = await fixture(async (req, res) => {
+          let data = '';
+          for await (const chunk of req) data += chunk;
+          const { input } = JSON.parse(data);
+          if (!bad.length && input.includes('needle')) return res.writeHead(400).end('{}');
+          res.end(
+            JSON.stringify({
+              data: input.map((text: string, index: number) => ({
+                index,
+                embedding: text === 'needle' ? bad : text === 'missing' ? [0, 1] : [1, 0],
+              })),
+            })
+          );
+        });
+        configure({
+          ...settings,
+          ALLOW_RETENTION: String(route !== 'transient'),
+          EMBEDDING_SERVER_URL: endpoint,
+          CONCURRENCY: '1',
+          SIMILARITY_THRESHOLD: '0.7',
+        });
+        await authorizeEndpoints();
+        const read = async (query: string[]) =>
+          body(await handleReadFromPage({ url, query, forceRefresh: route === 'fresh' }, logger));
+        const control = await read(['synonym']);
+        expect(control.queries[0]).toMatchObject({
+          outcome: 'semantic_match',
+          method: 'semantic',
+          results: [{ score: 1 }],
+        });
+        for (bad of [[0, 0], [1, 0, 0], []]) {
+          const result = await read(['needle', 'synonym']);
+          expect(result.queries[1]).toEqual(control.queries[0]);
+          expect(result.queries[0]).toMatchObject({
+            query: 'needle',
+            outcome: 'lexical_match',
+            method: 'lexical',
+            warnings: ['embedding_unavailable'],
+            results: [{ text: expect.stringContaining('needle'), score: 0.5 }],
+          });
+          expect(result.warnings).toContain('embedding_unavailable');
+        }
+        expect(cached).toBe(route === '304');
+        bad = [0, 0];
+        const single = await read(['needle']);
+        expect(single.queries[0]).toMatchObject({ method: 'lexical', results: [{ score: 0.5 }] });
+        expect(single.warnings).toContain('embedding_unavailable');
+        bad = [1, 0];
+        expect((await read(['needle'])).queries[0]).toMatchObject({
+          outcome: 'hybrid_match',
+          method: 'hybrid',
+          results: [{ score: 1 }],
+        });
+        expect((await read(['missing'])).note).toContain('no_relevant_content');
+        const partial = await withCall(() => read(['missing', 'needle']), undefined, {
+          queries: 1,
+        });
+        expect(partial.queries[0]).toMatchObject({
+          outcome: 'no_match',
+          note: 'no_match',
+          method: 'hybrid',
+        });
+        expect(partial.queries[1]).toEqual({
+          query: 'needle',
+          results: [],
+          outcome: 'not_attempted',
+          note: 'limit_exceeded',
+        });
+        expect(partial.note).toBeUndefined();
+      })
+  );
+
+  test.each([true, false])(
+    'warnings survive minimal=%s enrichment and appear in the union',
+    async minimal => {
+      const page = await fixture(
+        (_req, res) => res.end('<article>' + 'needle '.repeat(30) + '</article>'),
+        true
+      );
+      const provider = await fixture((_req, res) =>
+        res.end(JSON.stringify({ items: [{ link: page, title: 'title' }] }))
+      );
+      configure({ ALLOW_SEARCH_DISCLOSURE: 'true', SEARCH_PROVIDER_URL: provider + '/search' });
+      await authorizeEndpoints();
+      const result = body(await handleWebSearch({ query: 'needle', minimal }, logger));
+      expect(result.warnings).toContain('embedding_unavailable');
+      const item = result.queries[0].result.items[0];
+      expect(item.warnings).toContain('embedding_unavailable');
+      expect(item.retrieval).toMatchObject({ outcome: 'lexical_match', method: 'lexical' });
+      expect(item.inPageMatchingReferences.relevantChunks[0].text).toContain('needle');
+    }
+  );
+});
+
+test('duplicate query strings retain independent settlements and notes', async () =>
+  withStore(async settings => {
+    let count = 0;
+    const endpoint = await fixture((_req, res) => {
+      const embedding = ++count === 3 ? [0, 0] : [1, 0];
+      res.end(JSON.stringify({ data: [{ index: 0, embedding }] }));
+    });
+    const url = await fixture(
+      (_req, res) => res.end('<article>' + 'needle '.repeat(30) + '</article>'),
+      true
+    );
+    configure({ ...settings, EMBEDDING_SERVER_URL: endpoint, CONCURRENCY: '1' });
+    await authorizeEndpoints();
+    const result = body(await handleReadFromPage({ url, query: ['synonym', 'synonym'] }, logger));
+    expect(result.queries[0]).toMatchObject({ outcome: 'semantic_match', results: [{ score: 1 }] });
+    expect(result.queries[1]).toEqual({
+      query: 'synonym',
+      outcome: 'no_match',
+      method: 'lexical',
+      results: [],
+      note: 'no_match',
+      warnings: ['embedding_unavailable'],
+    });
+    expect(result.warnings).toContain('embedding_unavailable');
+    expect(result.note).not.toContain('no_relevant_content');
   }));

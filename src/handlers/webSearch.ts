@@ -4,6 +4,7 @@ import type pino from 'pino';
 import {
   SearchInput,
   type SearchOutputType,
+  type ReadFromPageOutputType,
   type SearchResultWithSimilarityType,
 } from '../mcp/schemas';
 import { getEnvironment } from '../config/environment';
@@ -19,11 +20,14 @@ import {
   toolErrorResult,
   UrlInputError,
   type ToolError,
+  type WarningCode,
   type ToolResult,
 } from '../core/errors';
 import type { SearchProviderResult, SearchQueryResult } from '../core/search/searchProvider';
 
 interface PageSearch {
+  warnings?: WarningCode[];
+  retrieval?: Omit<ReadFromPageOutputType['queries'][number], 'results' | 'query'>;
   chunks: Array<{ id: string; text: string; score: number; sectionPath?: string[] }>;
   lastCrawled?: string;
   metadata?: unknown;
@@ -45,13 +49,16 @@ async function fetchAndSearchUrl(
     if ('isError' in response && response.isError) {
       return { chunks: [], error: response.structuredContent.error };
     }
-    const page = JSON.parse(response.content[0].text) as {
-      queries?: Array<{ results?: PageSearch['chunks'] }>;
-      lastCrawled?: string;
-      metadata?: unknown;
-    };
+    const page = JSON.parse(response.content[0].text) as ReadFromPageOutputType;
+    const entry = page.queries?.[0];
     return {
-      chunks: page.queries?.[0]?.results ?? [],
+      chunks: (entry?.results ?? []) as PageSearch['chunks'],
+      warnings: page.warnings,
+      retrieval: entry?.outcome && {
+        outcome: entry.outcome,
+        method: entry.method,
+        note: entry.note,
+      },
       lastCrawled: page.lastCrawled,
       metadata: page.metadata,
     };
@@ -126,6 +133,7 @@ export async function handleWebSearch(
       return { query, error: toToolError(undefined) };
     });
 
+    const warnings = new Set<WarningCode>();
     const enhancedResults: SearchResultWithSimilarityType[] = [];
     for (const entry of ordered) {
       checkDeadline();
@@ -172,6 +180,7 @@ export async function handleWebSearch(
             enhancedItems[index] = { ...item, error: minimalError(page.error, input.minimal) };
             continue;
           }
+          for (const warning of page.warnings ?? []) warnings.add(warning);
           const consolidatedChunks = page.chunks.map(chunk => ({
             id: chunk.id,
             text: chunk.text,
@@ -180,6 +189,8 @@ export async function handleWebSearch(
           }));
           enhancedItems[index] = {
             ...item,
+            ...(page.warnings?.length && { warnings: page.warnings }),
+            ...(page.retrieval && { retrieval: page.retrieval }),
             ...(input.includeMetadata && !input.minimal && { metadata: page.metadata ?? null }),
             ...(page.chunks.length > 0 && {
               inPageMatchingReferences: InPageMatchingReferencesMapper.mapChunksToInPageMatching(
@@ -203,7 +214,10 @@ export async function handleWebSearch(
     if (enhancedResults.length > 0 && enhancedResults.every(entry => entry.error)) {
       return toolErrorResult(undefined, { code: 'all_queries_failed' }, enhancedResults);
     }
-    const payload: SearchOutputType = { queries: enhancedResults };
+    const payload: SearchOutputType = {
+      queries: enhancedResults,
+      ...(warnings.size && { warnings: [...warnings] }),
+    };
     return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }] };
   }).catch(cause => toolErrorResult(cause));
 }
