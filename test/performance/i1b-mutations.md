@@ -386,3 +386,70 @@ Tests:       37 skipped, 839 passed, 876 total
 Snapshots:   0 total
 Time:        516.833 s
 ```
+
+## Round 11
+
+### Allocation and reporting
+
+[Search](../../src/mcp/results/search.ts) builds the list after all eligibility decisions. The comparator is `rank(a, b, a.link.group - b.link.group) || byLink(a.link, b.link)`. The key compares descending score (default 0.5), caller query position, reference before provider, ID length, ID, text, section path and deterministic link content. Equal provider copies preserve multiplicity. A title precedes its snippet. The implicit and explicit neutral score both use the compact omitted form.
+
+[Allocation](../../src/mcp/results/allocation.ts) advances one cursor per query through that ranking. While queries compete for their first 400 UTF-8 bytes, the least served queries have the next available allowance, with score and query position deciding among them. This can put a lower-scored query's first scalar ahead of another query's second scalar. After the preference, score and query position alone govern growth. Prefix sizing batches increments on already admitted fields. A failed opening advances the cursor without spending any bytes. Paged reads stop at the first incomplete prefix.
+
+The reference container allowance is computed once from the complete list. It subtracts minimum serialized item framing per active query and security records common to all its candidates from the text ceiling. This structural bound applies to reference containers only. Every actual selection must also pass the ordinary publication checks, including escaping, both copies, per-source rounding and all shared-source limits. Identical higher-ranked provider text is associated with a matching admitted reference when rendering, so a failed opening cannot give its sibling that text.
+
+Removed `reserve`, its trial resets, caps and deferred fallback loop, the `reserved` map and second growth queues in `allocateOffers`. Removed `first`, `opening`, `openings`, recursive `canComplete`, `preferenceOpenings`, `preceding`, `tieWinner`, and the reranking, splicing and repeated allocation in `allocateRanked`. Budget-withheld fields cause `truncated`. Under v5.4 §8.7 the wire condition `withheld` and source counts still describe policy decisions. Conditions are sorted after deduplication.
+
+### Generator
+
+The [handler property](../unit/handlers/searchAllocation.test.ts) retains the original generators and assertions byte for byte from the independent streams through the last round 10 test. Each fixture compares two full responses. New fixtures vary URL padding in eight four-byte steps, one-token changes on either side of the boundary, and provider titles T, π and 界. The intervention scores are 0.991 through 0.994 between 0.995 providers and 0.99 references. The opening widths run from one through four UTF-8 bytes. The neutral pairs sweep 999 through 1,022 result tokens and check exact snippet lengths as well as equality.
+
+| Category | Fixtures | Failures at `69da2a0` | Failures after |
+| --- | ---: | ---: | ---: |
+| Six permutation seeds | 3,072 | 0 | 0 |
+| Original winner boundaries | 2,370 | 0 | 0 |
+| Intervening provider | 288 | 96 | 0 |
+| Title and reference opening | 288 | 128 | 0 |
+| Absent and explicit neutral scores | 72 | 72 | 0 |
+| Total | 6,090 | 296 | 0 |
+
+For #32 the 29-byte URL and 界 occupy eight tokens. Without U, X used the other six. Adding U at the parent left just A and S, nine tokens at 2,104 bytes. The fixed A and X use 14 tokens at 2,900 bytes. For #24 the 0.994 provider costs seven tokens. At 314 tokens both directions changed from a to b on addition of the apple at the parent. Both now retain a at 5,208 bytes. For #30 the 4,000-byte responses formerly held 1,038 and 1,025 snippet bytes. Both now hold 1,038.
+
+The original baseline is recorded in round 10. The six new tests failed before production changes. The duplicate-ID test returned z before a when offered in that order. The #31 case reversed the same two conditions depending on whether inspection failure or HTTP 503 came first. The fixed wire has `["source_unavailable","withheld"]` in both orders.
+
+### Mutations
+
+Each mutation ran separately through a temporary Jest transform in the assigned worktree. No source tree copy was needed. Counts below are assertion failures. The title filter was `one-token|#24|#29|#30|#31|#32`, plus `budget boundaries` for the two original gates. Only those two gates ran the original 2,370 winner checks. An initial transform compilation error was discarded.
+
+| Finding | Mutated behavior | Original winner failures | New generator failures | Jest failed / passed / skipped |
+| --- | --- | ---: | ---: | ---: |
+| #24 | Bind the provider tie to the highest reference in isolation even if its opening failed | 1,806 | 96 | 9 / 6 / 9 |
+| #29 | Remove sources also offered to another query | 480 | 96 | 8 / 7 / 9 |
+| #30 | Serialize an explicit provider score of 0.5 | — | 72 | 2 / 10 / 12 |
+| #31 | Emit conditions in insertion order | — | 0 | 1 / 11 / 12 |
+| #32 | Leave multibyte growth out of the query's consumed byte count | — | 128 | 2 / 10 / 12 |
+| Equal IDs | Drop the reference text comparison | — | 0 | 1 / 11 / 12 |
+
+Both original mutations fail the property alone at all three scores. Per score the first loses 301 sibling and 301 sole-provider cases. The second loses 96 unused and 64 contested aliases. The neutral-score mutation consistently returns 1,025 bytes in both orders. That result motivated the added absolute snippet oracle.
+
+### Verification
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck`, and `npm run build` exited 0. Prettier also checked the test file. No offline latency run was performed.
+
+The first `npm test -- --runInBand` passed the allocation and handler suites. Another Jest process held the shared DuckDB file during four embedding tests. The unmodified SPA heading-marker timing assertion also failed, measuring 59.71 ms against a 37.00 ms cutoff.
+
+```text
+Test Suites: 2 failed, 1 skipped, 62 passed, 64 of 65 total
+Tests:       5 failed, 37 skipped, 840 passed, 882 total
+Snapshots:   0 total
+Time:        598.64 s
+```
+
+The full rerun used `npm test -- --runInBand --setupFilesAfterEnv '<rootDir>/test/setup.ts' '<rootDir>/tmp/r11-data.cjs'`. The temporary second setup assigned only `process.env.DATA_DIR = process.env.R11_DATA_DIR` with a fresh worktree-local directory. Test selection, thresholds and timeouts were unchanged.
+
+```text
+Test Suites: 1 skipped, 64 passed, 64 of 65 total
+Tests:       37 skipped, 845 passed, 882 total
+Snapshots:   0 total
+Time:        325.029 s, estimated 574 s
+Ran all test suites.
+```
