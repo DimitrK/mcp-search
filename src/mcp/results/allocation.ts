@@ -31,12 +31,14 @@ export function reserve(plan: Plan, groups: Offer[][]) {
   const allowed = new Set(plan.sources.filter(eligible).map(s => s.sourceId));
   const lengths = new Map<Offer, number>();
   let candidates = groups;
+  const preference = 100 * 4;
+  const caps = groups.map(() => preference);
   const trial = (bytes: number) => {
     checkDeadline();
     for (const offer of [...lengths.keys()].reverse()) offer.set('');
     lengths.clear();
-    for (const group of candidates) {
-      let left = bytes;
+    for (const [i, group] of candidates.entries()) {
+      let left = Math.min(bytes, caps[i]);
       for (const offer of group) {
         if (!left || !allowed.has(offer.sourceId)) break;
         const text = offer.text;
@@ -56,7 +58,6 @@ export function reserve(plan: Plan, groups: Offer[][]) {
     }
     return fits(plan);
   };
-  const preference = 100 * 4;
   if (trial(preference)) return lengths;
   // If reference containers alone crowd out a query, reserve provider text
   // instead. All matches still compete by score for the remaining space.
@@ -66,7 +67,25 @@ export function reserve(plan: Plan, groups: Offer[][]) {
       return provider.length ? provider : group;
     });
   }
-  const shared = maximum(0, preference, trial);
+  let shared = maximum(0, preference, trial);
+  while (shared < preference) {
+    trial(shared);
+    // At least one query cannot take the next byte. Freeze only those
+    // queries and repeat the joint search for the rest. A partial UTF-8
+    // character costs nothing until the whole code point fits.
+    const active = candidates.flatMap((group, i) => {
+      if (caps[i] !== preference) return [];
+      caps[i] = shared;
+      const next = group.find(o => (lengths.get(o) ?? 0) < o.text.length);
+      return next ? [{ i, score: next.score }] : [];
+    });
+    for (const { i } of active.sort((a, b) => b.score - a.score)) {
+      caps[i] = preference;
+      if (!trial(shared + 1)) caps[i] = shared;
+    }
+    if (!caps.includes(preference)) break;
+    shared = maximum(shared + 1, preference, trial);
+  }
   trial(shared);
   return lengths;
 }

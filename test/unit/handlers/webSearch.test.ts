@@ -975,6 +975,42 @@ describe('search projection and admission', () => {
     // The indivisible remainder is smaller than one byte per query.
     expect(Math.max(...sizes) - Math.min(...sizes)).toBeLessThan(4);
   });
+  function fourLinks(linkBytes: number[], snippet: (i: number) => string) {
+    const queries = ['1', '2', '3', '4'];
+    fixture([]).mockResolvedValue({
+      queries: queries.map((query, i) => ({
+        query,
+        result: {
+          provider: 'google',
+          items: [
+            {
+              ...item,
+              link: ('https://example.com/doc' + query).padEnd(linkBytes[i], 'x'),
+              title: '',
+              snippet: snippet(i),
+            },
+          ],
+        },
+      })),
+    });
+    return queries;
+  }
+
+  test('a saturated source leaves the other three UTF-8 reservations intact', async () => {
+    const query = fourLinks([99, 24, 24, 24], i => (i ? 'π'.repeat(250) : 'a'.repeat(500)));
+    const result = await withCall(
+      () => handleWebSearch({ query, enableSimilaritySearch: false }, log),
+      undefined,
+      { sourceTokens: 25, evidenceTokens: 58 }
+    );
+    const body = JSON.parse(result.content[0].text);
+    expect(body).toEqual(result.structuredContent);
+    const snippets = [];
+    for (const q of body.payload.queries) snippets.push(q.result.items[0].snippet);
+    expect(snippets).toEqual(['a', ...Array(3).fill('π'.repeat(10))]);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBe(2764);
+  });
+
   test('two links and both 176-byte snippets fit a 100-token pool', async () => {
     const query = ['1', '2'];
     equalQueries(query);
