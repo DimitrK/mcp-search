@@ -190,3 +190,29 @@ Each substitution below was applied alone to `src/mcp/results/allocation.ts` and
 | 143 | Omission reporting | Replace `const candidates = groups.slice()` with `const candidates = groups`. | `an omitted tied reference` received `complete` when all four 10-byte snippets fit but one 142-character reference did not. |
 
 On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` exited successfully. The restored code passed `npm test -- --runInBand` with 63 suites passed and 1 skipped out of 64, 810 tests passed and 37 skipped out of 847, zero failures and zero snapshots. The offline latency measurement was not run.
+
+## Round 5
+
+The [round 5 order](i1b-evidence.md#round-5-allocation-9) supersedes round 4's use of offer order within a query. The handler tests use four 300-byte links, 500-byte snippets and three-byte `hit` matches. Each response below serialized to 7,444 bytes, with matching text and structured bodies, `budgetTruncated: true`, outcome `truncated` and reason `continuation_unavailable`. Counts are UTF-8 bytes in query order.
+
+| Case | At `0ebaae0` | Round 5 |
+| --- | --- | --- |
+| #23, match scores | 0.999 / 0.99 / none / 0.98 | 0.999 / 0.99 / none / 0.99 |
+| #23, ID bytes | 207 / 64 / 0 / 64 | 207 / 64 / 0 / 142 |
+| #23, match bytes | 3 / 3 / 0 / 3 | 3 / 3 / 0 / 3 |
+| #23, snippet bytes | 32 / 32 / 35 / 31 | 13 / 12 / 15 / 12 |
+| #24, equal 0.99 scores, 64 copies of `a` or `b` per ID | Each query kept the first ID, `a` forward and `b` reversed | Each kept `a` in both orders |
+| #24, match and snippet bytes in either order | 3 / 3 / 3 / 3 and 10 / 10 / 10 / 10 | Unchanged |
+
+For #23, after Q1 reserves its 0.999 match, Q2's 467-byte ID at 0.999 no longer fits. Q2's 64-byte alternative at 0.99 takes priority over Q3's 207-byte ID at 0.99. Q4's 142-byte ID at 0.99 then fits. The extra 78 ID bytes replace 78 snippet bytes, or 156 bytes across both representations.
+
+Each mutation ran alone against the three new tests in `test/unit/handlers/webSearch.test.ts` with `npm test -- --runInBand --runTestsByPath test/unit/handlers/webSearch.test.ts -t 'repricing an earlier|equal scores within|tied references on different'`. All three passed after restoration.
+
+| ID | Finding | Single mutation | Failing assertion |
+| ---: | --- | --- | --- |
+| 144 | #23 | In `reserve`, change the `break` after `deferred = true` to `continue` to process the remaining openings before repricing. | `repricing an earlier fallback` reproduced the 0.98 fourth match and the old snippet sizes. |
+| 145 | #24 | In `compareWithinQuery`, return only the ID length difference for tied references. | `equal scores within a query` and `tied references on different links` kept the 64-character `b` ID when offered first. |
+| 146 | #24 | Remove only the ID length comparison, retaining lexicographic order. | `equal scores within a query` kept 65 zeroes over 64 copies of `a`, reducing every snippet from 10 to 9 bytes. |
+| 147 | #24 | Sort ranked links only by the score of their first offer. | `tied references on different links` reserved the `b` link first. Both single-link cases still passed. |
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` passed. The first full `npm test -- --runInBand` run passed 63 suites with 1 skipped out of 64, and 813 tests with 37 skipped out of 850. There were zero failures and zero snapshots. The I1a integration suite passed on that run with no timeout or retry. The latency measurement was not run.

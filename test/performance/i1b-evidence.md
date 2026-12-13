@@ -1,10 +1,18 @@
 # I1b implementation and release checks
 
-The comparison starts at `47beb0b` on `feat/security-i1b` in the dedicated I1b worktree. The design reference is injection-design.md v5.2. The changes do not modify outbound code, the I1a policy, acquisition limits, gate, capability policy or diagnostics. They introduce no durable content store or scanner.
+The comparison starts at `47beb0b` on `feat/security-i1b` in the dedicated I1b worktree. The design reference is injection-design.md v5.3. The changes do not modify outbound code, the I1a policy, acquisition limits, gate, capability policy or diagnostics. They introduce no durable content store or scanner.
 
 ## Release status
 
 **Latency remains uncertified. This gate cannot be certified while other work is running on the host.** The [five round 1 pairs](i1b-offline.md#round-1-descriptive-comparison) gave a descriptive median of +2.394675% under a superseded protocol. The shared process, fixed order, missing raw samples and missing control preclude release conclusions. Both revisions completed all twelve tasks in twelve calls in those runs. The largest ordinary candidate envelope was 90 estimated tokens. See the [v5.2 protocol](i1b-offline.md#protocol-for-v52) and [publication costs](i1b-offline.md#round-1-response-costs).
+
+## Round 5 allocation (§9)
+
+For #23, `reserve` in `src/mcp/results/allocation.ts` prices each new reference at its first complete code point, including earlier winners. On the first failed opening it removes only that reference from the reservation candidates and recomputes the shared allowance. The fallback thus competes before any later rejection. The original offers remain available for score growth and omission reporting. Any missing or partial reference keeps delivery `truncated`.
+
+For #24, search references rank by descending score, ascending original query position, ascending ID length in UTF-16 code units, then ascending lexicographic ID in UTF-16 code units. Equal IDs identify the same reference. Query position takes precedence over ID length. Within a query, `compareWithinQuery` in `src/handlers/webSearch.ts` applies the ID order both within a page and across links. Tied provider fields follow references, with title before snippet.
+
+The [round 5 regressions and mutations](i1b-mutations.md#round-5) measure both copies of each response at the existing limits. Eligibility, admission checks, the 100-token preference and all ceilings are unchanged.
 
 ## Round 2 findings
 
