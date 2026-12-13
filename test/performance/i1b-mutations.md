@@ -536,3 +536,84 @@ Snapshots:   0 total
 Time:        311.061 s
 Ran all test suites.
 ```
+
+## Round 13
+
+### Tests first
+
+Commit `d2fbe63` applied the eight supplied cases unchanged. Commit `f0e3b80` changed the fixture to consume one response per query and URL occurrence, removed the temporary duplicate-URL mock override, and added 19 field checks and one sparse replay check. The regular fixture now exercises both duplicate responses. No existing expectation changed.
+
+At `7535b36`, the eight supplied cases, #44, sparse replay and seven cap checks failed. The focused run used identity functions for the two new field helpers so the tests could execute before implementation. It recorded 17 failed, 13 passed and 397 skipped in four suites, including the #37 control. The cap cases exercise ASCII plus a four-byte scalar immediately below, at and above the limit, including a split across path components.
+
+The two parent columns below use production files loaded from Git objects with a temporary Jest transform. A pass in either parent and failure at `7535b36` is a regression relative to that parent. The two #39 assertions and the two #43 assertions are separate.
+
+| Finding | Before at 7535b36 | 20098e8 | 69da2a0 | After at b39ba52 |
+| --- | --- | --- | --- | --- |
+| #37 | Both layouts already returned 6/2 | Fail | Fail | Split and joined both keep `xx🍏` and `xx` in both orders. |
+| #39 path | Reversal changed the surviving heading | Pass | Fail | Both orders keep aa. |
+| #39 label | The duplicate labels switched owners | Pass | Pass | zz retains A and aa retains Z. |
+| #40 | Adding Z replaced A with C | Pass | Pass | A wins with or without Z, in both orders. |
+| #41 | Query two won 0/1 | Pass | Pass | Query one wins 1/0 in both orders. |
+| #42 | 1,189 snippet bytes | Fail | Fail | All 1,264 bytes fit in exactly 4,000 wire bytes. |
+| #43 continuation | Lost the cursor after a | Fail | Fail | Offset 1 resumes at 🍏, then ends without a cursor. |
+| #43 title | The only scalar was missing | Fail | Fail | Null title, 🍏 and no cursor. |
+| #44 | 16/16/15/absent, helper failed at line 1041 | Pass | Pass | 13/12/15/12, 7,444 bytes, reference ID lengths 207/64/none/142. |
+| #45 | Evidence measurement threw on a hole | Fail | Fail | Empty and sparse inputs advance to offset 2 at original indices 1 and 2. |
+
+### Cost and tradeoffs
+
+[Field limits](../../README.md#evidence-field-limits) derive from 800 × 4 bytes. One quarter gives 800 bytes for a title or short label, half gives 1,600 for a provider URL, formatted URL or snippet, and the full 3,200 applies to a reference or combined heading path. The source total still includes repeated URLs and evidence across queries. The original URL identifies the source.
+
+[Search](../../src/mcp/results/search.ts) compares canonical scores directly and includes the path in both reference and duplicate ordering. A complete delivery uses its own exact frame. When omissions require truncation, the allocator starts with that delivery cost. Each bounded field has a UTF-8 price and a price for both escaped representations. The first field on a link pays the item, URL, source and envelope delta. The first reference pays its container and later references pay their own comma and object. An admitted provider copy can carry an admitted reference from an equivalent occurrence only for identical paid fields, metadata, URL byte cost, item wire cost and source ID width. A failed debit changes no counters. Optional headings and display labels follow evidence.
+
+The shared source charge for b additional bytes after n bytes is `ceil((n+b)/4) - ceil(n/4)`. Field content determines its own raw and escaped byte counts. Incremental charges depend on what was actually admitted, including a shared source's rounding remainder and whether its item or reference container is open. No unserved provider contributes preceding bytes. The [allocator](../../src/mcp/results/allocation.ts) debits whole fields outside preference competition when they fit. In a competitive or tight budget it calculates a scalar-aligned allowance and installs the resulting string once. A failed search opening permits a lower ranked fallback. Paging stops at the first missing prefix.
+
+**Unresolved contract conflict.** Fixed caps alone and stopping a query at its first unaffordable field cannot preserve the required assertions. #35 requires four bytes of fields of length five through ten. #37 needs two bytes of a six-byte title as well as a complete six-byte title. #42 requires a snippet maximum of at least 1,264, while #44 requires four different lengths from identical 500-byte snippets. The implementation preserves those results, so strict all-or-nothing admission and unconditional query stop remain unmet.
+
+**#44.** Round 12 spent the budget on the first three reference openings before accounting for query four's item. The first three used 7,338 of 7,444 bytes, leaving 106 bytes. When every active query has one destination and those URLs fit together, the new allocator admits the actual items before charging reference containers. The 467-byte second ID then cannot fit. Its 64-byte fallback fits, the third query retains its item and the fourth keeps its higher-ranked reference. The measured result uses 316 evidence tokens with a peak of 79 per source.
+
+[Page reads](../../src/mcp/results/pages.ts) test the terminal response without a cursor, including after dropping optional title and headings. A nonterminal page uses the constant 43-byte handle width from the 32-byte digest. Dense output arrays preserve original indices for replay. Only a response with actual progress and a usable successor can advertise a cursor.
+
+**Outstanding #26.** The unchanged test `#26 b beats a lower score sharing the open container on a` in [webSearch.test.ts](../unit/handlers/webSearch.test.ts#L1186-L1190) requires truncation with two matches at 7,872 bytes. A separate measurement of both the publisher's accounting and `Buffer.byteLength(JSON.stringify(output))` gave 7,968 bytes for all three matches under the 8,000-byte limit. The envelope is 361 bytes, the pool costs 615 tokens and the peak is 308. Precharging a 150-byte truncation delta would make the third match unaffordable and reintroduce #42. The assertion remains unchanged and failing. The independent #26 URL comparison still passes.
+
+A separate strict variant charged each entire capped search field and stopped its query on the first failure. The focused run selected #24, #29, #34–#37, the field-stop case, the one-token sweep, the supplied #42 case, the #26 web search case and #44. Of 335 tests, 176 failed, 158 were skipped and only #42 passed. This includes the existing #26 conflict. The failures included all 73 selected #35 cases, 49 #36 cases and 33 #37 cases. The split #37 layout returned 2/6 and #44 returned 7,002 wire bytes. This variant was diagnostic only.
+
+### Mutations
+
+A temporary Jest transform changed production code in memory, one variant per invocation. The table counts Jest cases in the named suite. Each filter used the named case or the finding number, with the winner and one-token properties added for the two original gates. No transform, initialization or compiler failure counted. The #44 and sparse #45 mutations threw in their named cases.
+
+| Finding | Substitution | Failed | Passed | Skipped |
+| --- | --- | ---: | ---: | ---: |
+| #24 | Commit provider order using the first offered reference even if it cannot open | 8 | 0 | 276 |
+| #29 | Remove every source offered to another query | 7 | 0 | 277 |
+| #37 | Prefer the narrower next scalar at equal consumption | 25 | 8 | 251 |
+| #39 | Remove path from reference comparison | 13 | 2 | 269 |
+| #39 | Remove path from duplicate identity only | 1 | 1 | 282 |
+| #39 | Remove both duplicate identity and candidate path keys | 2 | 13 | 269 |
+| #40 | Replace tied provider scores with top reference scores | 1 | 0 | 283 |
+| #41 | Add two phantom bytes to an unserved query with a tied score on distinct sources | 1 | 0 | 283 |
+| #42 | Measure the full response using a truncated frame | 1 | 0 | 283 |
+| #43 | Require another cursor on the terminal successor | 1 | 0 | 73 |
+| #43 | Retain the optional title during the terminal check | 1 | 0 | 73 |
+| #44 | Skip admission of jointly affordable single-destination items | 1 | 0 | 50 |
+| #45 | Stop at the first empty chunk | 1 | 0 | 73 |
+| #45 | Dereference holes while saving replay state | 1 | 0 | 73 |
+| Caps | Double the fixed field maxima | 7 | 12 | 265 |
+
+The #24 mutation lost 301 sibling and 301 sole-provider comparisons at each of 0.99, 0.995 and 0.999, for 1,806 total. The #29 mutation lost 96 unused and 64 contested alias comparisons per score, for 480 total. Each also lost 96 one-token steps. An initial #41 control penalized both queries equally for having multiple fields and passed. Penalizing the tied providers alone reproduced the regression. The #42 mutation returned 1,189 bytes again.
+
+### Verification
+
+The 3,072 permutation comparisons, 2,370 winner comparisons, 648 one-token steps and 277 round 12 fixtures passed, totaling 6,367. The four focused suites ran 427 tests with 426 passing and the unchanged #26 failure. Node 26.12.1 ran `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` successfully. No latency run was performed.
+
+The full command was `npm test -- --runInBand --setupFilesAfterEnv '<rootDir>/test/setup.ts' '<rootDir>/tmp/r13.cjs'`. The second setup contained only `process.env.DATA_DIR = process.cwd() + '/tmp/round13-data';` to isolate test storage. No test filters or timeout changes were applied.
+
+```text
+Test Suites: 1 failed, 1 skipped, 63 passed, 64 of 65 total
+Tests:       1 failed, 37 skipped, 1159 passed, 1197 total
+Snapshots:   0 total
+Time:        371.298 s, estimated 451 s
+Ran all test suites.
+```
+
+Jest exited 1 with the single #26 failure above. The full log is in `tmp/r13-full.log` in the verification worktree.
