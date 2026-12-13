@@ -415,31 +415,45 @@ async function settlementTime(size: number, concurrency: number, rate?: QueryRat
   const remaining = scope().end - performance.now();
   const reserve = scope().page ? lexicalReserveMs() : Math.min(500, Math.ceil(remaining / 10));
   let available = Math.floor(remaining - reserve);
-  let count = size;
-  if (rate) {
-    // A reused adapter may start partway through a window. Synchronize before
-    // dispatch if possible, otherwise assign its remaining points by rank.
+  const batches = (n: number) => Math.ceil(n / concurrency);
+  const durations: number[] = [];
+  let initialPoints = 0;
+  let maxSlice = Infinity;
+  const allocate = (n: number, ms: number) => {
+    const slice = Math.min(maxSlice, Math.floor(ms / batches(n)));
+    for (let i = 0; i < n; i++) durations.push(slice);
+    size -= n;
+    available -= ms;
+  };
+  if (rate && size) {
     const current = await rate.current();
     if (current && current.remainingPoints < size && current.msBeforeNext > 0) {
-      if (current.msBeforeNext >= available) count = current.remainingPoints;
-      else {
-        await delay(current.msBeforeNext);
-        available -= current.msBeforeNext;
+      const wait = current.msBeforeNext;
+      // Keep the residual window separate until every synchronized
+      // batch could have a full interval. Cap earlier allocations at
+      // that same interval so synchronization cannot shrink a slice.
+      if (current.remainingPoints && available - wait < rate.intervalMs * batches(size)) {
+        initialPoints = current.remainingPoints;
+        maxSlice = rate.intervalMs;
+        allocate(initialPoints, Math.min(available, wait));
+      } else {
+        if (wait >= available) return { durations, initialPoints };
+        await delay(wait);
+        available -= wait;
       }
     }
-    const windows = Math.max(0, Math.ceil(available / rate.intervalMs));
-    count = Math.min(count, windows * rate.points);
+    // A partial last window can only shorten its own slots. Once equal
+    // slices span a full rate interval, normal batching needs no rate wait.
+    while (
+      size > rate.points &&
+      available * batches(rate.points) < rate.intervalMs * batches(size)
+    ) {
+      if (available <= 0) return { durations, initialPoints };
+      allocate(rate.points, Math.min(available, rate.intervalMs));
+    }
   }
-  const batches = Math.ceil(count / concurrency);
-  let durationMs = count ? Math.floor(available / batches) : 0;
-  if (rate && count) {
-    // When a window is longer than a batch, the last window still needs
-    // enough time for all its batches. Rate waits precede the child clock.
-    const windows = Math.floor((count - 1) / rate.points);
-    const last = Math.ceil((count - windows * rate.points) / concurrency);
-    durationMs = Math.min(durationMs, Math.floor((available - windows * rate.intervalMs) / last));
-  }
-  return { count, durationMs };
+  if (size && available > 0) allocate(size, available);
+  return { durations, initialPoints };
 }
 
 // Allocate indivisible remainders by query text, with stable occurrence order
@@ -465,7 +479,7 @@ export function partitionQueries(queries: string[], count = queries.length) {
       images: share('images'),
       lexicalTimeReserved: !!page,
     };
-    return { index, child: new Budget({ concurrency: 1 }, budget, allowance) };
+    return { index, rank, child: new Budget({ concurrency: 1 }, budget, allowance) };
   });
 }
 
@@ -479,9 +493,13 @@ export async function settleQueryBatch<T>(
   requireLimit(
     Number.isSafeInteger(concurrency) && concurrency > 0 && concurrency <= budget.limits.concurrency
   );
-  const { count, durationMs } = await settlementTime(queries.length, concurrency, rate);
-  const slots = partitionQueries(queries, count);
-  const plans = slots.map(({ index, child }) => {
+  const { durations, initialPoints } = await settlementTime(queries.length, concurrency, rate);
+  const slots = partitionQueries(queries, durations.length);
+  // Dispatch unequal windows by stable rank so the full window never
+  // waits behind the partial one. Results always retain input order.
+  if (durations.some(ms => ms !== durations[0])) slots.sort((a, b) => a.rank - b.rank);
+  const plans = slots.map(({ index, rank, child }) => {
+    const durationMs = durations[rank];
     const query = queries[index];
     return async () => {
       checkDeadline();
@@ -495,12 +513,16 @@ export async function settleQueryBatch<T>(
     status: 'rejected',
     reason: new TimeoutError('timeout', 0),
   }));
-  for (let i = 0; i < plans.length; i += concurrency) {
-    const batch = plans.slice(i, i + concurrency);
+  for (let i = 0; i < plans.length; ) {
+    const batch = plans.slice(
+      i,
+      i < initialPoints ? Math.min(i + concurrency, initialPoints) : i + concurrency
+    );
     const results = await Promise.allSettled(batch.map(start => start()));
     results.forEach((result, j) => {
       settled[slots[i + j].index] = result;
     });
+    i += batch.length;
   }
   return { settled, slots };
 }

@@ -180,6 +180,37 @@ async function run(order: string[], scenario: Scenario) {
 }
 
 const pair = ['a', 'b'];
+test.each([
+  { concurrency: 1, freeSlots: 1, count: 2 },
+  { concurrency: 2, freeSlots: 1, count: 2 },
+  { concurrency: 2, freeSlots: 1, count: 3 },
+  { concurrency: 2, freeSlots: 1, count: 4 },
+])(
+  'rate window slices grow monotonically for $count queries at concurrency $concurrency (#66)',
+  async ({ concurrency, freeSlots, count }) => {
+    const order = Array.from('abcd'.slice(0, count));
+    const scenario = {
+      concurrency,
+      freeSlots,
+      latency: Object.fromEntries(order.map(key => [key, 105])),
+    };
+    const prior: Record<string, number> = {};
+    for (const callMs of [1111, 1112, 1113, 1230, 1500, 2222, 2223, 3000, 3334, 4000]) {
+      const forward = await run(order, { ...scenario, callMs });
+      const reverse = await run([...order].reverse(), { ...scenario, callMs });
+      expect(forward.outcomes[0].items).toMatchObject([{ title: 'a' }]);
+      expect(reverse.outcomes).toEqual(forward.outcomes);
+      for (const key of order) {
+        const current = forward.slices[key] ?? 0;
+        expect(current).toBeGreaterThanOrEqual(prior[key] ?? 0);
+        expect(reverse.slices[key] ?? 0).toBe(current);
+        prior[key] = current;
+      }
+    }
+    expect(prior.b).toBeGreaterThanOrEqual(1000);
+  }
+);
+
 test('provider rate slots preserve the second time slice after fast and slow siblings (#59)', async () => {
   const scenario = { concurrency: 1, callMs: 5500 };
   const fast = await run(pair, { ...scenario, latency: { a: 107 } });
