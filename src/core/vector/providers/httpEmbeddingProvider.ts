@@ -137,13 +137,11 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
       const reserve = page ? Math.min(500, Math.ceil(budget.limits.pageMs / 4)) : 0;
       const available = Math.floor(end - performance.now()) - reserve;
       if (available <= 0) throw new EmbeddingError('timeout');
-      // Every submission, including a retry, spends its own query prefix.
-      requireLimit(body.input.length <= budget.remaining('embeddingInputs'));
-      budget.queries(body.input.slice(0, queries));
       const response = await serviceRequest(
         embeddingUrl(this.serverUrl),
         {
           method: 'POST',
+          queryCount: queries,
           headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         },

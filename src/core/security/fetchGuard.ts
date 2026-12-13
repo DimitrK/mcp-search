@@ -86,7 +86,8 @@ async function exchange({
   method,
   headers,
   body,
-}: ServiceRequest & { url: URL; lookup: LookupFunction }) {
+  admit,
+}: ServiceRequest & { url: URL; lookup: LookupFunction; admit?: () => void }) {
   const { signal, budget } = scope();
   return budget.slot(async () => {
     const client = new Client(url.origin, {
@@ -98,6 +99,7 @@ async function exchange({
     const destroy = () => (closing ??= Promise.resolve(client.destroy()));
     const detach = onCancel(destroy);
     try {
+      admit?.();
       const response = await client.request({
         path: url.pathname + url.search,
         method,

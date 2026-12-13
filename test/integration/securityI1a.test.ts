@@ -2829,3 +2829,20 @@ test('growth after preparation is debited before embedding', async () =>
       expect(embed).not.toHaveBeenCalled();
     });
   }));
+
+test('only the admitted concurrent embedding spends queries and inputs', async () => {
+  let hits = 0;
+  const endpoint = await fixture((_req, res) => {
+    hits++;
+    res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+  });
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, CONCURRENCY: '1' });
+  await authorizeEndpoints();
+  const provider = embedder(endpoint);
+  await withCall(async () => {
+    const results = await Promise.allSettled([provider.embed(['a'], 1), provider.embed(['b'], 1)]);
+    expect(results.map(r => r.status)).toEqual(['fulfilled', 'rejected']);
+    expect(hits).toBe(1);
+    expect(scope().budget.used).toMatchObject({ queries: 1, embeddingInputs: 1 });
+  });
+});

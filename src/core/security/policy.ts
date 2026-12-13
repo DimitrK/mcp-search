@@ -197,6 +197,7 @@ export function publicDestination(url: URL) {
 }
 
 export interface ServiceRequest {
+  queryCount?: number;
   method: 'GET' | 'POST';
   headers?: Record<string, string>;
   body?: string;
@@ -240,6 +241,7 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
   const headers: Record<string, string> = {};
   const { budget } = scope();
   let body: string | undefined;
+  let admit: (() => void) | undefined;
   if (op === 'embedding' || op === 'tavily') {
     if (
       request.method !== 'POST' ||
@@ -256,7 +258,10 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
         })
         .safeParse(data);
       if (!parsed.success) deny();
-      budget.charge('embeddingInputs', parsed.data.input.length);
+      const inputs = parsed.data.input;
+      const prefix = inputs.slice(0, request.queryCount ?? 0);
+      // The slot and every enclosing budget must admit the same POST, retries included.
+      admit = () => budget.submitEmbedding(inputs.length, prefix);
     } else {
       const parsed = tavily.safeParse(data);
       if (!parsed.success) deny();
@@ -294,6 +299,7 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
   }
   return {
     url: target,
+    admit,
     method: request.method,
     headers,
     body,

@@ -58,6 +58,14 @@ export class Budget {
     const count = this.validateQueries(input);
     this.charge('queries', count);
   }
+  submitEmbedding(inputs: number, prefix: string[]) {
+    checkDeadline();
+    requireLimit(inputs <= this.remaining('embeddingInputs'));
+    const queries = this.validateQueries(prefix);
+    this.parent?.submitEmbedding(inputs, prefix);
+    this.used.queries += queries;
+    this.used.embeddingInputs += inputs;
+  }
   validateQueries(input?: string | string[]) {
     const list = Array.isArray(input) ? input : input === undefined ? [] : [input];
     requireLimit(
