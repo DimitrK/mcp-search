@@ -1,22 +1,131 @@
 import { textBytes } from './textBytes';
-import { capabilityState } from '../security/capabilities';
+import { canExtractInline } from './inlineExtraction';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
-import { extractContent } from './htmlContentExtractor';
-import { renderSpa, convertRendered, getVisibleHtmlTextLength } from './extractors/spaExtractor';
 import { extractMetadata } from './metadata';
 import { semanticChunker } from './chunker';
 import {
   type PageToken,
+  withCall,
   checkDeadline,
   onCancel,
   requireLimit,
   scope,
   track,
 } from '../security/budget';
-import { ControlError, BrowserFailureError } from '../errors';
-import { ExtractionError } from '../../mcp/errors';
-import type { ExtractionResult } from './types/extraction';
+import { extractWithReadability } from './extractors/readabilityExtractor';
+import { extractWithCheerio } from './extractors/cheerioExtractor';
+import {
+  renderSpa,
+  convertRendered,
+  extractWithSpa,
+  getVisibleHtmlTextLength,
+  SPA_EXTRACTION_OPTIONS,
+} from './extractors/spaExtractor';
+import { extractWithRaw } from './extractors/rawExtractor';
+import type { ExtractionResult, ExtractorOptions } from './types/extraction';
+import { createChildLogger, generateCorrelationId, withTiming } from '../../utils/logger';
+import { BrowserFailureError, ControlError } from '../errors';
+import { TimeoutError, ExtractionError } from '../../mcp/errors';
+
+export const JS_HEAVY_HOSTS = [
+  'reddit.com',
+  'old.reddit.com',
+  'x.com',
+  'twitter.com',
+  'facebook.com',
+  'instagram.com',
+  'linkedin.com',
+  'tiktok.com',
+  'medium.com',
+] as const;
+
+function isJsHeavyHost(url: string): boolean {
+  try {
+    const hostname = new URL(url).hostname.toLowerCase();
+    return JS_HEAVY_HOSTS.some(host => hostname === host || hostname.endsWith(`.${host}`));
+  } catch {
+    return false;
+  }
+}
+
+async function runExtractors(
+  html: string,
+  url: string,
+  options?: { correlationId?: string; render?: () => Promise<ExtractionResult> }
+): Promise<ExtractionResult> {
+  const correlationId = options?.correlationId || generateCorrelationId();
+  const logger = createChildLogger(correlationId);
+  const extractorOptions: ExtractorOptions = { url, correlationId };
+
+  return withTiming(logger, 'content_extraction', async () => {
+    const visibleTextLength = isJsHeavyHost(url) ? getVisibleHtmlTextLength(html) : undefined;
+    if (
+      visibleTextLength !== undefined &&
+      visibleTextLength < SPA_EXTRACTION_OPTIONS.shellTextThreshold
+    ) {
+      logger.info(
+        {
+          event: 'static_extraction_skipped',
+          url,
+          visibleTextLength,
+          threshold: SPA_EXTRACTION_OPTIONS.shellTextThreshold,
+        },
+        'Skipping readability and cheerio for thin HTML from JavaScript-heavy host'
+      );
+    } else {
+      try {
+        const readability = await extractWithReadability(html, extractorOptions);
+        if (readability?.textContent.trim()) return readability;
+      } catch (cause) {
+        logger.warn({ cause }, 'Readability extraction failed');
+      }
+
+      try {
+        const cheerio = await extractWithCheerio(html, extractorOptions);
+        if (cheerio.textContent.trim().length > 100) {
+          return {
+            ...cheerio,
+            note: 'Content extracted using fallback method due to insufficient structured content',
+          };
+        }
+      } catch (cause) {
+        logger.warn({ cause }, 'Cheerio extraction failed');
+      }
+    }
+
+    let browserError: unknown;
+    try {
+      const spa = await (options?.render?.() ?? extractWithSpa(html, extractorOptions));
+      if (spa.textContent.trim()) {
+        return {
+          ...spa,
+          note: 'Content extracted using browser rendering for JavaScript-heavy page',
+        };
+      }
+    } catch (cause) {
+      if (cause instanceof ControlError && cause.reason === 'limit_exceeded') throw cause;
+      browserError = cause;
+      logger.warn({ cause }, 'Browser extraction failed');
+    }
+
+    try {
+      const raw = await extractWithRaw(html, extractorOptions);
+      if (raw.textContent.trim()) return raw;
+    } catch (cause) {
+      logger.warn({ cause }, 'Raw extraction failed');
+    }
+
+    if (
+      browserError instanceof BrowserFailureError ||
+      browserError instanceof TimeoutError ||
+      browserError instanceof ExtractionError
+    ) {
+      throw browserError;
+    }
+    throw new ExtractionError('No usable page text', url);
+  });
+}
 
 interface Job {
   html: string;
@@ -29,7 +138,7 @@ interface Job {
 
 async function processPage(job: Job, render: () => Promise<ExtractionResult>) {
   const { html, url, maxChunks, maxTokens, maxText } = job;
-  const extraction = await extractContent(html, url, { render });
+  const extraction = await runExtractors(html, url, { render });
   let bytes = textBytes(extraction);
   requireLimit(bytes <= maxText);
   const metadata = extractMetadata(extraction.renderedHtml ?? html, { url, extraction });
@@ -46,7 +155,7 @@ async function processPage(job: Job, render: () => Promise<ExtractionResult>) {
 }
 
 type Processed = Awaited<ReturnType<typeof processPage>>;
-type SpaJob = { html: string; url: string; spa: true };
+type ExtractionJob = { html: string; url: string; spa: boolean };
 type Reply =
   | { kind: 'render'; visible: number }
   | { kind: 'limit' | 'failed' }
@@ -56,9 +165,9 @@ type Reply =
 // Use a disposable worker for large or structurally dense inputs. It has no
 // endpoint credentials, shared page state or browser authority.
 async function isolated(job: Job, token?: PageToken): Promise<Processed>;
-async function isolated(job: SpaJob, token?: PageToken): Promise<ExtractionResult>;
+async function isolated(job: ExtractionJob, token?: PageToken): Promise<ExtractionResult>;
 async function isolated(
-  job: Job | SpaJob,
+  job: Job | ExtractionJob,
   token?: PageToken
 ): Promise<Processed | ExtractionResult> {
   const { signal } = scope();
@@ -92,7 +201,7 @@ async function isolated(
               result => worker.postMessage(result),
               error => {
                 if (
-                  'spa' in job ||
+                  ('spa' in job && job.spa) ||
                   (error instanceof ControlError && error.reason === 'limit_exceeded')
                 )
                   reject(error);
@@ -126,10 +235,32 @@ if (parentPort && workerData?.type === 'process_page') {
       });
       port.postMessage({ kind: 'render', visible: getVisibleHtmlTextLength(workerData.job.html) });
     });
-  (workerData.job.spa ? render() : processPage(workerData.job, render)).then(
+  const { job } = workerData;
+  const task =
+    'spa' in job
+      ? job.spa
+        ? render()
+        : runExtractors(job.html, job.url, { render })
+      : processPage(job, render);
+  task.then(
     value => port.postMessage({ kind: 'result', value }),
     error => port.postMessage({ kind: error instanceof ControlError ? 'limit' : 'failed' })
   );
+}
+
+export function extractContent(
+  html: string,
+  url: string,
+  options?: { correlationId?: string }
+): Promise<ExtractionResult> {
+  return withCall(async () => {
+    requireLimit(Buffer.byteLength(html) <= scope().budget.limits.decodedBytes);
+    const result = canExtractInline(html)
+      ? await runExtractors(html, url, { correlationId: options?.correlationId })
+      : await isolated({ html, url, spa: false });
+    scope().budget.charge('textBytes', textBytes(result));
+    return result;
+  });
 }
 
 export async function prepareSpa(html: string, url: string, token?: PageToken) {
@@ -156,13 +287,7 @@ export async function preparePage(
     maxChunks: budget.remaining('chunks'),
     maxText: budget.remaining('textBytes'),
   };
-  // Only tiny fragments with ample slack can amortize parser startup inline.
-  // Browser output has independent size and complexity, so always isolate it.
-  const inline =
-    Buffer.byteLength(html) <= 256 &&
-    (html.match(/</g)?.length ?? 0) <= 8 &&
-    scope().end - performance.now() > 250 &&
-    !capabilityState().capabilities.browserExtraction;
+  const inline = canExtractInline(html);
   requireLimit(job.maxText > 0 && (find || job.maxChunks > 0));
   const result = await (
     inline

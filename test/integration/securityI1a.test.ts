@@ -33,6 +33,7 @@ import type { BrowserContext, Route } from 'playwright';
 import { chromium } from 'playwright';
 import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
 import { Worker } from 'node:worker_threads';
+import { extractContent } from '../../src/core/content/htmlContentExtractor';
 import { preparePage } from '../../src/core/content/pageProcessor';
 import { WorkerDuckDbPool } from '../../src/core/vector/store/workerPool';
 import { DuckDbPool } from '../../src/core/vector/store/pool';
@@ -567,6 +568,31 @@ test('embedding retries and successive batches cannot exceed the input ceiling',
     expect(scope().budget.used.embeddingInputs).toBe(2);
   });
   expect(hits).toBe(1);
+});
+
+test('nine delimiters alone force isolation for a tiny page with ample time', async () => {
+  const stop = jest.spyOn(Worker.prototype, 'terminate');
+  const run = (n: number) =>
+    withCall(() => preparePage('<br>'.repeat(n) + 'needle', 'https://example.test/', true, 512));
+  expect((await run(8)).extraction.textContent).toContain('needle');
+  expect(stop).not.toHaveBeenCalled();
+  expect((await run(9)).extraction.textContent).toContain('needle');
+  expect(stop.mock.contexts.map(w => w.threadId)).toEqual([-1]);
+});
+test('direct extraction isolates 257 plain bytes even with ample time', async () => {
+  const stop = jest.spyOn(Worker.prototype, 'terminate');
+  const result = await extractContent('a'.repeat(257), 'https://example.test/');
+  expect(result.textContent).toContain('aaa');
+  expect(stop.mock.contexts.map(w => w.threadId)).toEqual([-1]);
+});
+test('direct extraction with little time isolates even a tiny fragment', async () => {
+  const stop = jest.spyOn(Worker.prototype, 'terminate');
+  await expect(
+    withCall(() => extractContent('needle '.repeat(22), 'https://example.test/'), undefined, {
+      callMs: 30,
+    })
+  ).rejects.toThrow(TimeoutError);
+  expect(stop.mock.contexts.map(w => w.threadId)).toEqual([-1]);
 });
 
 test('a rejected sibling waits for DOM termination', async () => {
@@ -1436,7 +1462,7 @@ test('a boolean cannot join two HTTP acquisitions to one page', async () => {
     () =>
       withPage(async () => {
         await Promise.allSettled([acquire('/first'), acquire('/second')]);
-        expect(hits.length).toBeLessThanOrEqual(1);
+        expect(hits).toEqual([]);
       }),
     undefined,
     { pages: 1 }
