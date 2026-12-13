@@ -687,3 +687,108 @@ test('one-token admission steps preserve winners and wire in both orders', async
       )
     );
 }, 120000);
+
+describe('I1b closure', () => {
+  test('#33 an impossible second query cannot reserve the first query’s reference budget', async () => {
+    const limits = { sourceTokens: 10, evidenceTokens: 14, resultTokens: 1000 };
+    const a = link('a', 24, [ref('a')]);
+    const ids: string[] = [];
+    for (const n of [879, 880]) {
+      const pair = await orders([[a], [link('z', n, [ref('z', 0.97)])]], limits);
+      for (const r of pair) {
+        expect(items(r, 1)).toEqual([]);
+        ids.push(winners(r));
+      }
+    }
+    expect(ids).toEqual(['a/', 'a/', 'a/', 'a/']);
+  });
+
+  test('#34 an unreturned URL cannot consume an intervening provider’s text budget', async () => {
+    const limits = { sourceTokens: 307, evidenceTokens: 307 };
+    const b = link('b', 1195, [ref('b', 0.99)], 0.995);
+    const c = link('c', 24, [], 0.994);
+    for (const n of [1195, 1223]) {
+      const a = link('a', n, [ref('a', 0.98)], 0.995);
+      const pair = await orders([[a, b, c]], limits);
+      for (const r of pair) {
+        expect(winners(r)).toBe('b');
+        expect(items(r).map(i => i.link)).not.toContain(a.raw.link);
+        expect(items(r).find(i => i.link === c.raw.link)).toMatchObject({
+          title: 'T',
+          snippet: 'S',
+        });
+      }
+    }
+  });
+
+  test('#35 a four-byte reference opening survives when only that scalar fits', async () => {
+    const seen: string[] = [];
+    for (const text of ['🍏ab', '🍏abc', '🍏abcd']) {
+      const result = await searchFixture([[link('a', 24, [ref('a', 0.99, text)])]], {
+        sourceTokens: 7,
+        evidenceTokens: 7,
+      });
+      seen.push(items(result)[0].inPageMatchingReferences?.relevantChunks[0].text ?? '');
+    }
+    expect(seen).toEqual(['🍏', '🍏', '🍏']);
+  });
+
+  test('#36 the preference stops before a scalar that crosses 400 bytes', async () => {
+    const a = link('a', 24, [], 0.99);
+    const b = link('b', 24, [], 0.98);
+    a.raw.title = b.raw.title = '';
+    a.raw.snippet = 's'.repeat(500);
+    b.raw.snippet = 'q'.repeat(399) + '🍏';
+    for (const r of await orders([[a], [b]], { evidenceTokens: 213 }, { enrich: false })) {
+      expect([0, 1].map(q => Buffer.byteLength(items(r, q)[0].snippet))).toEqual([404, 399]);
+    }
+  });
+
+  test('#37 batching preserves the score tie-break at equal consumed bytes', async () => {
+    const a = link('a', 26, [], 0.99);
+    const b = link('b', 26, [], 0.98);
+    b.raw.title = 'xxxxxx';
+    b.raw.snippet = '';
+    const limits = { sourceTokens: 10, evidenceTokens: 15 };
+    for (const split of [true, false]) {
+      a.raw.title = split ? 'xx' : 'xx🍏';
+      a.raw.snippet = split ? '🍏' : '';
+      for (const r of await orders([[a], [b]], limits, { enrich: false })) {
+        const texts = [0, 1].map(q => items(r, q)[0]).map(i => i.title + i.snippet);
+        expect(texts).toEqual(['xx🍏', 'xx']);
+      }
+    }
+  });
+
+  test('#38 a suppressed display label cannot change evidence or conditions', async () => {
+    const results: string[] = [];
+    for (const displayLink of ['a', 'z']) {
+      const first = link('a', 24, [], 0.99);
+      first.raw.snippet = 'S'.repeat(3000);
+      first.raw.displayLink = displayLink;
+      const duplicate = { ...first, raw: { ...first.raw, displayLink: 'm' } };
+      const r = await searchFixture([[first, link('b', 24, []), link('c', 24, []), duplicate]], {
+        resultTokens: 1000,
+      });
+      expect(items(r)[0].displayLink).toBeUndefined();
+      results.push(
+        JSON.stringify([items(r)[0].snippet.length, r.structuredContent.delivery.conditions])
+      );
+    }
+    expect(results[0]).toBe(results[1]);
+  });
+
+  test('#39 equal reference IDs and text keep a stable heading under reversal', async () => {
+    const paths: (string[] | undefined)[] = [];
+    for (const headings of [
+      ['zz', 'aa'],
+      ['aa', 'zz'],
+    ]) {
+      const refs = headings.map(h => ({ ...ref('a', 0.99, 'hit'), sectionPath: [h] }));
+      const r = await searchFixture([[link('a', 26, refs)]], { evidenceTokens: 9 });
+      const chunks = items(r)[0].inPageMatchingReferences!.relevantChunks;
+      paths.push(chunks.find(c => c.sectionPath)?.sectionPath);
+    }
+    expect(paths).toEqual([['aa'], ['aa']]);
+  });
+});

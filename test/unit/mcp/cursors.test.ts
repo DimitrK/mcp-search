@@ -1,4 +1,5 @@
 import '../../fixtures/publicDeployment';
+import { readPage } from '../../../src/mcp/results/pages';
 import { withCall, scope } from '../../../src/core/security/budget';
 import { clearEnvironmentCache } from '../../../src/config/environment';
 import {
@@ -188,3 +189,19 @@ test('purge releases the full handle quota immediately', () =>
     expect(issue(state, pos, 'A')).toBeUndefined();
     expect(issue(fresh, pos, 'A')).toBeDefined();
   }));
+
+test('I1b closure #35 an affordable first scalar makes progress and yields a cursor', () =>
+  withCall(
+    async () => {
+      const fixture = structuredClone(state);
+      fixture.payload.queries[0].results[0].text = '🍏abc';
+      const out = readPage(fixture, 'A');
+      const body = JSON.parse(out.content[0].text);
+      expect(body).toEqual(out.structuredContent);
+      expect(body.delivery.outcome).toBe('truncated');
+      expect(body.payload.queries[0].results).toMatchObject([{ text: '🍏' }]);
+      expect(resume(body.delivery.cursor, 'A').position).toEqual([{ index: 0, offset: 2 }]);
+    },
+    undefined,
+    { evidenceTokens: 1 }
+  ));
