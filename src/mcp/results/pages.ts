@@ -17,7 +17,7 @@ export function findPage(payload: FindPayload) {
   // Overlapping literal matches can merge into a single multi-megabyte
   // range. Do not materialize two serialized copies of an oversized window.
   const sourceBytes = effectiveLimits().sourceTokens * 4;
-  const large = (s: string) => s.length > sourceBytes;
+  const large = (s: string) => Buffer.byteLength(s) > sourceBytes;
   const oversized = (m: FindPayload['matches'][number]) =>
     large(m.text) || large(m.context) || m.sectionPath.some(large);
   if (!(payload.title && large(payload.title)) && !payload.matches.some(oversized)) {
@@ -55,7 +55,7 @@ export function readPage(
   previous?: string
 ) {
   const { payload: original, retrieval } = state;
-  const positions = position ?? original.queries.map(() => ({ index: 0, offset: 0 }));
+  const positions = original.queries.map((_, i) => ({ index: 0, offset: 0, ...position?.[i] }));
   const payload: ReadPayload = {
     ...original,
     queries: original.queries.map((q, i) => {
@@ -74,7 +74,7 @@ export function readPage(
   // Avoid serializing a large document just to discover that it cannot fit.
   const sourceBytes = effectiveLimits().sourceTokens * 4;
   const small = payload.queries.every(
-    q => q.results.length <= 40 && q.results.every(c => c.text.length <= sourceBytes)
+    q => q.results.length <= 40 && q.results.every(c => Buffer.byteLength(c.text) <= sourceBytes)
   );
   if (small) {
     const full = tryPublish(plan);
@@ -103,13 +103,11 @@ export function readPage(
   // Optional title and headings cannot prevent forward progress.
   payload.title = null;
   const lengths = allocate(plan, groups);
-  let progress = false,
-    more = false;
+  let more = false;
   for (const [i, group] of groups.entries()) {
     const pos = positions[i];
     for (const offer of group) {
       const n = lengths.get(offer) ?? 0;
-      if (n) progress = true;
       if (n < offer.text.length) {
         pos.offset += n;
         more = true;
@@ -119,6 +117,15 @@ export function readPage(
       pos.offset = 0;
     }
   }
+  // Positions are string indices for replay, never byte budgets. Only
+  // advertise a cursor if actual returned text advanced a query.
+  const progress = positions.some(({ index, offset }, i) => {
+    const start = position?.[i] ?? { index: 0, offset: 0 };
+    return (
+      payload.queries[i].results.some(c => c.text) &&
+      (index > start.index || (index === start.index && offset > start.offset))
+    );
+  });
   if (more && progress && plan.cursor) {
     // Probe the next page's smallest complete code point before advertising
     // continuation. A very large mandatory query can exhaust all capacity.

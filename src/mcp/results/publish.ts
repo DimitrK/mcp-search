@@ -24,7 +24,7 @@ export function isPublished(value: Published) {
   return issued.has(value);
 }
 
-export function evidence(payload: Payload | null) {
+export function evidence(payload: Payload | null, bySource = new Map<string, number>()) {
   if (payload && 'matches' in payload) {
     // All literal windows belong to the same verified page.
     let bytes = payload.title ? Buffer.byteLength(payload.title) : 0;
@@ -35,7 +35,6 @@ export function evidence(payload: Payload | null) {
     const peak = tokens(bytes);
     return { tokens: peak, peak };
   }
-  const bySource = new Map<string, number>();
   const add = (id: string, ...strings: (string | null | undefined)[]) => {
     let bytes = bySource.get(id) ?? 0;
     for (const s of strings) if (s) bytes += Buffer.byteLength(s);
@@ -199,13 +198,15 @@ function assemble(plan: Plan, final: boolean, image?: Image) {
     (image ? 1 + jsonBytes(image) : 0) +
     (body.error ? ',"isError":true'.length : 0);
   const textBytes = total - (image?.data.length ?? 0);
-  const cost = evidence(body.payload);
+  const bySource = new Map<string, number>();
+  const cost = evidence(body.payload, bySource);
   return {
     output,
     bytes,
     total,
     textBytes,
     cost,
+    bySource,
     ok: withinLimits(bytes, textBytes, total, cost.tokens, cost.peak),
   };
 }
@@ -213,11 +214,27 @@ export function fits(plan: Plan) {
   return assemble(plan, false).ok;
 }
 
-export function remainingTextBytes(plan: Plan) {
+// Once a text field is open each scalar adds only its escaped wire bytes
+// and the change in rounded evidence tokens for its shared source.
+export function textCapacity(plan: Plan) {
+  const { ok, textBytes, cost, bySource } = assemble(plan, false);
+  if (!ok) return;
   const limits = effectiveLimits();
-  return (
-    Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - assemble(plan, false).textBytes
-  );
+  let wire = Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - textBytes;
+  let pool = limits.evidenceTokens - cost.tokens;
+  return {
+    take(id: string, scalar: string, bytes: number) {
+      const previous = bySource.get(id) ?? 0;
+      const total = previous + bytes;
+      const charge = tokens(total) - tokens(previous);
+      const escaped = bothCopies(JSON.stringify(scalar).slice(1, -1));
+      if (total > limits.sourceTokens * 4 || charge > pool || escaped > wire) return false;
+      wire -= escaped;
+      pool -= charge;
+      bySource.set(id, total);
+      return true;
+    },
+  };
 }
 
 export function publish(plan: Plan, jpeg?: string): Published {

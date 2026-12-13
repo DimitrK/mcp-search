@@ -1,7 +1,7 @@
 import { allocateFields, type Offer } from './allocation';
 import type { Item, SearchPayload, Source } from './contract';
 import { eligible, type Plan } from './envelope';
-import { bothCopies, fits, remainingTextBytes } from './publish';
+import { fits } from './publish';
 
 export interface SearchLink {
   source: Source;
@@ -15,7 +15,7 @@ type Field = 'title' | 'snippet' | Reference;
 type Selection = Map<SearchLink, Map<Field, string>>;
 type Ranked = { score?: number; id?: string; text?: string; sectionPath?: string[] };
 type Candidate = Offer & Ranked & { link: SearchLink; field: Field };
-type Heading = { chunk: Reference; path: string[]; link: SearchLink };
+type Heading = { chunk: Reference; original: Reference; link: SearchLink };
 
 function compare(a: string, b: string) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -26,7 +26,7 @@ function rank(a: Ranked, b: Ranked, queryOrder = 0) {
   if (a.id === undefined || b.id === undefined)
     return Number(a.id === undefined) - Number(b.id === undefined);
   return (
-    a.id.length - b.id.length ||
+    Buffer.byteLength(a.id) - Buffer.byteLength(b.id) ||
     compare(a.id, b.id) ||
     compare(a.text ?? '', b.text ?? '') ||
     compare(JSON.stringify(a.sectionPath ?? []), JSON.stringify(b.sectionPath ?? []))
@@ -58,7 +58,7 @@ function project(base: SearchPlan, selection: Selection, headings?: Heading[]) {
         const { sectionPath, ...rest } = reference;
         const chunk = { ...rest, text };
         relevantChunks.push(chunk);
-        if (sectionPath) headings?.push({ chunk, path: sectionPath, link });
+        if (sectionPath) headings?.push({ chunk, original: reference, link });
       }
       if (relevantChunks.length) item.inPageMatchingReferences = { ...refs, relevantChunks };
     }
@@ -74,35 +74,6 @@ function project(base: SearchPlan, selection: Selection, headings?: Heading[]) {
   return { plan, items };
 }
 
-// Identical provider text in one query has no intrinsic URL tie-breaker.
-// Bind each admitted copy to a matching reference first, then to the
-// canonical URL. Every projection pays for the actual resulting links.
-function bindProviders(selection: Selection) {
-  const result = new Map(selection);
-  for (const [link, fields] of selection) {
-    if (!fields.size || fields.has('title') || fields.has('snippet')) continue;
-    const first = fields.keys().next().value;
-    if (!first || typeof first === 'string' || (first.score ?? 0.5) >= (link.item.score ?? 0.5))
-      continue;
-    const { item, group } = link;
-    for (const [same, copy] of result) {
-      if (
-        same.group !== group ||
-        same.item.score !== item.score ||
-        same.item.title !== item.title ||
-        same.item.snippet !== item.snippet ||
-        !copy.size ||
-        [...copy.keys()].some(field => typeof field !== 'string')
-      )
-        continue;
-      result.delete(same);
-      result.set(link, new Map([...copy, ...fields]));
-      break;
-    }
-  }
-  return result;
-}
-
 function linkContent({ item }: SearchLink) {
   const { inPageMatchingReferences: refs, ...fields } = item;
   // Duplicate URLs can carry different retrieval metadata or chunks. The
@@ -110,7 +81,7 @@ function linkContent({ item }: SearchLink) {
   return JSON.stringify([
     fields,
     refs?.lastCrawled,
-    refs?.relevantChunks.map(c => JSON.stringify([c.id, c.text, c.score, c.sectionPath])).sort(),
+    refs?.relevantChunks.map(c => JSON.stringify([c.id, c.text, c.score])).sort(),
   ]);
 }
 
@@ -120,7 +91,6 @@ function byLink(a: SearchLink, b: SearchLink) {
     compare(a.item.title, b.item.title) ||
     compare(a.item.snippet, b.item.snippet) ||
     rank(a.item, b.item) ||
-    compare(JSON.stringify(a.display), JSON.stringify(b.display)) ||
     compare(linkContent(a), linkContent(b))
   );
 }
@@ -129,7 +99,33 @@ function canonicalOrder(a: Candidate, b: Candidate) {
   return rank(a, b, a.link.group - b.link.group) || byLink(a.link, b.link);
 }
 
+// A provider tie has no distinct text to rank until a reference opens.
+// Keep the title and snippet on that reference's own URL. If none opens,
+// the standalone fields follow the last reference in the tie.
+function tiedProviders(links: SearchLink[]) {
+  const ties = new Map<string, SearchLink[]>();
+  for (const link of links) {
+    const { item, group } = link;
+    const top = item.inPageMatchingReferences?.relevantChunks[0];
+    if (!top || (item.score ?? 0.5) <= (top.score ?? 0.5)) continue;
+    const key = JSON.stringify([group, item.score, item.title, item.snippet]);
+    const copies = ties.get(key) ?? [];
+    copies.push(link);
+    ties.set(key, copies);
+  }
+  const fallback = new Map<SearchLink, number>();
+  for (const copies of ties.values()) {
+    if (copies.length < 2) continue;
+    const last = Math.min(
+      ...copies.map(l => l.item.inPageMatchingReferences!.relevantChunks.at(-1)!.score ?? 0.5)
+    );
+    for (const link of copies) fallback.set(link, last);
+  }
+  return fallback;
+}
+
 function offersFor(links: SearchLink[], selected: Selection): Candidate[] {
+  const fallback = tiedProviders(links);
   return links.flatMap(link => {
     const { item } = link;
     const fields: Field[] = [
@@ -139,50 +135,47 @@ function offersFor(links: SearchLink[], selected: Selection): Candidate[] {
     ];
     return fields.map((field): Candidate => {
       const provider = typeof field === 'string';
+      const leading = !provider && fallback.has(link);
+      let openedLink = false;
       return {
         link,
         field,
         sourceId: item.sourceId,
         text: provider ? item[field] : field.text,
-        score: (provider ? item.score : field.score) ?? 0.5,
+        score: (provider ? fallback.get(link) ?? item.score : field.score) ?? 0.5,
         id: provider ? undefined : field.id,
-        sectionPath: provider ? undefined : field.sectionPath,
+        get precedingBytes() {
+          return leading && !selected.has(link)
+            ? Buffer.byteLength(item.title) + Buffer.byteLength(item.snippet)
+            : 0;
+        },
+        get skip() {
+          const fields = selected.get(link);
+          return (
+            !!fields?.has(field) ||
+            (field === 'snippet' && !!item.title && fields?.get('title') !== item.title)
+          );
+        },
         set(value: string) {
           if (value) {
-            if (!selected.has(link)) selected.set(link, new Map());
+            if (!selected.has(link)) {
+              const fields = new Map<Field, string>();
+              openedLink = true;
+              if (leading) {
+                fields.set('title', item.title);
+                fields.set('snippet', item.snippet);
+              }
+              selected.set(link, fields);
+            }
             selected.get(link)!.set(field, value);
           } else {
-            const fields = selected.get(link);
-            fields?.delete(field);
-            if (!fields?.size) selected.delete(link);
+            if (openedLink) selected.delete(link);
+            else selected.get(link)?.delete(field);
           }
         },
       };
     });
   });
-}
-
-// Only the variable reference containers compete for this wire allowance.
-// The minimum item shape and any source common to every field in a query
-// are structural costs. No URL, prefix or source tokens are assigned here.
-function referenceAllowance(base: SearchPlan, groups: Candidate[][]) {
-  const active = groups.filter(group => group.length);
-  if (active.length < 2) return Infinity;
-  const sources = new Set(base.sources);
-  let bytes = 0;
-  for (const group of active) {
-    const choices = new Set(group.map(o => o.link));
-    const common = group[0].link.source;
-    if (group.every(o => o.link.source === common)) sources.add(common);
-    let minimum = Infinity;
-    for (const { item } of choices) {
-      const { inPageMatchingReferences: _refs, ...rest } = item;
-      minimum = Math.min(minimum, bothCopies(JSON.stringify({ ...rest, title: '', snippet: '' })));
-    }
-    bytes += minimum;
-  }
-  const available = remainingTextBytes({ ...base, sources: [...sources] }) - bytes;
-  return available > 0 ? available : Infinity;
 }
 
 export function selectSearch(
@@ -191,26 +184,15 @@ export function selectSearch(
   { omitted, minimal }: { omitted: boolean; minimal?: boolean }
 ) {
   const links = candidates.filter(l => eligible(l.source));
-  const admitted: Selection = new Map();
-  // Equal provider copies are indistinguishable. Generate title before
-  // snippet for each copy, preserving multiplicity even for identical URLs.
-  const ranked = offersFor(links, admitted).sort(canonicalOrder);
+  const selected: Selection = new Map();
+  for (const { item } of links) item.inPageMatchingReferences?.relevantChunks.sort(rank);
+  // Stable sorting keeps each provider’s title before its snippet.
+  const ranked = offersFor(links, selected).sort(canonicalOrder);
   const groups = base.payload.queries.map(() => [] as Candidate[]);
   for (const candidate of ranked) {
     if (candidate.text) groups[candidate.link.group].push(candidate);
   }
-  const allowance = referenceAllowance(base, groups);
-  const lengths = allocateFields(groups, () => {
-    const { plan, items } = project(base, bindProviders(admitted));
-    if (!fits(plan)) return false;
-    if (allowance === Infinity) return true;
-    let used = 0;
-    for (const { inPageMatchingReferences: refs } of items.values()) {
-      if (refs) used += bothCopies(',"inPageMatchingReferences":' + JSON.stringify(refs));
-    }
-    return used <= allowance;
-  });
-  const selected = bindProviders(admitted);
+  allocateFields(groups, () => project(base, selected).plan);
   // Only after filling evidence may an empty item report a URL, miss or error.
   for (const { link, field } of ranked) {
     if (field !== 'title' || selected.has(link)) continue;
@@ -222,35 +204,40 @@ export function selectSearch(
   }
   const headings: Heading[] = [];
   const { plan, items } = project(base, selected, headings);
-  const best = new Map<SearchLink, Ranked>();
-  for (const [link, item] of items) {
-    const chunks = item.inPageMatchingReferences?.relevantChunks ?? [];
-    const winner = chunks.reduce<Reference | undefined>(
-      (top, c) => (!top || rank(c, top) < 0 ? c : top),
-      undefined
-    );
-    best.set(link, winner ?? item);
-    chunks.sort(rank);
-  }
   headings.sort(
-    (a, b) => rank(a.chunk, b.chunk, a.link.group - b.link.group) || byLink(a.link, b.link)
+    (a, b) => rank(a.original, b.original, a.link.group - b.link.group) || byLink(a.link, b.link)
   );
-  for (const { chunk, path } of headings) {
-    chunk.sectionPath = path;
+  for (const { chunk, original } of headings) {
+    chunk.sectionPath = original.sectionPath;
     if (!fits(plan)) {
       delete chunk.sectionPath;
       omitted = true;
     }
   }
-  const withheld = ranked.filter(o => (lengths.get(o) ?? 0) < o.text.length);
-  plan.truncated = omitted || withheld.length > 0;
+  const withheld = ranked.some(o => o.text && selected.get(o.link)?.get(o.field) !== o.text);
+  plan.truncated = omitted || withheld;
   if (!minimal) {
+    const best = (link: SearchLink) =>
+      link.item.inPageMatchingReferences?.relevantChunks.find(c => selected.get(link)?.has(c)) ??
+      link.item;
     const optional = [...items.keys()].sort(
-      (a, b) => rank(best.get(a)!, best.get(b)!, a.group - b.group) || byLink(a, b)
+      (a, b) => rank(best(a), best(b), a.group - b.group) || byLink(a, b)
     );
+    // Only now are labels observable. Identical evidence copies have a
+    // canonical display order, even if only one copy made it onto the wire.
+    const labels = new Map<string, SearchLink['display'][]>();
+    const key = (l: SearchLink) => JSON.stringify([l.group, linkContent(l)]);
+    for (const l of links) {
+      const id = key(l);
+      const copies = labels.get(id) ?? [];
+      copies.push(l.display);
+      labels.set(id, copies);
+    }
+    for (const copies of labels.values())
+      copies.sort((a, b) => compare(JSON.stringify(a), JSON.stringify(b)));
     for (const link of optional) {
       const item = items.get(link)!;
-      Object.assign(item, link.display);
+      Object.assign(item, labels.get(key(link))!.shift());
       if (!fits(plan)) {
         delete item.displayLink;
         delete item.formattedUrl;
