@@ -205,3 +205,52 @@ test('I1b closure #35 an affordable first scalar makes progress and yields a cur
     undefined,
     { evidenceTokens: 1 }
   ));
+
+describe('I1b generated pages', () => {
+  test.each(
+    ['x', 'π', '界', '🍏'].flatMap(s =>
+      [1, 2, 3, 4, 5, 6].flatMap(n => [0, 4].map(offset => [s, n, offset] as const))
+    )
+  )('#35 %s before %i extra bytes from offset %i', async (s, n, offset) => {
+    const fixture = structuredClone(state);
+    const prefix = 'x'.repeat(4 - Buffer.byteLength(s)) + s;
+    const text = 'p'.repeat(offset) + prefix + 'z'.repeat(n);
+    fixture.payload.queries[0].results[0].text = text;
+    let position = [{ index: 0, offset }];
+    let cursor: string | undefined;
+    let seen = text.slice(0, offset);
+    while (seen !== text) {
+      const previous = seen.length;
+      await withCall(
+        async () => {
+          const out = readPage(fixture, 'A', position, cursor);
+          const body = JSON.parse(out.content[0].text);
+          expect(body).toEqual(out.structuredContent);
+          const returned = body.payload.queries[0].results[0]?.text;
+          expect(returned).toBe(previous === offset ? prefix : text.slice(previous, previous + 4));
+          seen += returned;
+          cursor = body.delivery.cursor;
+          if (seen === text) expect(cursor).toBeUndefined();
+          else {
+            expect(cursor).toBeDefined();
+            position = resume(cursor!, 'A').position;
+            expect(position[0].offset).toBeGreaterThan(previous);
+            expect(position).toEqual([{ index: 0, offset: seen.length }]);
+          }
+        },
+        undefined,
+        { evidenceTokens: 1 }
+      );
+    }
+  });
+
+  test.each([0, 2])('#35 no text cannot issue a stationary cursor at %i', offset =>
+    withCall(async () => {
+      const fixture = structuredClone(state);
+      fixture.payload.queries[0].results[0].id = 'a'.repeat(5000);
+      const out = readPage(fixture, 'A', [{ index: 0, offset }]);
+      expect(out.structuredContent.payload).toMatchObject({ queries: [{ results: [] }] });
+      expect(out.structuredContent.delivery.cursor).toBeUndefined();
+    })
+  );
+});

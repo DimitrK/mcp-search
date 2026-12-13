@@ -792,3 +792,160 @@ describe('I1b closure', () => {
     expect(paths).toEqual([['aa'], ['aa']]);
   });
 });
+
+const scalars = ['x', 'π', '界', '🍏'];
+
+describe('I1b generated', () => {
+  test.each(Array.from({ length: 9 }, (_, i) => 875 + i))(
+    '#33 impossible URL of %i bytes',
+    async n => {
+      const pair = await orders([[link('a', 24, [ref('a')])], [link('z', n, [ref('z', 0.97)])]], {
+        sourceTokens: 10,
+        evidenceTokens: 14,
+        resultTokens: 1000,
+      });
+      expect(pair.map(winners)).toEqual(['a/', 'a/']);
+      for (const r of pair) expect(items(r, 1)).toEqual([]);
+    }
+  );
+
+  test.each(Array.from({ length: 8 }, (_, i) => 1195 + i * 4))(
+    '#34 provider text remains on its own URL with %i competing bytes',
+    async n => {
+      const a = link('a', n, [ref('a', 0.98)], 0.995);
+      const b = link('b', 1195, [ref('b')], 0.995);
+      const c = link('c', 24, [], 0.994);
+      const pair = await orders([[a, b, c]], { sourceTokens: 307, evidenceTokens: 307 });
+      for (const r of pair) {
+        expect(winners(r)).toBe('b');
+        expect(items(r).find(i => i.link === c.raw.link)).toMatchObject({
+          title: 'T',
+          snippet: 'S',
+        });
+      }
+    }
+  );
+
+  // Four-byte units put the URL, title, snippet, reference and path at
+  // consecutive known token boundaries. Sweep a token past the final field.
+  test.each(scalars.flatMap(s => Array.from({ length: 7 }, (_, i) => [s, 6 + i] as const)))(
+    'field boundaries with %s and %i tokens',
+    async (s, evidenceTokens) => {
+      const unit = s + 'x'.repeat(4 - Buffer.byteLength(s));
+      const chunk = { ...ref('a', 0.9, unit), sectionPath: [unit] };
+      const a = link('a', 24, [chunk], 1);
+      a.raw.title = a.raw.snippet = unit;
+      const r = await searchFixture([[a]], { evidenceTokens });
+      const [item] = items(r);
+      expect(item.title).toBe(evidenceTokens >= 7 ? unit : '');
+      expect(item.snippet).toBe(evidenceTokens >= 8 ? unit : '');
+      const match = item.inPageMatchingReferences?.relevantChunks[0];
+      expect(match?.text).toBe(evidenceTokens >= 9 ? unit : undefined);
+      expect(match?.sectionPath).toEqual(evidenceTokens >= 10 ? [unit] : undefined);
+      expect(r.structuredContent.delivery.outcome).toBe(
+        evidenceTokens < 10 ? 'truncated' : 'complete'
+      );
+    }
+  );
+
+  test.each(
+    ['title', 'snippet', 'reference'].flatMap(field =>
+      scalars.flatMap(s => [1, 2, 3, 4, 5, 6].map(n => [field, s, n] as const))
+    )
+  )('#35 %s opening %s before %i extra bytes', async (field, s, n) => {
+    const prefix = 'x'.repeat(4 - Buffer.byteLength(s)) + s;
+    const text = prefix + 'z'.repeat(n);
+    const a = link('a', 24, field === 'reference' ? [ref('a', 0.99, text)] : []);
+    a.raw.title = field === 'title' ? text : '';
+    a.raw.snippet = field === 'snippet' ? text : '';
+    const r = await searchFixture([[a]], { sourceTokens: 7, evidenceTokens: 7 });
+    const [item] = items(r);
+    expect(
+      item.title + item.snippet + (item.inPageMatchingReferences?.relevantChunks[0].text ?? '')
+    ).toBe(prefix);
+    expect(r.structuredContent.delivery.outcome).toBe('truncated');
+  });
+
+  test.each(
+    ['title', 'snippet', 'reference'].flatMap(field =>
+      scalars.flatMap(s => [1, 2, 3, 4].map(space => [field, s, space] as const))
+    )
+  )('#36 %s with %s and %i bytes before 400', async (field, s, space) => {
+    const lead = 'q'.repeat(400 - space);
+    const a = link('a', 24, [], 1);
+    const b = link('b', 24, field === 'reference' ? [ref('b', 0.98, lead + s)] : [], 0.97);
+    a.raw.title = '';
+    a.raw.snippet = 's'.repeat(500);
+    b.raw.title = field === 'title' ? lead + s : '';
+    b.raw.snippet = field === 'snippet' ? lead + s : '';
+    const expected = lead + (Buffer.byteLength(s) <= space ? s : '');
+    for (const r of await orders([[a], [b]], { evidenceTokens: 213 })) {
+      const [second] = items(r, 1);
+      expect(items(r)[0].snippet).toBe('s'.repeat(404));
+      expect(
+        second.title +
+          second.snippet +
+          (second.inPageMatchingReferences?.relevantChunks[0].text ?? '')
+      ).toBe(expected);
+    }
+  });
+
+  test.each(
+    scalars.flatMap(s =>
+      [1, 2, 3, 4].flatMap(n => [true, false].map(split => [s, n, split] as const))
+    )
+  )('#37 %s after %i bytes, split fields %s', async (s, n, split) => {
+    // Both URLs and prefixes end on token boundaries. One token remains.
+    const a = link('a', 28 - n, [], 0.99);
+    const b = link('b', 28 - n, [], 0.98);
+    const start = 'a'.repeat(n);
+    a.raw.title = split ? start : start + s;
+    a.raw.snippet = split ? s : '';
+    b.raw.title = 'b'.repeat(n + 4);
+    b.raw.snippet = '';
+    for (const r of await orders([[a], [b]], { evidenceTokens: 15 }, { enrich: false })) {
+      expect(items(r)[0].title + items(r)[0].snippet).toBe(start + s);
+      expect(items(r, 1)[0].title).toBe('b'.repeat(n));
+    }
+  });
+
+  test.each(
+    [0, 1, 2].flatMap(index =>
+      ['displayLink', 'formattedUrl'].flatMap(key =>
+        [999, 1000, 1001].map(limit => [index, key, limit] as const)
+      )
+    )
+  )('#38 enriched position %i, suppressed %s, %i tokens', async (index, key, resultTokens) => {
+    const first = link('a', 24, [], 0.99);
+    first.raw.snippet = 's'.repeat(3000);
+    const group = [link('b', 24, []), link('c', 24, [])];
+    group.splice(index, 0, first);
+    group.push({ ...first, raw: { ...first.raw, [key]: 'm' } });
+    const replies = [];
+    for (const label of ['a', 'z']) {
+      Object.assign(first.raw, { [key]: label });
+      const r = await searchFixture([group], { resultTokens });
+      expect(items(r)[0]).not.toHaveProperty(key);
+      replies.push(r);
+    }
+    expect(replies[0]).toEqual(replies[1]);
+  });
+
+  test.each(scalars.flatMap(s => [0, 1, 2].map(depth => [s, depth] as const)))(
+    '#39 tied reference paths with %s at depth %i',
+    async (s, depth) => {
+      const prefix = Array(depth).fill('h');
+      const paths = [...['z', 'a']].map(c => [...prefix, c + s]);
+      const size = depth + 1 + Buffer.byteLength(s);
+      const refs = paths.map(sectionPath => ({ ...ref('a'), sectionPath }));
+      // Exactly one path fits, after two hits and both provider fields.
+      const a = link('a', 32 - size, [...refs]);
+      for (const order of [refs, [...refs].reverse()]) {
+        const r = await searchFixture([[{ ...a, refs: order }]], { evidenceTokens: 10 });
+        expect(
+          items(r)[0].inPageMatchingReferences?.relevantChunks.map(c => c.sectionPath)
+        ).toEqual([paths[1], undefined]);
+      }
+    }
+  );
+});
