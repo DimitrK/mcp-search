@@ -49,6 +49,7 @@ export class DuckDbPool {
   }
 
   async acquire(): Promise<Connection> {
+    checkDeadline();
     if (this.isClosing) throw new Error('Pool is closing');
 
     const now = Date.now();
@@ -97,9 +98,14 @@ export class DuckDbPool {
 
   async withConnection<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
     const conn = await this.acquire();
+    const signal = currentSignal();
+    const interrupt = () => conn.interrupt?.();
+    signal?.addEventListener('abort', interrupt, { once: true });
     try {
+      checkDeadline();
       return await fn(conn);
     } finally {
+      signal?.removeEventListener('abort', interrupt);
       this.release(conn);
     }
   }
@@ -115,6 +121,7 @@ export class DuckDbPool {
       try {
         checkDeadline();
         await this.run(conn, 'BEGIN');
+        checkDeadline();
         const result = await fn(conn);
         checkDeadline();
         await this.run(conn, 'COMMIT');

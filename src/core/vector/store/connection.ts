@@ -1,3 +1,4 @@
+import { checkDeadline } from '../../security/budget';
 import { DuckDBInstance, DuckDBValue } from '@duckdb/node-api';
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
@@ -47,6 +48,7 @@ export async function initDuckDb(): Promise<DuckDbDatabaseLike> {
                 const params = rest.slice(0, -1) as DuckDBValue[];
                 const sqlWithPositionalParams =
                   params.length > 0 ? convertToPositionalParams(sql) : sql;
+                if (sql !== 'ROLLBACK') checkDeadline();
                 conn
                   .run(sqlWithPositionalParams, params.length > 0 ? params : undefined)
                   .then(() => cb2(null))
@@ -57,6 +59,7 @@ export async function initDuckDb(): Promise<DuckDbDatabaseLike> {
                 const params = rest.slice(0, -1) as DuckDBValue[];
                 const sqlWithPositionalParams =
                   params.length > 0 ? convertToPositionalParams(sql) : sql;
+                checkDeadline();
                 conn
                   .runAndReadAll(sqlWithPositionalParams, params.length > 0 ? params : undefined)
                   .then(reader => {

@@ -39,6 +39,7 @@ import { WorkerDuckDbPool } from '../../src/core/vector/store/workerPool';
 import { DuckDbPool } from '../../src/core/vector/store/pool';
 import { getAllChunksByUrl, similaritySearch } from '../../src/core/vector/store/chunks';
 import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
+import * as workerClient from '../../src/core/vector/store/worker/db-client';
 import { dbRun, closeDb } from '../../src/core/vector/store/worker/db-client';
 import * as spa from '../../src/core/content/extractors/spaExtractor';
 import * as headings from '../../src/core/content/extractors/textHeadings';
@@ -570,6 +571,94 @@ test('embedding retries and successive batches cannot exceed the input ceiling',
   expect(hits).toBe(1);
 });
 
+test.each(['inline', 'worker'])(
+  'expired queued %s reader never enters its callback',
+  async mode => {
+    const connect = jest
+      .spyOn(workerClient, 'connectToWorker')
+      .mockResolvedValue({ dbAll: async () => [], dbRun: async () => {}, retire: async () => {} });
+    const pool =
+      mode === 'inline'
+        ? new DuckDbPool(
+            { connect: cb => cb(null, { run: jest.fn(), all: jest.fn(), close: jest.fn() }) },
+            { max: 1 }
+          )
+        : new WorkerDuckDbPool(1000, { closeDb: async () => {} });
+    const held = await pool.acquire();
+    const read = jest.fn(async () => []);
+    let pending!: Promise<unknown>;
+    try {
+      await expect(
+        withCall(() => (pending = pool.withConnection(read)), undefined, { callMs: 30 })
+      ).rejects.toThrow(TimeoutError);
+      pool.release(held as never);
+      await pending.catch(() => {});
+      expect(read).not.toHaveBeenCalled();
+      if (mode === 'worker') expect(connect).toHaveBeenCalledTimes(1);
+      await expect(pool.withConnection(async () => 42)).resolves.toBe(42);
+    } finally {
+      await pool.close();
+    }
+  }
+);
+test.each(['read', 'transaction'])(
+  'cancelled worker %s releases the lease while its callback remains pending',
+  async kind => {
+    const retire = jest.fn(async () => {});
+    const pool = new WorkerDuckDbPool(1000, { dbRun: async () => {}, closeDb: retire });
+    let resume!: () => void;
+    const block = () =>
+      new Promise<void>(resolve => {
+        resume = resolve;
+      });
+    try {
+      await expect(
+        withCall(
+          () => (kind === 'read' ? pool.withConnection(block) : pool.runInTransaction(block)),
+          undefined,
+          { callMs: 30 }
+        )
+      ).rejects.toThrow(TimeoutError);
+      expect(resume).toBeDefined();
+      expect(retire).toHaveBeenCalledTimes(1);
+      expect(
+        await Promise.race([pool.runInTransaction(async () => 42), wait(300).then(() => 0)])
+      ).toBe(42);
+    } finally {
+      resume?.();
+      await pool.close();
+    }
+  }
+);
+test('a late statement cannot use an expired worker connection', async () => {
+  const send = jest.fn(async () => []);
+  const pool = new WorkerDuckDbPool(1000, { dbAll: send, closeDb: async () => {} });
+  let resume!: () => void;
+  let late!: Promise<unknown>;
+  try {
+    await expect(
+      withCall(
+        () =>
+          pool.withConnection(async conn => {
+            late = new Promise<void>(resolve => {
+              resume = resolve;
+            })
+              .then(() => new Promise<void>(resolve => conn.all('SELECT 1', resolve)))
+              .catch(() => {});
+            await late;
+          }),
+        undefined,
+        { callMs: 30 }
+      )
+    ).rejects.toThrow(TimeoutError);
+    resume();
+    await late;
+    expect(send).not.toHaveBeenCalled();
+  } finally {
+    await pool.close();
+  }
+});
+
 test('nine delimiters alone force isolation for a tiny page with ample time', async () => {
   const stop = jest.spyOn(Worker.prototype, 'terminate');
   const run = (n: number) =>
@@ -643,11 +732,18 @@ test('unresolved embedding DNS cannot consume lexical recovery time', async () =
   configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, REQUEST_TIMEOUT_MS: '1200' });
   await authorizeEndpoints();
   let resolve!: () => void;
+  let completed = false;
   lookup.mockImplementation((_h, _o, done) => {
-    resolve = () => done(null, [{ family: 4, address: '127.0.0.1' }]);
+    const timer = setTimeout(() => resolve(), 1500);
+    resolve = () => {
+      clearTimeout(timer);
+      completed = true;
+      done(null, [{ family: 4, address: '127.0.0.1' }]);
+    };
   });
   const result = body(await handleReadFromPage({ url: page, query: 'needle' }, logger));
   expect(resolve).toBeDefined();
+  expect(completed).toBe(false);
   resolve();
   await wait(30);
   expect(hits).toBe(0);

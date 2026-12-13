@@ -1,3 +1,4 @@
+import { checkDeadline } from '../../../security/budget';
 import { Worker } from 'worker_threads';
 import { spawn, ChildProcess } from 'child_process';
 import { once } from 'node:events';
@@ -227,6 +228,7 @@ function sendToWorker(
   params?: unknown[]
 ): Promise<unknown> {
   return new Promise<unknown>((resolve, reject) => {
+    checkDeadline();
     if (worker !== session) {
       reject(new Error('Database worker terminated during operation'));
       return;
@@ -258,6 +260,7 @@ function sendToWorker(
 async function getInitializedWorker(): Promise<Worker | ChildProcess> {
   if (stoppingWorker) await stoppingWorker;
   if (!allowRestart && !worker) throw new Error('DB worker not available');
+  checkDeadline();
   await ensureInitialized();
   if (!worker) throw new Error('DB worker not available');
   return worker;
