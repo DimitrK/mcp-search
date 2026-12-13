@@ -269,3 +269,59 @@ Snapshots:   0 total
 Time:        233.804 s
 Ran all test suites.
 ```
+
+## Round 8
+
+The [handler property](../unit/handlers/searchAllocation.test.ts) uses xorshift32 with six seeds and zero-based indices 0 through 511 per seed. The seed and index initialize each fixture independently. Each fixture has 2–4 queries with 1–4 provider links each. It varies ties, ID lengths up to 4,000, multibyte openings, empty items, repeated URLs across queries and three budget limits. A page lookup uses the query and URL, independent of fetch order. The property compares the complete `JSON.stringify` result for the baseline and a seeded permutation of the provider query records and links. Every case gets one permutation, for 3,072 fixtures and 6,144 responses. No output fields are removed or sorted for the assertion.
+
+Caller query position still determines both wire order and ties. Provider query records can arrive in any order for distinct queries. When enrichment is enabled, permutations keep the fourth link outside the three-link fetch window. When disabled, they include all four links. Changing the caller's query order, moving a link across the fetch cutoff or changing which duplicate query occurrence supplies a result can change the response.
+
+Across 9,226 query groups and 22,949 link occurrences, all 3,072 fixtures changed provider query order. The 2,996 fixtures with at least one multi-link query also changed link order. The remaining 76 have only singleton link lists. In overlapping categories, 2,709 fixtures had a within-query provider score tie, 2,842 had distinct scores within a query, 2,379 had an item with no text, 1,653 repeated a URL, and 1,207 included a 4,000-character ID inside the enrichment window.
+
+### Baseline at `49ee6cc`
+
+The initial property run and a repeat with the point regressions gave the same 347 mismatches out of 3,072. The table records every failing index by the first difference. The diagnostic compares per-query sets with multiplicity after a wire mismatch. It checks returned links first (137), then provider text and references (20), then display labels (9). The remaining 181 differ in ordering with those values unchanged. A consistently wrong winner can pass this property, so the point tests also assert absolute winners and sizes.
+
+| Seed | Links | Evidence | Display | Ordering |
+| --- | --- | --- | --- | --- |
+| 24 | 20, 23, 69, 92, 105, 138, 151, 171, 174, 195, 205, 221, 223, 227, 335, 368, 400, 458, 489 | 10, 45, 304, 455 | — | 32, 77, 112, 131, 148, 150, 204, 234, 246, 257, 296, 297, 341, 362, 375, 382, 396, 430, 445, 476, 484, 492 |
+| 26 | 10, 12, 52, 84, 87, 126, 142, 171, 192, 196, 238, 257, 310, 313, 327, 336, 394, 435, 443, 446, 455, 477, 496, 501 | 264, 356, 447 | — | 25, 38, 48, 61, 82, 83, 90, 106, 113, 137, 144, 158, 176, 194, 210, 224, 259, 281, 284, 294, 295, 302, 329, 375, 381, 391, 393, 416, 425, 438, 508 |
+| 27 | 4, 10, 24, 48, 50, 68, 95, 118, 119, 120, 131, 164, 247, 271, 279, 302, 323, 438, 439, 463, 487, 494, 495 | 2, 60, 152, 327, 483 | 80, 107 | 17, 30, 38, 63, 75, 83, 134, 139, 142, 156, 158, 172, 173, 224, 236, 249, 252, 307, 337, 343, 356, 366, 376, 384, 393, 401, 415, 455, 500, 506, 508 |
+| 28 | 6, 30, 40, 58, 61, 89, 91, 111, 117, 123, 125, 147, 183, 200, 247, 287, 313, 367, 377, 430, 462, 476, 497 | 301, 441 | 312, 372, 398 | 7, 11, 19, 35, 52, 64, 86, 98, 118, 122, 149, 169, 180, 189, 229, 235, 256, 258, 262, 263, 266, 267, 388, 400, 414, 418, 423, 436, 444, 465, 474, 488, 494, 510 |
+| 29 | 43, 80, 119, 143, 147, 215, 217, 275, 281, 287, 296, 308, 316, 320, 333, 407, 414, 438, 467, 497 | 203, 393 | 61, 300 | 16, 64, 81, 84, 88, 98, 122, 123, 127, 128, 132, 166, 174, 189, 214, 224, 233, 234, 289, 309, 328, 329, 331, 350, 355, 370, 387, 398, 417, 441, 452, 462, 465, 488, 509, 510 |
+| 5408 | 24, 27, 101, 107, 127, 144, 156, 196, 215, 221, 253, 264, 265, 298, 329, 331, 338, 349, 362, 381, 411, 413, 424, 438, 453, 459, 488, 506 | 8, 15, 410, 415 | 477, 494 | 1, 46, 47, 48, 57, 72, 80, 106, 137, 158, 159, 190, 210, 218, 242, 255, 281, 292, 302, 310, 343, 352, 384, 446, 471, 496, 500 |
+
+### Point regressions and isolated mutations
+
+Run the property and all six point regressions with `npm test -- --runInBand --runTestsByPath test/unit/handlers/searchAllocation.test.ts`. Adding `-t '#2'` selects the six point tests. Each compares both channels, the complete response size and the truncation signal against a feasible control. The original handler regressions, including #25 on optional headings, remain in [webSearch.test.ts](../unit/handlers/webSearch.test.ts).
+
+| Finding | At `49ee6cc` | Fixed | UTF-8 bytes before / after |
+| --- | --- | --- | ---: |
+| #24 | b | a | 4,642 / 4,642 |
+| #26 | a,c | a,b | 7,716 / 7,898 |
+| #27 | x labels at 0.985, references b,a,c | a labels at 0.999, references a,b,c | 3,628 / 3,628 |
+| #28 | 500/300 text bytes | 400/400 text bytes | 4,858 / 4,858 |
+| #29, four-byte opening | b,d | a,d | 3,168 / 3,170 |
+| #29, shorter ID in the later query | b,c | a,d | 3,078 / 3,146 |
+
+Each change below ran separately in `src/mcp/results/search.ts` with the six-test filter. After each run the source was restored and compared byte for byte with the original. All failures were assertion failures. Counts omit the six filtered-out property tests.
+
+| ID | Finding and lines | Mutation | Observed failure | Failed / passed |
+| ---: | --- | --- | --- | ---: |
+| 154 | #24, 79–94 | Return the first nonempty reference without its fit check. | b displaced a at 4,642 bytes. | 1 / 5 |
+| 155 | #26, 139–147 | Replace the first complete code point with an empty string in `opening`. | a,c at 7,716 bytes. #28 also fell to 500/300. | 2 / 4 |
+| 156 | #27, 231–238 | Use `chunks[0]` as the display winner. | Reversing the page's references awarded x both labels at 3,628 bytes. | 1 / 5 |
+| 157 | #28, 200–206 | Build provisional minima from all offers and price them with empty field maps. | 500/300 at 4,858 bytes. #26 also returned a,c. | 2 / 4 |
+| 158 | #29, 179 | Remove the shared-source filter from fallback choices. | The equal-score test returned b,c at 3,078 bytes. The separate four-byte case still passed because its impossible opening was already filtered. | 1 / 5 |
+
+### Verification
+
+The restored selector passed all 3,072 generated comparisons with zero mismatches, all six point regressions and the existing search handler suite. On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` each exited 0. No latency run was performed. The first full `npm test -- --runInBand` exited 0 with zero failures.
+
+```text
+Test Suites: 1 skipped, 64 passed, 64 of 65 total
+Tests:       37 skipped, 833 passed, 870 total
+Snapshots:   0 total
+Time:        335.886 s
+Ran all test suites.
+```

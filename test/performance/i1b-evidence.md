@@ -6,6 +6,16 @@ The comparison starts at `47beb0b` on `feat/security-i1b` in the dedicated I1b w
 
 **Latency remains uncertified. This gate cannot be certified while other work is running on the host.** The [five round 1 pairs](i1b-offline.md#round-1-descriptive-comparison) gave a descriptive median of +2.394675% under a superseded protocol. The shared process, fixed order, missing raw samples and missing control preclude release conclusions. Both revisions completed all twelve tasks in twelve calls in those runs. The largest ordinary candidate envelope was 90 estimated tokens. See the [v5.2 protocol](i1b-offline.md#protocol-for-v52) and [publication costs](i1b-offline.md#round-1-response-costs).
 
+## Round 8 allocation (§9)
+
+The handler retains caller query positions, provider limits, fetch order and the three-link enrichment window. At `src/handlers/webSearch.ts:185` it passes the complete set of candidates to `selectSearch`. A later denial still excludes all occurrences of the same normalized source.
+
+The selector in `src/mcp/results/search.ts` renders trial plans from the chosen text prefixes. It measures the first complete code point with its URL, source, retrieval fields and any reference container in both output representations. Provider ties use the best reference that can open after that link's higher-scoring title and snippet. Score and caller position precede ID length and lexicographic ID. Link and provider fields resolve remaining ties.
+
+The 400-byte preference still uses the shared allocator. At the first byte a provisional choice must contain affordable text, and a normalized source offered to multiple queries cannot be assigned provisionally to one of them. Actual selections of that source share its allowance and pay for every returned URL. URL-only items can use leftover space after text allocation. Only retained references compete for headings. Display priority uses the best retained reference across a link, falling back to the provider when none survived. Omitted text and paths still count toward truncation.
+
+The [round 8 property and mutation results](i1b-mutations.md#round-8) include the failing seed/index pairs at `49ee6cc`, the scope of permutation invariance, six measured regressions and five isolated changes.
+
 ## Round 7 allocation (§9)
 
 The previous handler admitted one link per query and reserved its evidence before considering the other links. A failed opening could give its sibling priority over a better reference elsewhere. The handler now gathers every eligible reference, title and snippet before allocating. It orders them by descending score, ascending query position, then ascending UTF-16 ID length and lexicographic ID. A trial adds the link, source and coverage on first use and measures the complete response. Undoing the last field removes those costs. Headings and display labels compete only after evidence, with display labels ranked by the best surviving reference or, if none survived, the provider score.
