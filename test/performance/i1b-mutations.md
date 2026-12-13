@@ -146,6 +146,18 @@ The first 113 entries describe the prior round. The following substitutions were
 | 129 | #6 / #17 | Report a pass inside the control spread. | `paired.test.ts` expects an inconclusive result for the synthetic in-range median. |
 | 130 | #6 / #17 | Request the former `--pair` child mode. | `paired.test.ts` checks each of 20 independent variant launches. |
 | 131 | #6 / #17 | Remove the smoke return before computing the timing report. | `paired.test.ts` checks that smoke returns only functional status. |
-| 132 | Agent test | Restore the 5,000 ms child timeout. | `runAgent` inspects the actual child options without a wall-clock assertion. |
+| 132 | Agent test | Set the wrapper timeout to 5,000 ms. | The round 2 assertion covered the wrapper argument only. See the corrected round 3 run below. |
 | 133 | Agent test | Remove captured stdout from the message. | `runAgent` expects the startup message on rejected calls. |
 | 134 | Agent test | Remove captured stderr from the message. | `runAgent` expects the child diagnostic on rejected calls. |
+
+## Round 3
+
+All five isolated mutations failed their named Jest assertions. Each substitution was restored before the next run. The corrected #132 checks the options received by the real promisified child launcher. The documentation check reads Markdown only.
+
+| ID | Finding | Single mutation | Regression |
+| ---: | --- | --- | --- |
+| 135 | #18 | Stop after the first shared limit by replacing `!caps.includes(preference)` with `shared < preference`. | `webSearch.test.ts:999` received 1/60/0/0 snippet bytes instead of 1/20/20/20. |
+| 136 | #19 | Replace `filter(o => o !== next)` with `filter(o => o.searchField !== 'chunk')`. | `webSearch.test.ts:1014` lost the best match at both 8,000 and 7,444 bytes. |
+| 137 | #19 | Replace `blocked.length ? blocked :` with `false ? blocked :`. | `webSearch.test.ts:1039` lost the three affordable sibling matches when one reference was too large. |
+| 132 | #20 | Change only `timeout: childTimeout` to `timeout: 5_000` in the child options. | `runAgent.test.ts:115` received 5,000 ms where it expected 30,000 ms after the child succeeded. |
+| 138 | #21 | Restore only the final paragraph of `i1a-offline.md` from `88caf4a`. | `i1a-offline.test.ts:7` rejected the unqualified +8.59% gate claim. |
