@@ -2445,3 +2445,62 @@ test('retry exhausting the next query warns and returns its lexical match', asyn
       results: [{ text: expect.stringContaining('visible needle'), score: 0.5 }],
     });
   }));
+
+test('direct embedding spends a query slot before its first POST', async () => {
+  let hits = 0;
+  const endpoint = await fixture((_req, res) => {
+    hits++;
+    res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+  });
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, MAX_QUERIES: '1' });
+  await authorizeEndpoints();
+  const provider = embedder(endpoint);
+  await withCall(async () => {
+    await provider.embed(['a'], 1);
+    await expect(provider.embed(['b'], 1)).rejects.toThrow('limit_exceeded');
+    expect(scope().budget.used).toMatchObject({ queries: 1, embeddingInputs: 1 });
+  });
+  expect(hits).toBe(1);
+});
+
+test('direct embedding checks query UTF-8 bytes before transport', async () => {
+  let hits = 0;
+  const endpoint = await fixture((_req, res) => {
+    hits++;
+    res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+  });
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, MAX_QUERY_BYTES: '2' });
+  await authorizeEndpoints();
+  const provider = embedder(endpoint);
+  await provider.embed(['π'], 1);
+  await expect(provider.embed(['πa'], 1)).rejects.toThrow('limit_exceeded');
+  expect(hits).toBe(1);
+});
+
+test('completed batch consumes the entire query prefix before the chunk batch', async () => {
+  const inputs: string[][] = [];
+  const endpoint = await fixture(async (req, res) => {
+    let payload = '';
+    for await (const chunk of req) payload += chunk;
+    inputs.push(JSON.parse(payload).input);
+    res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+  });
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint });
+  await authorizeEndpoints();
+  const provider = new HttpEmbeddingProvider({
+    type: 'http',
+    serverUrl: endpoint,
+    apiKey: original.EMBEDDING_SERVER_API_KEY,
+    modelName: original.EMBEDDING_MODEL_NAME,
+    batchSize: 1,
+  });
+  await withCall(async () => {
+    await provider.embed(['query', 'chunk'], 1);
+    expect(inputs).toEqual([['query'], ['chunk']]);
+    expect(scope().budget.used).toMatchObject({ queries: 1, embeddingInputs: 2 });
+  });
+});
+
+test('direct embedding rejects a query prefix longer than the input', async () => {
+  await expect(embedder('http://127.0.0.1').embed([], 1)).rejects.toThrow('limit_exceeded');
+});

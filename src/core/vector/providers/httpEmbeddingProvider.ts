@@ -75,6 +75,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
    * Generate embeddings for an array of texts using batching
    */
   async embed(texts: string[], queryCount = 0): Promise<number[][]> {
+    requireLimit(Number.isSafeInteger(queryCount) && queryCount >= 0 && queryCount <= texts.length);
     if (texts.length === 0) {
       return [];
     }
@@ -138,11 +139,9 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
       const reserve = page ? Math.min(500, Math.ceil(budget.limits.pageMs / 4)) : 0;
       const available = Math.floor(end - performance.now()) - reserve;
       if (available <= 0) throw new EmbeddingError('timeout');
-      if (isRetry) {
-        // A retry sends these queries again. Check both balances before either debit.
-        requireLimit(body.input.length <= budget.remaining('embeddingInputs'));
-        budget.charge('queries', queries);
-      }
+      // Every submission, including a retry, spends its own query prefix.
+      requireLimit(body.input.length <= budget.remaining('embeddingInputs'));
+      budget.queries(body.input.slice(0, queries));
       const response = await serviceRequest(
         embeddingUrl(this.serverUrl),
         {

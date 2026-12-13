@@ -125,7 +125,7 @@ export class EmbeddingIntegrationService {
     const log = createChildLogger(correlationId);
 
     return withCall(async () => {
-      scope().budget.queries(queryText);
+      scope().budget.validateQueries(queryText);
       requireIndex();
       const key = 'index:' + url;
       if (!hasDecision(key)) return [];

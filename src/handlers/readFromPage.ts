@@ -282,7 +282,6 @@ async function retrieve(
           results = lexical(local, queries, input.maxResults);
         }
       } else {
-        budget.queries(queries);
         if (canEmbed && queries.length) {
           try {
             results = await rankTransient(local, queries, input.maxResults);
@@ -290,7 +289,10 @@ async function retrieve(
             checkDeadline();
             degraded();
           }
-        } else if (queries.length) degraded();
+        } else if (queries.length) {
+          budget.queries(queries);
+          degraded();
+        }
         results ??= lexical(local, queries, input.maxResults);
       }
     }
