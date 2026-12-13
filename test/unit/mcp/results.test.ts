@@ -11,7 +11,7 @@ import {
   trimFindings,
   type Plan,
 } from '../../../src/mcp/results/envelope';
-import { Result, type Body, type Source } from '../../../src/mcp/results/contract';
+import { Meta, Result, type Body, type Source } from '../../../src/mcp/results/contract';
 import { evidence, publish, withinLimits } from '../../../src/mcp/results/publish';
 import { toToolError, toolErrorCodes } from '../../../src/core/errors';
 
@@ -290,6 +290,24 @@ test('cached literal publication serializes evidence once and meters every escap
     expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
     expect(Result.parse(result.structuredContent)).toEqual(result.structuredContent);
   }));
+test.each([
+  ['literal header', Result, 'security'],
+  ['capability framing', Meta, '_meta'],
+] as const)('warm calls reuse validated and serialized %s', (_name, schema, field) =>
+  withCall(async () => {
+    findPage(literal);
+    const validate = jest.spyOn(schema, 'safeParse');
+    const stringify = jest.spyOn(JSON, 'stringify');
+    try {
+      findPage(literal);
+      expect(validate).not.toHaveBeenCalled();
+      expect(stringify.mock.calls.some(([value]) => value?.[field])).toBe(false);
+    } finally {
+      stringify.mockRestore();
+      validate.mockRestore();
+    }
+  })
+);
 test('ordinary literal path rejects undeclared nested fields after a valid call', () =>
   withCall(async () => {
     findPage(literal);

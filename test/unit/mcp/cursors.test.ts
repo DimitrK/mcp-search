@@ -4,6 +4,7 @@ import { clearEnvironmentCache } from '../../../src/config/environment';
 import {
   beginRead,
   issue,
+  issuedForRead,
   resume,
   invalidateContinuations,
   sessionFor,
@@ -84,6 +85,16 @@ test('purge or quarantine revokes even if content hash is unchanged', () =>
   withCall(async () => {
     const key = issue(state, pos, 'A')!;
     invalidateContinuations(state.input.url);
+    expect(() => resume(key, 'A')).toThrow('cursor_revoked');
+  }));
+test('replay checks the generation even when a matching snapshot survives invalidation', () =>
+  withCall(async () => {
+    const key = issue(state, pos, 'A')!;
+    expect(resume(key, 'A').state).toEqual(state);
+    // Retire all generations but retain entries with this exact replacement hash.
+    invalidateContinuations(undefined, state.hash);
+    expect(beginRead(state.input.url)).not.toBe(state.generation);
+    expect(issuedForRead(key, state.input.url)).toBe(true);
     expect(() => resume(key, 'A')).toThrow('cursor_revoked');
   }));
 test('expiry is absolute even across replays', () =>
