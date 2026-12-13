@@ -8,6 +8,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { clearEnvironmentCache, getEnvironment } from '../../src/config/environment';
 import { createLogger, generateCorrelationId } from '../../src/utils/logger';
@@ -598,6 +599,36 @@ test('embedding retries and successive batches cannot exceed the input ceiling',
     expect(scope().budget.used.embeddingInputs).toBe(2);
   });
   expect(hits).toBe(1);
+});
+
+test('MCP discovery announces search reauthorization and loss exactly once', async () => {
+  const lookup = jest
+    .spyOn(dns as { lookup: LookupFunction }, 'lookup')
+    .mockImplementation((_h, _o, done) => done(new Error('offline'), []));
+  configure({ ALLOW_SEARCH_DISCLOSURE: 'true', SEARCH_PROVIDER_URL: 'https://search.test' });
+  await new InitializationService().initialize();
+  const client = new Client({ name: 'discovery', version: '1' });
+  const changed = jest.fn();
+  client.setNotificationHandler(ToolListChangedNotificationSchema, changed);
+  const [local, remote] = InMemoryTransport.createLinkedPair();
+  await mcpServer.connect(remote);
+  await client.connect(local);
+  const list = async () => (await client.listTools()).tools.map(t => t.name);
+  try {
+    expect(await list()).not.toContain('web.search');
+    lookup.mockImplementation((_h, _o, done) => done(null, [{ family: 4, address: '127.0.0.1' }]));
+    await authorizeEndpoints();
+    expect(await list()).toContain('web.search');
+    expect(changed).toHaveBeenCalledTimes(1);
+    await authorizeEndpoints();
+    expect(changed).toHaveBeenCalledTimes(1);
+    configure();
+    expect(await list()).not.toContain('web.search');
+    expect(changed).toHaveBeenCalledTimes(2);
+  } finally {
+    await client.close();
+    await mcpServer.close();
+  }
 });
 
 test('direct embedding storage cannot cross an otherwise identical deployment reset', async () =>
@@ -1438,23 +1469,28 @@ test('round similarity errors carry no raw URL or original exception', async () 
   expect(fields.error?.message ?? '').not.toMatch(/secret/);
   await manager.close();
 });
-test.each([true, false])(
-  'round provider error in 200 is a bounded failure (minimal %s)',
-  async minimal => {
-    const endpoint = await fixture((_req, res) =>
-      res.end(JSON.stringify({ error: { message: 'secretRoundMarker' } }))
-    );
-    configure({ ALLOW_SEARCH_DISCLOSURE: 'true', SEARCH_PROVIDER_URL: endpoint });
-    await authorizeEndpoints();
-    const result = await handleWebSearch({ query: 'q', minimal }, logger);
-    expect(result.content[0].text).not.toContain('secretRoundMarker');
-    expect(body(result)).toMatchObject({
-      error: { code: 'all_queries_failed' },
-      queries: [{ error: { code: 'http_error' } }],
-    });
-  }
-);
-
+describe.each(['google', 'brave', 'tavily', 'duckduckgo'])('%s', provider => {
+  test.each([true, false])(
+    'round provider error in 200 is a bounded failure (minimal %s)',
+    async minimal => {
+      const endpoint = await fixture((_req, res) =>
+        res.end(JSON.stringify({ error: { message: 'secretRoundMarker' } }))
+      );
+      configure({
+        SEARCH_PROVIDER: provider,
+        ALLOW_SEARCH_DISCLOSURE: 'true',
+        SEARCH_PROVIDER_URL: endpoint,
+      });
+      await authorizeEndpoints();
+      const result = await handleWebSearch({ query: 'q', minimal }, logger);
+      expect(result.content[0].text).not.toContain('secretRoundMarker');
+      expect(body(result)).toMatchObject({
+        error: { code: 'all_queries_failed' },
+        queries: [{ error: { code: 'http_error' } }],
+      });
+    }
+  );
+});
 test.each([200, 503])(
   'wire-only overflow on HTTP %i with decoded capacity remaining',
   async status => {

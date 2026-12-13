@@ -1,3 +1,4 @@
+import { capabilityChanged } from './capabilityEvents';
 import { lookup } from 'node:dns';
 import { isIP, type LookupFunction } from 'node:net';
 import { z } from 'zod';
@@ -112,8 +113,10 @@ export async function authorizeEndpoints() {
       const endpoint = await pin(url);
       // Publish only resolved operations. Never change an existing pin on retry.
       const resolved = approved.get(env) ?? {};
-      resolved[op] ??= endpoint;
+      if (resolved[op] || env !== getEnvironment()) return;
+      resolved[op] = endpoint;
       approved.set(env, resolved);
+      await capabilityChanged();
     } catch {
       return op;
     }

@@ -167,6 +167,12 @@ export function serviceRequest(
     if (response.statusCode >= 300 && response.statusCode < 400)
       throw new ControlError('endpoint_denied');
     const text = response.bytes.toString('utf8');
+    if (op !== 'embedding' && response.statusCode >= 200 && response.statusCode < 300) {
+      const data: unknown = JSON.parse(text);
+      if (data && typeof data === 'object' && 'error' in data && data.error)
+        throw new HttpStatusError(response.statusCode);
+      return { ...response, body: { json: async () => data } };
+    }
     return { ...response, body: { json: async (): Promise<unknown> => JSON.parse(text) } };
   }, timeoutMs);
 }

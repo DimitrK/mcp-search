@@ -1,3 +1,4 @@
+import { onCapabilityChange } from '../core/security/capabilityEvents';
 import { capabilityState, retryBrowserProbe } from '../core/security/capabilities';
 import { withCall, checkDeadline } from '../core/security/budget';
 import { flows } from '../core/security/policy';
@@ -35,6 +36,10 @@ export const mcpServer = new Server(
     },
   }
 );
+
+onCapabilityChange(async () => {
+  if (mcpServer.getClientVersion()) await mcpServer.sendToolListChanged();
+});
 
 function toolInputSchema(schema: z.ZodObject): z.core.JSONSchema.JSONSchema {
   const { $schema, ...inputSchema } = z.toJSONSchema(schema, {

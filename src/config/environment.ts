@@ -1,3 +1,4 @@
+import { withdrawCapabilities } from '../core/security/capabilityEvents';
 import { limitSettings, operatorLimits } from '../core/security/limits';
 import { z } from 'zod';
 import envPaths from 'env-paths';
@@ -206,4 +207,5 @@ export function getDatabasePath(): string {
 export function clearEnvironmentCache(): void {
   generation++;
   cachedEnvironment = null;
+  withdrawCapabilities();
 }

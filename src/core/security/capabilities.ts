@@ -1,3 +1,4 @@
+import { capabilityChanged } from './capabilityEvents';
 import type { Browser } from 'playwright';
 import { getEnvironment, type Environment } from '../../config/environment';
 import { BrowserFailureError, ControlError } from '../errors';
@@ -94,6 +95,7 @@ export async function probeBrowser() {
       browser = await launch();
       await assertSandbox(browser);
       status.set(env, 'verified');
+      if (env === getEnvironment()) await capabilityChanged();
     } catch (error) {
       status.set(env, permanentFailure(error) ?? 'probe_pending');
     } finally {
@@ -105,14 +107,9 @@ export async function probeBrowser() {
   return probe;
 }
 
-let changed: (() => Promise<void>) | undefined;
-export function onBrowserChange(notify: () => Promise<void>) {
-  changed = notify;
-}
 export async function retryBrowserProbe() {
   if (status.get(getEnvironment()) === 'probe_pending') {
     await probeBrowser();
-    if (capabilityState().capabilities.screenshots) await changed?.().catch(() => {});
   }
 }
 
@@ -139,7 +136,7 @@ export async function withBrowser<T>(work: (browser: Browser) => Promise<T>) {
       if (!reason) throw new BrowserFailureError();
       if (status.get(env) === 'verified') {
         status.set(env, reason);
-        await changed?.().catch(() => {});
+        await capabilityChanged();
       }
       throw new ControlError('capability_unavailable');
     }
