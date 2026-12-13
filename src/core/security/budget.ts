@@ -10,7 +10,7 @@ export interface QueryRate {
   readonly points: number;
   readonly intervalMs: number;
   current(): Promise<{ remainingPoints: number; msBeforeNext: number } | null>;
-  reserve(child: Budget): Promise<void>;
+  reserve(child?: Budget): Promise<void>;
 }
 interface QueryAllowance extends Readonly<Record<Unit, number>> {
   readonly lexicalTimeReserved: boolean;

@@ -671,6 +671,50 @@ test.each([true, false])(
   }
 );
 
+test.each(['batch', 'single'])(
+  'Google %s reserves once per logical query across retries (#68)',
+  async mode => {
+    const attempts = new Map<string, number>();
+    const endpoint = await listen((req, res) => {
+      const query = new URL(req.url!, 'http://localhost').searchParams.get('q')!;
+      const count = (attempts.get(query) ?? 0) + 1;
+      attempts.set(query, count);
+      res.writeHead(count === 1 ? 503 : 200).end('{"items":[]}');
+    });
+    process.env = {
+      ...original,
+      ALLOW_SEARCH_DISCLOSURE: 'true',
+      SEARCH_PROVIDER_URL: endpoint,
+      CONCURRENCY: '2',
+    };
+    clearEnvironmentCache();
+    await authorizeEndpoints();
+    const client = new GoogleClient(
+      original.SEARCH_ENGINE_API_KEY!,
+      original.GOOGLE_SEARCH_ENGINE_ID!,
+      logger,
+      2
+    );
+    const reserve = jest.spyOn(client.rate, 'reserve');
+    await withCall(async () => {
+      const queries = ['needle', 'sibling'];
+      const results =
+        mode === 'batch'
+          ? (await client.search(queries)).queries
+          : (await Promise.all(queries.map(query => client.search(query)))).flatMap(
+              response => response.queries
+            );
+      expect(results).toMatchObject(
+        queries.map(query => ({ query, result: { provider: 'google' } }))
+      );
+      expect(Object.fromEntries(attempts)).toEqual({ needle: 2, sibling: 2 });
+      expect(scope().budget.used.queries).toBe(4);
+      expect(reserve).toHaveBeenCalledTimes(2);
+      expect(await client.rate.current()).toMatchObject({ remainingPoints: 0 });
+    });
+  }
+);
+
 test.each(['google', 'tavily'])(
   'only the admitted %s submission spends a query (#52)',
   async provider => {

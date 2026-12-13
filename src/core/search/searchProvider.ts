@@ -80,7 +80,7 @@ export abstract class BatchedSearchProvider implements SearchProvider {
       current: () => this.limiter.get(this.name),
       reserve: async child => {
         await this.acquireRateLimit();
-        this.reserved.add(child);
+        if (child) this.reserved.add(child);
       },
     };
   }
@@ -130,7 +130,9 @@ export abstract class BatchedSearchProvider implements SearchProvider {
     query: string,
     options?: SearchProviderOptions
   ): Promise<SearchQueryResult> {
-    if (!this.reserved.delete(scope().budget)) await this.acquireRateLimit();
+    // One point admits one logical query. Transport retries stay inside
+    // searchSingle and debit their actual submissions at the service boundary.
+    if (!this.reserved.delete(scope().budget)) await this.rate.reserve();
     return withRequest(async () => {
       const result = await this.searchSingle(query, options);
       // Completed batches and extracted pages share the retained text pool.
