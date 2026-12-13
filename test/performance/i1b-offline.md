@@ -1,0 +1,3 @@
+# I1b offline comparison
+
+Run I1B=1 node test/performance/i1a-offline.mjs on Node 26.12.1. Use the same frozen scenarios, fixture strings, task and call definitions, per-run sample counts, median p95 change and thresholds as [I1a](i1a-offline.md). Compare 47beb0b to this worktree using each revision's own page worker. For 0.6.0 read the same fields under payload. Measure the largest logical security, delivery and notice object on ordinary complete results without warnings or conditions, rounded up at four UTF-8 bytes per token. The 100-token target applies to these fixtures. Both revisions must pass all twelve tasks. Maximum increases are 20% for calls and 15% for median paired cached p95. Security failures are independent blockers.

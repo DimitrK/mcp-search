@@ -11,6 +11,7 @@ import { build } from 'esbuild';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
+const i1b = process.env.I1B === '1';
 const samples = 1000;
 const warmups = 200;
 const runCount = 5;
@@ -41,7 +42,7 @@ if (process.argv[2] !== '--pair') {
   if (runs.some(r => !r.passedNonLatencyGates) || medianDeltaP95Percent > 15) process.exitCode = 1;
 } else {
   const root = await mkdtemp(join(process.cwd(), '.i1a-study-'));
-  const baseline = '2f3f6a8';
+  const baseline = i1b ? '47beb0b' : '2f3f6a8';
   const servers = [];
   async function listen(handler) {
     const server = createServer(handler).listen(0, '127.0.0.1');
@@ -95,21 +96,12 @@ if (process.argv[2] !== '--pair') {
   });
   async function bundle(revision) {
     const outfile = join(root, 'dist', revision + '.mjs');
-    if (revision !== baseline)
-      await build({
-        entryPoints: ['src/core/content/pageProcessor.ts'],
-        bundle: true,
-        platform: 'node',
-        packages: 'external',
-        format: 'esm',
-        outfile: join(root, 'dist/core/content/pageProcessor.js'),
-      });
-    const current = revision !== '2f3f6a8';
-    await build({
+    const current = revision !== baseline;
+    const options = {
       stdin: {
         contents: `export {mcpServer} from './src/mcp/mcpServer';
       export {closeGlobalPool} from './src/core/vector/store/pool';
-      ${current ? "export {authorizeEndpoints} from './src/core/security/policy';" : ''}`,
+      ${current || i1b ? "export {authorizeEndpoints} from './src/core/security/policy';" : ''}`,
         resolveDir: process.cwd(),
       },
       bundle: true,
@@ -131,7 +123,7 @@ if (process.argv[2] !== '--pair') {
                   'assertPublicHttpUrl(value: string): string {',
                   `assertPublicHttpUrl(value: string): string { if(new URL(value).origin==='${origin}')return value;`
                 );
-              if (!current) {
+              if (!current && !i1b) {
                 contents = contents
                   .replace('https://www.googleapis.com', service)
                   .replace(
@@ -146,7 +138,16 @@ if (process.argv[2] !== '--pair') {
           },
         },
       ],
-    });
+    };
+    if (i1b || revision !== baseline) {
+      const { stdin, ...worker } = options;
+      await build({
+        ...worker,
+        entryPoints: ['src/core/content/pageProcessor.ts'],
+        outfile: join(root, 'dist/core/content/pageProcessor.js'),
+      });
+    }
+    await build(options);
     return import(pathToFileURL(outfile));
   }
 
@@ -164,11 +165,22 @@ if (process.argv[2] !== '--pair') {
     async function call(name, args) {
       calls++;
       const result = await client.callTool({ name, arguments: args });
+      const body = JSON.parse(result.content[0].text);
+      if (i1b && revision !== baseline) {
+        const { security, delivery, notice } = body;
+        if (!security || !delivery || !notice) throw Error('missing_envelope');
+        if (delivery.outcome === 'complete' && !delivery.conditions && !body.payload?.warnings)
+          metaTokens = Math.max(
+            metaTokens,
+            Math.ceil(Buffer.byteLength(JSON.stringify({ security, delivery, notice })) / 4)
+          );
+        return body.payload;
+      }
       metaTokens = Math.max(
         metaTokens,
         Math.ceil(Buffer.byteLength(JSON.stringify(result._meta ?? {})) / 4)
       );
-      return JSON.parse(result.content[0].text);
+      return body;
     }
     const read = (key, args) => call('web.readFromPage', { url: origin + '/' + key, ...args });
     const find = (key, pattern) => read(key, { find: { pattern } });
@@ -255,7 +267,7 @@ if (process.argv[2] !== '--pair') {
       ALLOW_EMBEDDING_DISCLOSURE: 'true',
     };
     const old = await measure(baseline);
-    const current = await measure('i1a');
+    const current = await measure(i1b ? 'i1b' : 'i1a');
     current.outcomes.literal &&= current.offset === old.offset;
     const score = result => Object.values(result.outcomes).filter(Boolean).length;
     const passedNonLatencyGates =
