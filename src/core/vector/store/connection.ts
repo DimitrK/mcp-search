@@ -15,6 +15,7 @@ export type DuckDbConnectionLike = {
 };
 
 export type DuckDbDatabaseLike = {
+  close?: () => void;
   connect: (cb: (err: Error | null, conn: DuckDbConnectionLike) => void) => void;
 };
 
@@ -30,6 +31,7 @@ export async function initDuckDb(): Promise<DuckDbDatabaseLike> {
     });
     // Create an adapter around node-api to look like old duckdb.Database
     const adapterDb: DuckDbDatabaseLike = {
+      close: () => instance.closeSync(),
       connect: (cb: (err: Error | null, conn: DuckDbConnectionLike) => void) => {
         // Enforce callback style; DuckDbPool will try a sync path first
         if (typeof cb !== 'function') {
@@ -52,7 +54,7 @@ export async function initDuckDb(): Promise<DuckDbDatabaseLike> {
                 conn
                   .run(sqlWithPositionalParams, params.length > 0 ? params : undefined)
                   .then(() => cb2(null))
-                  .catch(e => cb2(e));
+                  .catch(() => cb2(new DatabaseError('database_failed')));
               },
               all: (sql: string, ...rest: unknown[]) => {
                 const cb2 = rest[rest.length - 1] as (err: Error | null, rows?: unknown[]) => void;
@@ -72,7 +74,7 @@ export async function initDuckDb(): Promise<DuckDbDatabaseLike> {
                     });
                     cb2(null, rows);
                   })
-                  .catch(e => cb2(e));
+                  .catch(() => cb2(new DatabaseError('database_failed')));
               },
               interrupt: () => conn.interrupt(),
               close: () => {
@@ -85,13 +87,15 @@ export async function initDuckDb(): Promise<DuckDbDatabaseLike> {
             };
             cb(null, adapted);
           })
-          .catch(e => cb(e, undefined as unknown as DuckDbConnectionLike));
+          .catch(() =>
+            cb(new DatabaseError('database_failed'), undefined as unknown as DuckDbConnectionLike)
+          );
       },
     };
     await runSchema(adapterDb as unknown as DuckDbDatabaseLike as unknown as never);
     return adapterDb;
-  } catch (e) {
-    throw new DatabaseError((e as Error).message);
+  } catch {
+    throw new DatabaseError('database_failed');
   }
 }
 

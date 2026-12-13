@@ -3,11 +3,11 @@ import { getEnvironment } from '../../../config/environment';
 import { initDuckDb, DuckDbDatabaseLike, DuckDbConnectionLike } from './connection';
 
 const GLOBAL_KEY = '__MPC_SEARCH__DUCKDB_POOL__';
-const getGlobalPool = (): DuckDbPool | null =>
-  (globalThis as unknown as Record<string, unknown>)[GLOBAL_KEY] as DuckDbPool | null;
-const setGlobalPool = (pool: DuckDbPool | null): void => {
-  (globalThis as unknown as Record<string, unknown>)[GLOBAL_KEY] = pool as unknown as object;
+type PoolEntry = {
+  deployment: ReturnType<typeof getEnvironment>;
+  ready: Promise<DuckDbPool>;
 };
+const pools = globalThis as typeof globalThis & { [GLOBAL_KEY]?: PoolEntry };
 
 type Connection = DuckDbConnectionLike;
 
@@ -173,8 +173,8 @@ export class DuckDbPool {
     this.idle.splice(0).forEach(i => {
       if (i.idleTimer) i.idleTimer.unref();
       this.shutdownDiscard(i.conn);
-      this.total = Math.max(0, this.total - 1);
     });
+    this.db.close?.();
   }
 
   private pruneIdle(conn: Connection): void {
@@ -237,8 +237,6 @@ export class DuckDbPool {
   }
 }
 
-let initializingPool: Promise<DuckDbPool> | undefined;
-
 async function createPool(opts?: { correlationId?: string }): Promise<DuckDbPool> {
   const env = getEnvironment();
   const mode = env.VECTOR_DB_MODE ?? 'inline';
@@ -253,23 +251,40 @@ async function createPool(opts?: { correlationId?: string }): Promise<DuckDbPool
 }
 
 export async function getPool(opts?: { correlationId?: string }): Promise<DuckDbPool> {
-  const existing = getGlobalPool();
-  if (existing) return existing;
+  checkDeadline();
+  const deployment = getEnvironment();
+  const previous = pools[GLOBAL_KEY];
+  if (previous?.deployment === deployment) return previous.ready;
 
-  initializingPool ??= createPool(opts)
-    .then(pool => {
-      setGlobalPool(pool);
-      return pool;
-    })
-    .finally(() => {
-      initializingPool = undefined;
-    });
-  return await initializingPool;
+  // Serialize handover, including a pool still opening its file. Thread and
+  // process modes must close the shared worker before a new one can start.
+  const ready = (async () => {
+    if (previous) {
+      const pool = await previous.ready.catch(() => undefined);
+      await pool?.close();
+    }
+    checkDeadline();
+    if (deployment !== getEnvironment()) throw new Error('deployment_changed');
+    const pool = await createPool(opts);
+    if (deployment !== getEnvironment()) {
+      await pool.close();
+      throw new Error('deployment_changed');
+    }
+    return pool;
+  })();
+  const entry = { deployment, ready };
+  pools[GLOBAL_KEY] = entry;
+  try {
+    return await ready;
+  } catch (error) {
+    if (pools[GLOBAL_KEY] === entry) delete pools[GLOBAL_KEY];
+    throw error;
+  }
 }
 
 export async function closeGlobalPool(): Promise<void> {
-  const p = getGlobalPool();
-  if (!p) return;
-  await p.close();
-  if (getGlobalPool() === p) setGlobalPool(null);
+  const entry = pools[GLOBAL_KEY];
+  if (!entry) return;
+  await (await entry.ready).close();
+  if (pools[GLOBAL_KEY] === entry) delete pools[GLOBAL_KEY];
 }

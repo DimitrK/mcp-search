@@ -25,7 +25,12 @@ import { getPageText } from '../../src/core/content/pageTextCache';
 import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
 import * as documents from '../../src/core/vector/store/documents';
 import { replaceChunksForUrl } from '../../src/core/vector/store/chunks';
-import { closeGlobalPool } from '../../src/core/vector/store/pool';
+import {
+  initDuckDb,
+  promisifyAll,
+  promisifyRunParams,
+} from '../../src/core/vector/store/connection';
+import { getPool, closeGlobalPool } from '../../src/core/vector/store/pool';
 import { InitializationService } from '../../src/services/initialization';
 import { mcpServer } from '../../src/mcp/mcpServer';
 import { TimeoutError } from '../../src/mcp/errors';
@@ -370,6 +375,24 @@ test('legacy directory and unknown classification never reuse or write records, 
     await expect(documents.getDocument(url)).rejects.toThrow('disclosure_denied');
     configure({ DATA_DIR: data, VECTOR_DB_MODE: 'inline', ...trusted, ALLOW_RETENTION: 'true' });
     expect(await documents.getDocument(url)).toBeNull();
+    const rows = await (
+      await getPool()
+    ).withConnection(conn =>
+      promisifyAll(
+        conn,
+        'SELECT title, etag, content_hash, id, text FROM documents JOIN chunks USING(url) WHERE url = ?',
+        [url]
+      )
+    );
+    expect(rows).toEqual([
+      {
+        title: 'old secret',
+        etag: 'legacy',
+        content_hash: 'old',
+        id: 'legacy',
+        text: 'old secret',
+      },
+    ]);
   } finally {
     await closeGlobalPool();
     await rm(data, { recursive: true, force: true });
@@ -569,6 +592,75 @@ test('embedding retries and successive batches cannot exceed the input ceiling',
     expect(scope().budget.used.embeddingInputs).toBe(2);
   });
   expect(hits).toBe(1);
+});
+
+async function withStore(testBody: (settings: NodeJS.ProcessEnv) => Promise<void>) {
+  const data = await mkdtemp(join(process.cwd(), '.round-store-'));
+  const settings = {
+    ...trusted,
+    ALLOW_RETENTION: 'true',
+    VECTOR_DB_MODE: 'inline',
+    DATA_DIR: data,
+  };
+  try {
+    configure(settings);
+    await testBody(settings);
+  } finally {
+    await closeGlobalPool();
+    await rm(data, { recursive: true, force: true });
+  }
+}
+test.each(['inline', 'thread', 'process'])(
+  'global %s pool changes database on deployment reset',
+  async mode =>
+    withStore(async settings => {
+      const options = {
+        ...settings,
+        VECTOR_DB_MODE: mode,
+        VECTOR_DB_WORKER_PATH: join(process.cwd(), 'src/core/vector/store/worker/db-worker.js'),
+      };
+      const url = 'https://example.test/record';
+      const write = (hash: string) =>
+        replaceChunksForUrl(url, [], { document: { content_hash: hash } });
+      const read = async () =>
+        (await getPool()).withConnection(conn =>
+          promisifyAll(conn, 'SELECT content_hash FROM documents')
+        );
+      configure(options);
+      await write('a');
+      expect(await read()).toEqual([{ content_hash: 'a' }]);
+      configure({ ...options, DATA_DIR: join(settings.DATA_DIR!, 'second') });
+      await write('b');
+      expect((await documents.getDocument(url))?.content_hash).toBe('b');
+      configure(options);
+      expect(await read()).toEqual([{ content_hash: 'a' }]);
+    })
+);
+test('inline constraint diagnostics omit record values', async () =>
+  withStore(async () => {
+    const pool = await getPool();
+    const insert = () =>
+      pool.withConnection(conn =>
+        promisifyRunParams(conn, 'INSERT INTO documents(url) VALUES (?)', ['secretRecordValue'])
+      );
+    await insert();
+    await expect(insert()).rejects.toThrow(/^MCP error -32603: Database error: database_failed$/);
+  }));
+test('inline read diagnostics omit SQL values', async () =>
+  withStore(async () => {
+    const pool = await getPool();
+    await expect(
+      pool.withConnection(conn => promisifyAll(conn, 'SELECT secretColumn FROM documents'))
+    ).rejects.toThrow(/^MCP error -32603: Database error: database_failed$/);
+  }));
+test('inline initialization omits filesystem paths', async () => {
+  configure({ ...trusted, DATA_DIR: join(process.cwd(), 'README.md', 'secretPath') });
+  await expect(initDuckDb()).rejects.toThrow(/^MCP error -32603: Database error: database_failed$/);
+});
+test('data directory initialization omits filesystem paths', async () => {
+  configure({ ...trusted, DATA_DIR: join(process.cwd(), 'README.md', 'secretPath') });
+  const { initializeDataDirectory } = await import('../../src/utils/dataDirectory');
+  await expect(initializeDataDirectory()).rejects.toThrow(/^database_failed$/);
 });
 
 test.each(['inline', 'worker'])(
