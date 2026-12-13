@@ -1,3 +1,4 @@
+import '../../fixtures/publicDeployment';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { mcpServer } from '../../../src/mcp/mcpServer';
@@ -11,6 +12,17 @@ import {
 import baseline from '../../fixtures/tools-baseline.json';
 
 jest.mock('../../../src/handlers', () => ({}));
+jest.mock('../../../src/core/security/capabilities', () => ({
+  capabilityState: () => ({
+    capabilities: {
+      httpExtraction: true,
+      browserExtraction: true,
+      screenshots: true,
+      semanticSearch: true,
+    },
+    reasons: {},
+  }),
+}));
 
 describe('tools/list schema parity', () => {
   let client: Client | undefined;

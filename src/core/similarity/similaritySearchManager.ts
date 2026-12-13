@@ -1,13 +1,20 @@
+import { resolveQuery, settleQueries } from './retrieval';
+import { textBytes } from '../content/textBytes';
+import { withCall, scope, type Settlement, type Budget } from '../security/budget';
 import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
-import { HttpStatusError } from '../errors';
+import { ControlError, HttpStatusError } from '../errors';
 import type pino from 'pino';
 import { getEnvironment } from '../../config/environment';
 import {
   EmbeddingIntegrationService,
+  unconfiguredChunks,
   type StoreWithEmbeddingsOptions,
 } from '../vector/embeddingIntegrationService';
 import { createEmbeddingProvider } from '../vector/embeddingProvider';
-import { consolidateOverlappingChunks } from '../content/chunkConsolidator';
+import {
+  consolidateOverlappingChunks,
+  type ConsolidatableChunk,
+} from '../content/chunkConsolidator';
 import { withTiming } from '../../utils/logger';
 import type { ContentChunk } from '../content/chunker';
 import {
@@ -19,6 +26,89 @@ import {
   DatabaseConnectionError,
   RateLimitError,
 } from './types';
+
+// Consolidation groups text. Only the original ranked rows supply retrieval
+// scores, including for nested and complementary merges.
+function consolidateRanked(rows: ConsolidatableChunk[]): ConsolidatedChunk[] {
+  const selected = new Map(rows.map(({ id, score }, rank) => [id, { score, rank }]));
+  const results = consolidateOverlappingChunks(rows).map(chunk => {
+    const sources = chunk.sourceChunkIds
+      .map(id => ({ id, ...selected.get(id)! }))
+      .sort((a, b) => a.rank - b.rank);
+    const { rank, score } = sources[0];
+    return {
+      rank,
+      chunk: {
+        ...chunk,
+        score,
+        ...(sources.length > 1 && {
+          scoreKind: 'merged_max' as const,
+          sourceScores: sources.map(({ id, score }) => ({ id, score })),
+        }),
+      },
+    };
+  });
+  return results.sort((a, b) => a.rank - b.rank).map(result => result.chunk);
+}
+
+// Each query pays for its ranked hits independently, including the joined path.
+function deliverLexical(entry: ReturnType<typeof resolveQuery>, owner: Budget) {
+  const delivered: typeof entry.results = [];
+  for (const chunk of entry.results) {
+    const pathBytes = textBytes(chunk.sectionPath?.join('|'));
+    let bytes = pathBytes + textBytes(chunk.text);
+    if (bytes > owner.remaining('textBytes')) {
+      entry.note = 'limit_exceeded';
+      const available = owner.remaining('textBytes') - pathBytes;
+      if (available <= 0) continue;
+      // Buffer.write stops before an incomplete UTF-8 scalar.
+      const prefix = Buffer.alloc(available);
+      const written = prefix.write(chunk.text);
+      if (!written) continue;
+      chunk.text = prefix.toString('utf8', 0, written);
+      bytes = pathBytes + written;
+    }
+    owner.charge('textBytes', bytes);
+    delivered.push(chunk);
+  }
+  entry.results = delivered;
+  return entry;
+}
+
+// Keep the direct Map API, while preserving duplicate queries and distinguishing
+// a rejected search from a successful empty ranking for the page handler.
+class SearchBatch extends Map<string, ConsolidatedChunk[]> {
+  readonly warnings: string[];
+
+  constructor(
+    queries: string[],
+    readonly attempts: (ConsolidatedChunk[] | undefined)[],
+    readonly budgets: (Budget | undefined)[],
+    readonly outcomes?: ReturnType<typeof resolveQuery>[]
+  ) {
+    super();
+    this.warnings = [...new Set(outcomes?.flatMap(entry => entry.warnings ?? []))];
+    // Only the Map collapses duplicates. Keep the largest paid delivery for
+    // lexical results, or the paid submission for a semantic search.
+    const payments = new Map<string, number>();
+    queries.forEach((query, i) => {
+      if (!budgets[i] && this.has(query)) return;
+      const owner = budgets[i];
+      if (owner) {
+        const payment = outcomes ? owner.used.textBytes : owner.used.queries;
+        if (payment < (payments.get(query) ?? 0)) return;
+        payments.set(query, payment);
+      }
+      const lexical = outcomes?.[i].results.map(({ id, text, sectionPath, score }) => ({
+        id,
+        text,
+        section_path: sectionPath?.join('|'),
+        score: score!,
+      }));
+      this.set(query, attempts[i] ?? lexical ?? []);
+    });
+  }
+}
 
 /**
  * Unified manager for similarity search operations.
@@ -89,9 +179,9 @@ export class SimilaritySearchManager {
 
       childLogger.debug('Similarity search manager initialized successfully');
       return new SimilaritySearchManager(embeddingService, childLogger);
-    } catch (error) {
+    } catch {
       childLogger.warn(
-        { error, correlationId: options.correlationId },
+        { reason: 'embedding_unavailable' },
         'Failed to initialize similarity search manager - graceful degradation'
       );
       return null;
@@ -112,7 +202,6 @@ export class SimilaritySearchManager {
   ): Promise<void> {
     const childLogger = this.logger.child({
       correlationId: options.correlationId,
-      url,
       chunkCount: chunks.length,
     });
 
@@ -142,68 +231,65 @@ export class SimilaritySearchManager {
     url: string,
     query: string,
     maxResults: number,
-    options: SimilaritySearchOptions = {}
+    options: SimilaritySearchOptions = {},
+    propagateFailure = false
   ): Promise<ConsolidatedChunk[]> {
-    const env = getEnvironment();
-    const childLogger = this.logger.child({
-      correlationId: options.correlationId,
-      url,
-      query,
-      maxResults,
-    });
-
-    try {
-      childLogger.debug('Performing similarity search');
-
-      // Generate embeddings and search
-      const searchResults = await this.embeddingService.searchSimilar(
-        url,
-        query,
+    return withCall(async () => {
+      scope().budget.validateQueries(query);
+      const env = getEnvironment();
+      const childLogger = this.logger.child({
+        correlationId: options.correlationId,
         maxResults,
-        options
-      );
+      });
 
-      // Filter by similarity threshold
-      const filteredResults = searchResults.filter(
-        result => result.score >= env.SIMILARITY_THRESHOLD
-      );
+      try {
+        childLogger.debug('Performing similarity search');
 
-      // Consolidate overlapping chunks
-      const consolidatedResults = consolidateOverlappingChunks(filteredResults);
+        // Generate embeddings and search
+        const searchResults = await this.embeddingService.searchSimilar(
+          url,
+          query,
+          maxResults,
+          options
+        );
 
-      childLogger.debug(
-        {
-          totalResults: searchResults.length,
-          filteredResults: filteredResults.length,
-          consolidatedResults: consolidatedResults.length,
-          threshold: env.SIMILARITY_THRESHOLD,
-        },
-        'Similarity search completed with consolidation'
-      );
+        // Filter by similarity threshold
+        if (searchResults.some(row => !Number.isFinite(row.score)))
+          throw new DatabaseError('invalid_score');
+        const filteredResults = searchResults.filter(
+          result => result.score >= env.SIMILARITY_THRESHOLD
+        );
 
-      return consolidatedResults.map(result => ({
-        id: result.id,
-        text: result.text,
-        score: result.score,
-        section_path: result.section_path,
-      }));
-    } catch (error) {
-      // Classify error for better handling upstream
-      const classifiedError = this.classifyError(error, url);
+        // Consolidate overlapping chunks
+        const consolidatedResults = consolidateRanked(filteredResults);
 
-      childLogger.warn(
-        {
-          error: classifiedError,
-          errorType: classifiedError.type,
-          retryable: classifiedError.retryable,
-        },
-        'Similarity search failed - returning empty results'
-      );
+        childLogger.debug(
+          {
+            totalResults: searchResults.length,
+            filteredResults: filteredResults.length,
+            consolidatedResults: consolidatedResults.length,
+            threshold: env.SIMILARITY_THRESHOLD,
+          },
+          'Similarity search completed with consolidation'
+        );
 
-      // Return empty results for graceful degradation
-      // Upstream can detect this and use fallback logic
-      return [];
-    }
+        return consolidatedResults;
+      } catch (error) {
+        const classifiedError = this.classifyError(error);
+
+        childLogger.warn(
+          {
+            reason: 'query_failed',
+            errorType: classifiedError.type,
+            retryable: classifiedError.retryable,
+          },
+          'Similarity search failed - returning empty results'
+        );
+
+        if (propagateFailure) throw error;
+        return [];
+      }
+    });
   }
 
   /**
@@ -223,57 +309,81 @@ export class SimilaritySearchManager {
     queries: string[],
     url: string,
     maxResults: number,
-    options: SimilaritySearchOptions & { concurrency?: number } = {}
-  ): Promise<Map<string, ConsolidatedChunk[]>> {
-    const env = getEnvironment();
-    const concurrency = options.concurrency || env.CONCURRENCY;
-    const childLogger = this.logger.child({
-      correlationId: options.correlationId,
-      url,
-      queryCount: queries.length,
-      concurrency,
-    });
+    options: SimilaritySearchOptions & { concurrency?: number } = {},
+    settlement?: Settlement
+  ): Promise<SearchBatch> {
+    return withCall(async () => {
+      const { budget } = scope();
+      if (queries.length > 1) budget.validateQueryShape(queries);
+      else budget.validateQueries(queries);
+      const concurrency = Math.min(
+        options.concurrency ?? budget.limits.concurrency,
+        budget.limits.concurrency
+      );
+      const childLogger = this.logger.child({
+        correlationId: options.correlationId,
+        queryCount: queries.length,
+        concurrency,
+      });
 
-    childLogger.debug('Starting parallel similarity searches');
+      childLogger.debug('Starting parallel similarity searches');
 
-    const results = new Map<string, ConsolidatedChunk[]>();
-
-    // Process queries in batches for controlled concurrency
-    await withTiming(childLogger, 'manager.searchMultiple', async () => {
-      for (let i = 0; i < queries.length; i += concurrency) {
-        const batch = queries.slice(i, i + concurrency);
-        const batchNumber = Math.floor(i / concurrency) + 1;
-
-        childLogger.debug({ batchNumber, batchSize: batch.length }, 'Processing query batch');
-
-        // TRUE parallel processing within batch
-        const batchResults = await Promise.allSettled(
-          batch.map(query => this.searchSimilar(url, query, maxResults, options))
-        );
-
-        // Collect results
-        batch.forEach((query, index) => {
-          const result = batchResults[index];
-          if (result.status === 'fulfilled') {
-            results.set(query, result.value);
-          } else {
-            childLogger.warn({ error: result.reason, query }, 'Query search failed in batch');
-            results.set(query, []); // Empty results for failed queries
-          }
-        });
+      // The page handler resolves its own lexical fallback. Direct batches
+      // share one eligible read and retain the semantic attempt positions.
+      if (!settlement && queries.length && budget.remaining('queries')) {
+        let chunks;
+        try {
+          chunks = await unconfiguredChunks(url, options);
+        } catch (error) {
+          if (!(error instanceof ControlError && error.reason === 'limit_exceeded')) throw error;
+          // A failed shared read still settles each funded occurrence.
+          // Undefined is reserved for the normal semantic path.
+          chunks = null;
+        }
+        if (chunks !== undefined) {
+          const eligible = chunks ?? undefined;
+          const { attempts, budgets } = await settleQueries(
+            queries,
+            async query => {
+              const { budget: owner } = scope();
+              owner.queries(query);
+              const entry = resolveQuery(query, undefined, eligible, maxResults, true);
+              return deliverLexical(entry, owner);
+            },
+            concurrency
+          );
+          const outcomes = attempts.map(
+            (entry, i) => entry ?? resolveQuery(queries[i], undefined, undefined, maxResults)
+          );
+          return new SearchBatch(
+            queries,
+            queries.map(() => undefined),
+            budgets,
+            outcomes
+          );
+        }
       }
+
+      const { attempts, budgets } = await withTiming(childLogger, 'manager.searchMultiple', () =>
+        settleQueries(
+          settlement ?? queries,
+          query => this.searchSimilar(url, query, maxResults, options, true),
+          concurrency
+        )
+      );
+      const results = new SearchBatch(queries, attempts, budgets);
+
+      childLogger.info(
+        {
+          totalQueries: queries.length,
+          successfulQueries: Array.from(results.values()).filter(r => r.length > 0).length,
+          successRate: `${((results.size / queries.length) * 100).toFixed(1)}%`,
+        },
+        'Parallel similarity searches completed'
+      );
+
+      return results;
     });
-
-    childLogger.info(
-      {
-        totalQueries: queries.length,
-        successfulQueries: Array.from(results.values()).filter(r => r.length > 0).length,
-        successRate: `${((results.size / queries.length) * 100).toFixed(1)}%`,
-      },
-      'Parallel similarity searches completed'
-    );
-
-    return results;
   }
 
   /**
@@ -284,11 +394,8 @@ export class SimilaritySearchManager {
     try {
       await this.embeddingService.close();
       this.logger.debug('Similarity search manager closed');
-    } catch (error) {
-      this.logger.warn(
-        { error: error instanceof Error ? error.message : String(error) },
-        'Error closing embedding service - continuing anyway'
-      );
+    } catch {
+      this.logger.warn({ reason: 'failed' }, 'Error closing embedding service - continuing anyway');
       // Don't throw - cleanup failures shouldn't crash the application
     }
   }
@@ -298,45 +405,14 @@ export class SimilaritySearchManager {
    *
    * @private
    */
-  private classifyError(error: unknown, url: string): SimilaritySearchError {
-    if (!(error instanceof Error)) {
-      return new SimilaritySearchError(
-        `Unknown error during similarity search for ${url}`,
-        'embedding',
-        false,
-        error instanceof Error ? error : new Error(String(error))
-      );
-    }
-
-    if (error instanceof TimeoutError || error instanceof NetworkError) {
-      return new NetworkTimeoutError(
-        `Network failure during similarity search for ${url}`,
-        30000,
-        error
-      );
-    }
+  private classifyError(error: unknown): SimilaritySearchError {
+    if (error instanceof TimeoutError || error instanceof NetworkError)
+      return new NetworkTimeoutError('network_error', 30000);
     if (error instanceof HttpStatusError) {
-      if (error.status === 429)
-        return new RateLimitError(
-          `Rate limit during similarity search for ${url}`,
-          error.retryAfterMs ?? 0,
-          error
-        );
-      return new EmbeddingServiceError(`Embedding service error for ${url}`, error.status, error);
+      if (error.status === 429) return new RateLimitError('rate_limited', error.retryAfterMs ?? 0);
+      return new EmbeddingServiceError('embedding_unavailable', error.status);
     }
-    if (error instanceof DatabaseError) {
-      return new DatabaseConnectionError(
-        `Database error during similarity search for ${url}`,
-        error
-      );
-    }
-
-    // Generic similarity search error
-    return new SimilaritySearchError(
-      `Similarity search failed for ${url}: ${error.message}`,
-      'embedding',
-      false,
-      error
-    );
+    if (error instanceof DatabaseError) return new DatabaseConnectionError('database_failed');
+    return new SimilaritySearchError('query_failed', 'embedding');
   }
 }

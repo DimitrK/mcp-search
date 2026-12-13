@@ -15,7 +15,7 @@ describe('Environment Configuration', () => {
 
   beforeEach(() => {
     // Reset environment for each test
-    process.env = { ...originalEnv };
+    process.env = { ...originalEnv, ALLOW_SEARCH_DISCLOSURE: 'true' };
     clearEnvironmentCache();
   });
 

@@ -17,9 +17,8 @@ export class NetworkError extends McpError {
 }
 
 export class ExtractionError extends McpError {
-  constructor(message: string, url?: string) {
-    const urlInfo = url ? ` for URL: ${url}` : '';
-    super(ErrorCode.InternalError, `Content extraction failed: ${message}${urlInfo}`);
+  constructor(message: string, _url?: string) {
+    super(ErrorCode.InternalError, `Content extraction failed: ${message}`);
   }
 }
 

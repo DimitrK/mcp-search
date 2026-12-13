@@ -1,8 +1,11 @@
-export interface ConsolidatedChunk {
+import type { RelevantChunkType } from '../../mcp/schemas';
+
+export interface ConsolidatedChunk extends Pick<RelevantChunkType, 'scoreKind' | 'sourceScores'> {
   id: string;
   text: string;
   score: number;
   section_path?: string;
+  sourceChunkIds?: string[];
 }
 
 export interface SimilaritySearchOptions {

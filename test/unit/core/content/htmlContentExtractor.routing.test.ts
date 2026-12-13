@@ -5,6 +5,11 @@ import { extractWithCheerio } from '../../../../src/core/content/extractors/chee
 import { extractWithSpa } from '../../../../src/core/content/extractors/spaExtractor';
 import { extractWithRaw } from '../../../../src/core/content/extractors/rawExtractor';
 
+// Keep the routing doubles in this Jest realm. Worker dispatch has separate real-worker tests.
+jest.mock('../../../../src/core/content/inlineExtraction', () => ({
+  canExtractInline: () => true,
+}));
+
 jest.mock('../../../../src/core/content/extractors/readabilityExtractor', () => ({
   extractWithReadability: jest.fn(async () => null),
 }));

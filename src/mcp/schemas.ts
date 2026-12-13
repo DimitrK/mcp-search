@@ -65,8 +65,16 @@ export const RelevantChunk = z.object({
     .number()
     .optional()
     .describe(
-      'Similarity score between 0-1 indicating relevance to the search query (1.0 = perfect match). Omitted when no query is provided (returning all chunks).'
+      'Selected cosine, maximum source cosine for a merge, or 0.5 for a lexical result. Omitted without a query.'
     ),
+  scoreKind: z
+    .literal('merged_max')
+    .optional()
+    .describe('Merged score is the largest source cosine.'),
+  sourceScores: z
+    .array(z.object({ id: z.string(), score: z.number() }))
+    .optional()
+    .describe('Original chunk IDs and selected cosine scores in rank order for a merged result.'),
   sectionPath: z
     .array(z.string())
     .optional()
@@ -184,7 +192,10 @@ export const SearchResultWithSimilarity = z.object({
   error: z.unknown().optional(),
 });
 
+const retrievalWarnings = z.array(z.enum(['embedding_unavailable', 'raw_fallback'])).optional();
+
 export const SearchOutput = z.object({
+  warnings: retrievalWarnings,
   queries: z.array(SearchResultWithSimilarity),
 });
 
@@ -273,6 +284,12 @@ export const ReadFromPageOutput = z.object({
     .array(
       z.object({
         query: z.string().describe('The search query that was executed'),
+        outcome: z
+          .enum(['semantic_match', 'hybrid_match', 'lexical_match', 'no_match', 'not_attempted'])
+          .optional(),
+        method: z.enum(['semantic', 'lexical', 'hybrid']).optional(),
+        warnings: retrievalWarnings,
+        note: z.string().optional(),
         results: z
           .array(RelevantChunk)
           .describe(
@@ -281,7 +298,7 @@ export const ReadFromPageOutput = z.object({
       })
     )
     .describe('Array of query results, one per input query'),
-  warnings: z.array(z.enum(['embedding_unavailable', 'raw_fallback'])).optional(),
+  warnings: retrievalWarnings,
   note: z
     .string()
     .optional()

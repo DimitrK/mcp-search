@@ -1,0 +1,232 @@
+import { Settlement, checkDeadline, requireLimit, type Budget } from '../security/budget';
+import type { RelevantChunkType } from '../../mcp/schemas';
+
+interface Evidence {
+  query: string;
+  source: string;
+  text: string;
+  score: number;
+  offset?: number;
+}
+
+interface Capacity {
+  bytes: number;
+  tokens: number;
+}
+
+interface Portion {
+  text: string;
+  truncated: boolean;
+  cursor?: number;
+}
+
+const responseBytes = 24 * 1024;
+const responseTokens = 2000;
+const poolTokens = 2400;
+const sourceTokens = 800;
+const preference = 100;
+const charsPerToken = 4;
+
+// The caller supplies only eligible candidates and the capacity left after
+// mandatory fields. Offsets count raw UTF-8 bytes. The response pays for
+// JSON escapes as well. A scalar is indivisible in either representation.
+function allocate(
+  rows: (Evidence & { occurrence: number; workBytes?: number })[],
+  capacity: Capacity,
+  sourceLimit = sourceTokens
+): Portion[] {
+  let bytes = Math.min(responseBytes, capacity.bytes);
+  let unitsLeft = Math.min(responseTokens, poolTokens, capacity.tokens) * charsPerToken;
+  const bySource = new Map<string, number>();
+  const byQuery = new Map<number, Map<string, number>>();
+  for (const { occurrence, source } of rows) {
+    if (!byQuery.has(occurrence)) byQuery.set(occurrence, new Map());
+    byQuery.get(occurrence)!.set(source, 0);
+  }
+  const states = rows.map(
+    ({ source, text, query, score, occurrence, offset = 0, workBytes = Infinity }) => {
+      requireLimit(Number.isSafeInteger(offset) && offset >= 0);
+      const raw = offset ? Buffer.from(text) : undefined;
+      if (raw) requireLimit(offset <= raw.length && (raw[offset] & 192) !== 128);
+      const rest = raw ? raw.toString('utf8', offset) : text;
+      return { source, query, score, occurrence, offset, rest, workBytes, units: 0, delivered: 0 };
+    }
+  );
+  const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const ranked = [...states].sort(
+    (a, b) =>
+      b.score - a.score ||
+      compare(a.query, b.query) ||
+      compare(a.source, b.source) ||
+      a.occurrence - b.occurrence
+  );
+  // Continuations know their scores up front. Reserve source shares before
+  // reading any text, including an exhausted or empty continuation.
+  const sourceOwners = new Map<string, Set<number>>();
+  for (const { source, occurrence, workBytes } of ranked) {
+    if (!workBytes) continue;
+    if (!sourceOwners.has(source)) sourceOwners.set(source, new Set());
+    sourceOwners.get(source)!.add(occurrence);
+  }
+  for (const floor of [preference, Infinity]) {
+    for (const state of ranked) {
+      checkDeadline();
+      const { source, occurrence, rest } = state;
+      let used = bySource.get(source) ?? 0;
+      const sources = byQuery.get(occurrence)!;
+      let spent = sources.get(source)!;
+      const owners = sourceOwners.get(source);
+      if (!owners?.has(occurrence)) continue;
+      const grant =
+        owners.values().next().value === occurrence
+          ? sourceLimit - preference * (owners.size - 1)
+          : preference;
+      const limit = Math.min(grant, Math.floor(floor / sources.size));
+      for (const point of rest.slice(state.units)) {
+        const extra =
+          Math.ceil((state.units + point.length) / charsPerToken) -
+          Math.ceil(state.units / charsPerToken);
+        if (used + extra > sourceLimit || spent + extra > limit) break;
+        const escaped = JSON.stringify(point);
+        if (escaped.length - 2 > unitsLeft) break;
+        const cost = Buffer.byteLength(escaped) - 2;
+        const size = Buffer.byteLength(point);
+        if (cost > bytes || state.delivered + size > state.workBytes) break;
+        state.units += point.length;
+        state.delivered += size;
+        bytes -= cost;
+        unitsLeft -= escaped.length - 2;
+        used += extra;
+        spent += extra;
+      }
+      bySource.set(source, used);
+      sources.set(source, spent);
+    }
+  }
+  return states.map(({ rest, offset, units, delivered }) => {
+    const truncated = units < rest.length;
+    return {
+      text: rest.slice(0, units),
+      truncated,
+      ...(truncated && delivered > 0 && { cursor: offset + delivered }),
+    };
+  });
+}
+
+// Continuations are new calls. Only the trusted reader supplies eligible
+// text and an offset. No caller-supplied offset conveys authorization.
+export function settleEvidence(rows: Evidence[], capacity: Capacity) {
+  const settlement = new Settlement(rows.map(row => row.query));
+  const owners = settlement.owners;
+  const portions = allocate(
+    rows.map((row, i) => ({
+      ...row,
+      occurrence: i,
+      workBytes: owners[i]?.remaining('textBytes') ?? 0,
+    })),
+    capacity
+  );
+  portions.forEach(({ text }, i) => {
+    owners[i]?.queries(rows[i].query);
+    owners[i]?.charge('textBytes', Buffer.byteLength(text));
+  });
+  return portions;
+}
+
+interface Group {
+  occurrence: number;
+  query: string;
+  source: string;
+  chunks: RelevantChunkType[];
+  truncate: () => void;
+}
+
+// Rank all completed results before delivery. A display title or metadata
+// never participates in admission. Keep the provider's presentation order.
+export function deliverEvidence<T>(
+  groups: Group[],
+  payload: { queries: T[]; warnings?: string[]; note?: string },
+  owners: (Budget | undefined)[],
+  compact: (occurrence: number, omitEvidence: boolean) => T
+) {
+  const rows = groups.flatMap(({ occurrence, query, source, chunks, truncate }) =>
+    chunks.map(chunk => ({
+      query,
+      source,
+      occurrence,
+      score: chunk.score ?? 0,
+      text: chunk.text,
+      chunk,
+      truncate,
+    }))
+  );
+  // Measure the exact response skeleton. Reserve the larger of the two
+  // truncation markers for each group before admitting any evidence.
+  const chunks = new Set(rows.map(row => row.chunk));
+  const frame = (part: unknown) =>
+    JSON.stringify(part, function (key, value) {
+      if (key === 'text' && chunks.has(this)) return '';
+      return typeof value === 'bigint' ? value.toString() : value;
+    });
+  // A sibling may add a degradation notice or return no chunks at all.
+  // Reserve common fields once, then measure each entry against only its
+  // own share. Missing owners still require space for their failure records.
+  const header = frame({
+    ...payload,
+    queries: [],
+    warnings: ['raw_fallback', 'embedding_unavailable'],
+    note: undefined,
+  });
+  const common =
+    Math.max(0, payload.queries.length - 1) +
+    Math.max(160, Buffer.byteLength(frame(payload.note ?? '')) + 8);
+  let bytes = responseBytes - Buffer.byteLength(header) - common;
+  let units = responseTokens * charsPerToken - header.length - common;
+  const entries = payload.queries.map((_, i) => frame(compact(i, false)));
+  entries.forEach((entry, i) => {
+    if (owners[i]) return;
+    bytes -= Buffer.byteLength(entry);
+    units -= entry.length;
+  });
+  const count = owners.filter(Boolean).length;
+  entries.forEach((entry, occurrence) => {
+    const owner = owners[occurrence];
+    if (!owner) return;
+    const selected = rows.filter(row => row.occurrence === occurrence);
+    const byteShare = Math.floor(bytes / count);
+    const unitShare = Math.floor(units / count);
+    const markers =
+      groups.filter(group => group.occurrence === occurrence).length * ',"note":"truncated"'.length;
+    const capacity = {
+      bytes: byteShare - Buffer.byteLength(entry) - markers,
+      tokens: Math.floor((unitShare - entry.length - markers) / charsPerToken),
+    };
+    if (capacity.bytes < 0 || capacity.tokens < 0) {
+      // Oversized mandatory fields must not revoke a sibling's success.
+      const minimal = compact(occurrence, true);
+      const encoded = frame(minimal);
+      requireLimit(encoded.length <= unitShare && Buffer.byteLength(encoded) <= byteShare);
+      payload.queries[occurrence] = minimal;
+      return;
+    }
+    // Sources can coincide even when a sibling never finishes its crawl.
+    // Keep the 100-token preference for each owner. The first admitted
+    // occurrence owns the surplus. Rank eligible chunks within that grant.
+    const sourceLimit = owner.allowance?.rank
+      ? preference
+      : sourceTokens - preference * (count - 1);
+    const portions = allocate(selected, capacity, sourceLimit);
+    portions.forEach(({ text, truncated }, i) => {
+      if (!truncated) return;
+      selected[i].truncate();
+      selected[i].chunk.text = text;
+    });
+    // Restore optional display data only when the complete representation fits.
+    const full = JSON.stringify(payload.queries[occurrence]);
+    if (full.length > unitShare || Buffer.byteLength(full) > byteShare)
+      payload.queries[occurrence] = compact(occurrence, false);
+  });
+  for (const { chunks } of groups) {
+    for (let i = chunks.length - 1; i >= 0; i--) if (!chunks[i].text) chunks.splice(i, 1);
+  }
+}

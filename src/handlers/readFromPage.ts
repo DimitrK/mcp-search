@@ -1,3 +1,28 @@
+import {
+  settleQueries,
+  resolveQuery,
+  allPathsMissed,
+  type SemanticAttempts,
+} from '../core/similarity/retrieval';
+import { boundedCosine, unitVector } from '../core/vector/validateVector';
+import { deliverEvidence } from '../core/similarity/evidence';
+import { textBytes } from '../core/content/textBytes';
+import {
+  Settlement,
+  type PageToken,
+  withPage,
+  scope,
+  checkDeadline,
+} from '../core/security/budget';
+import {
+  flows,
+  admitRecord,
+  eligibleRecord,
+  hasDecision,
+  admittedIndexDimension,
+} from '../core/security/policy';
+import { createEmbeddingProvider } from '../core/vector/embeddingProvider';
+import { assertPublicHttpUrl } from '../core/security/publicHttpUrl';
 import type pino from 'pino';
 import { getPageText, rememberPageText, type PageText } from '../core/content/pageTextCache';
 import { findOnPage } from '../core/content/findOnPage';
@@ -9,14 +34,12 @@ import {
   type ReadFromPageOutputType,
   type RelevantChunkType,
 } from '../mcp/schemas';
-import { FetchOptions, FetchResult, fetchUrl } from '../core/content/httpContentFetcher';
-import { extractContent } from '../core/content/htmlContentExtractor';
-import { extractMetadata } from '../core/content/metadata';
-import { semanticChunker } from '../core/content/chunker';
+import { fetchUrl } from '../core/content/httpContentFetcher';
+import { preparePage } from '../core/content/pageProcessor';
 import { getDocument, type DocumentRow } from '../core/vector/store/documents';
 import { getAllChunksByUrl } from '../core/vector/store/chunks';
 import { normalizeUrl } from '../utils/urlValidator';
-import { generateCorrelationId, withTiming } from '../utils/logger';
+import { generateCorrelationId } from '../utils/logger';
 import { getEnvironment } from '../config/environment';
 import { DatabaseError, EmbeddingError } from '../mcp/errors';
 import { toolErrorResult, UrlInputError, type WarningCode, type ToolResult } from '../core/errors';
@@ -24,46 +47,6 @@ import { sha256Hex } from '../utils/contentHash';
 import { SimilaritySearchManager } from '../core/similarity/similaritySearchManager';
 import { RelevantChunkMapper } from '../core/similarity/mappers/relevantChunkMapper';
 import type { HandlerContext } from '../mcp/mcpServer';
-
-/**
- * Determines if a query parameter is effectively empty
- * Handles: undefined, null, empty string, empty array, arrays with empty/null elements
- */
-function isQueryEmpty(query: string | string[] | undefined): boolean {
-  if (query === undefined || query === null) return true;
-  if (typeof query === 'string') return query.trim() === '';
-  if (Array.isArray(query)) {
-    return query.length === 0 || query.every(q => !q || (typeof q === 'string' && q.trim() === ''));
-  }
-  return false;
-}
-
-function filterChunksByQuery<T extends { text: string }>(chunks: T[], query: string): T[] {
-  const terms = query
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(term => term.length > 0);
-
-  return chunks.filter(chunk => {
-    const text = chunk.text.toLowerCase();
-    return terms.some(term => text.includes(term));
-  });
-}
-
-async function searchFallbackChunks(
-  url: string,
-  queries: string[],
-  maxResults: number,
-  correlationId: string
-): Promise<{ query: string; results: RelevantChunkType[] }[]> {
-  const chunks = await getAllChunksByUrl(url, { correlationId });
-  return queries.map(query => {
-    const matches = filterChunksByQuery(chunks, query)
-      .slice(0, maxResults)
-      .map(chunk => ({ ...chunk, score: 0.5 }));
-    return { query, results: RelevantChunkMapper.mapChunksToRelevant(matches) };
-  });
-}
 
 const pendingReadsByUrl = new Map<string, Promise<void>>();
 
@@ -74,19 +57,23 @@ async function acquirePageRead(url: string, log: pino.Logger): Promise<() => voi
     release = resolve;
   });
   pendingReadsByUrl.set(url, pending);
-  if (previous) log.debug({ url }, 'Waiting for page read');
+  if (previous) log.debug({ reason: 'page_wait' });
   await previous;
-  return () => {
+  const { signal } = scope();
+  const finish = () => {
+    signal.removeEventListener('abort', finish);
     if (pendingReadsByUrl.get(url) === pending) pendingReadsByUrl.delete(url);
     release();
   };
+  if (signal.aborted) finish();
+  else signal.addEventListener('abort', finish, { once: true });
+  return finish;
 }
 
-async function findResponse(
+function findResponse(
   input: Pick<ReadFromPageInputType, 'url' | 'includeMetadata'>,
   find: FindInputType,
-  page: PageText,
-  context?: HandlerContext
+  page: PageText
 ) {
   const result = findOnPage(page, find);
   const response: FindPageOutputType = {
@@ -96,355 +83,397 @@ async function findResponse(
     ...(page.raw && { warnings: ['raw_fallback'], note: page.note }),
     ...result,
   };
-  await context?.sendProgress(100, 100, 'Completed');
-  return { content: [{ type: 'text' as const, text: JSON.stringify(response, null, 2) }] };
+  const costs = page.responseBytes;
+  const bytes = costs
+    ? Buffer.byteLength(input.url) +
+      costs.title +
+      (input.includeMetadata ? costs.metadata : 0) +
+      textBytes(response.matches) +
+      textBytes(response.note) +
+      textBytes(response.warnings)
+    : textBytes(response);
+  scope().budget.charge('textBytes', bytes);
+  return { content: [{ type: 'text' as const, text: JSON.stringify(response) }] };
 }
 
 export async function handleReadFromPage(
   args: unknown,
   logger: pino.Logger,
-  context?: HandlerContext
+  context?: HandlerContext,
+  signal?: AbortSignal
 ): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
+  const started = performance.now();
   const input = ReadFromPageInput.parse(args);
-  const correlationId = generateCorrelationId();
-  const childLogger = logger.child({ correlationId });
-
-  childLogger.debug(
-    {
-      url: input.url,
-      queryCount: Array.isArray(input.query) ? input.query.length : 1,
-      maxResults: input.maxResults,
-      forceRefresh: input.forceRefresh,
-    },
-    'Processing read from page request'
-  );
-
-  let normalizedUrl: string;
-  try {
-    normalizedUrl = normalizeUrl(input.url);
-  } catch {
-    const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(input.url)?.[0].toLowerCase();
-    return toolErrorResult(
-      new UrlInputError(
+  const validateUrl = () => {
+    let url: string;
+    try {
+      url = normalizeUrl(input.url);
+    } catch {
+      const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(input.url)?.[0].toLowerCase();
+      throw new UrlInputError(
         scheme && ['file:', 'data:', 'javascript:', 'ftp:'].includes(scheme)
           ? 'unsupported_scheme'
           : 'invalid_url'
-      )
-    );
-  }
-  let env: ReturnType<typeof getEnvironment>;
-  try {
-    env = getEnvironment();
-  } catch (cause) {
-    return toolErrorResult(cause);
-  }
-  let searchManager: SimilaritySearchManager | null = null;
-  let unindexedChunks: RelevantChunkType[] | undefined;
-  let note: string | undefined;
-  const warnings: WarningCode[] = [];
-
-  // Keep the conditional request, index replacement and all queries on the same page version.
-  const releasePageRead = await acquirePageRead(normalizedUrl, childLogger);
-  try {
-    // Phase 1: Content Fetching & Caching Logic
-    await context?.sendProgress(0, 100, 'Checking cache...');
-    if (input.find && !input.forceRefresh) {
-      const cached = getPageText(normalizedUrl);
-      if (cached) return await findResponse(input, input.find, cached, context);
+      );
     }
-    const { shouldProcess, existingDoc } = await withTiming(
-      childLogger,
-      'cache.check',
-      async () => {
-        if (input.find) return { shouldProcess: true, existingDoc: null };
-        if (input.forceRefresh) {
-          childLogger.debug({}, 'Force refresh requested - bypassing cache');
-          return { shouldProcess: true, existingDoc: null };
+    assertPublicHttpUrl(url);
+    return url;
+  };
+  const find = input.find;
+  let checkedUrl: string | undefined;
+  const cached =
+    find && !input.forceRefresh && !context
+      ? () => {
+          checkedUrl = validateUrl();
+          if (pendingReadsByUrl.has(checkedUrl)) return;
+          const page = getPageText(checkedUrl);
+          if (!page) return;
+          scope().budget.charge('textBytes', page.bytes);
+          return findResponse(input, find, page);
         }
-
-        const existing = await getDocument(normalizedUrl);
-        if (!existing) {
-          childLogger.debug({}, 'No cached document found - fetching fresh');
-          return { shouldProcess: true, existingDoc: null };
-        }
-
-        childLogger.debug(
-          {
-            lastCrawled: existing.last_crawled,
-            etag: existing.etag,
-          },
-          'Found cached document - making conditional request'
-        );
-
-        // Always make conditional requests when we have cached content
-        // This allows for 304 responses when content hasn't changed
-        return { shouldProcess: true, existingDoc: existing };
+      : undefined;
+  return withPage(
+    async token => {
+      const admission = Settlement.forPage(input.query);
+      const url = checkedUrl ?? validateUrl();
+      const correlationId = generateCorrelationId();
+      const log = logger.child({ correlationId });
+      // No shared promise, URL key or cached extraction for transient reads.
+      const release = flows().retain ? await acquirePageRead(url, log) : undefined;
+      try {
+        checkDeadline();
+        return await retrieve(input, url, log, correlationId, token, admission, context);
+      } finally {
+        release?.();
       }
-    );
+    },
+    { cached, signal, started }
+  ).catch(error => toolErrorResult(error));
+}
 
-    let fetchResult: FetchResult;
-    let documentMetadata: DocumentRow | undefined;
+type Matches = ReadFromPageOutputType['queries'];
 
-    if (shouldProcess) {
-      // Fetch content (potentially with conditional GET)
-      await context?.sendProgress(10, 100, 'Fetching content...');
-      fetchResult = await withTiming(childLogger, 'content.fetch', async () => {
-        const fetchOptions: FetchOptions = {};
-        if (existingDoc?.etag && !input.forceRefresh) {
-          fetchOptions.etag = existingDoc.etag;
-        }
+function outputBytes(chunks: RelevantChunkType[]) {
+  return chunks.reduce(
+    (sum, chunk) => sum + textBytes(chunk.text) + textBytes(chunk.sectionPath),
+    0
+  );
+}
 
-        return await fetchUrl(normalizedUrl, fetchOptions);
-      });
-
-      if (fetchResult.notModified) {
-        childLogger.debug({}, 'Content not modified - using cached chunks');
-        if (!existingDoc) {
-          throw new Error(
-            'Internal error: Expected cached document but none found for 304 response'
-          );
-        }
-        documentMetadata = existingDoc;
-      } else {
-        // Phase 2: Content Processing Pipeline
-        await context?.sendProgress(30, 100, 'Extracting content...');
-        const extractionResult = await withTiming(childLogger, 'content.extract', async () => {
-          childLogger.debug({ contentLength: fetchResult.bodyText.length }, 'Extracting content');
-          return await extractContent(fetchResult.bodyText, normalizedUrl);
-        });
-        if (extractionResult.extractionMethod === 'raw') {
-          warnings.push('raw_fallback');
-          note = extractionResult.note;
-        }
-        const metadata = extractMetadata(extractionResult.renderedHtml ?? fetchResult.bodyText, {
-          url: normalizedUrl,
-          extraction: extractionResult,
-        });
-
-        const page = rememberPageText(normalizedUrl, extractionResult, metadata);
-        if (input.find) return await findResponse(input, input.find, page, context);
-
-        await context?.sendProgress(40, 100, 'Chunking content...');
-        const chunks = await withTiming(childLogger, 'content.chunk', async () => {
-          const chunkingOptions = {
-            maxTokens: env.EMBEDDING_TOKENS_SIZE,
-            overlapPercentage: 15, // 15% overlap as per specification
-          };
-
-          childLogger.debug(
-            {
-              contentLength: extractionResult.textContent.length,
-              extractionMethod: extractionResult.extractionMethod,
-            },
-            'Chunking content'
-          );
-
-          return semanticChunker.chunk(extractionResult, chunkingOptions, normalizedUrl);
-        });
-
-        // Phase 3: Embedding Integration
-        await context?.sendProgress(50, 100, 'Generating embeddings...');
-        const document = {
-          title: metadata.title ?? undefined,
-          metadata,
-          etag: fetchResult.etag,
-          last_modified: fetchResult.lastModified,
-          content_hash: sha256Hex(extractionResult.textContent),
-        };
-        let indexed = false;
-        try {
-          searchManager = await SimilaritySearchManager.create(childLogger, {
-            correlationId,
-          });
-
-          if (searchManager) {
-            await withTiming(childLogger, 'embedding.store', async () => {
-              childLogger.debug({ chunkCount: chunks.length }, 'Storing content with embeddings');
-              await searchManager!.storeWithEmbeddings(normalizedUrl, chunks, {
-                correlationId,
-                document,
-              });
-            });
-
-            indexed = true;
-            childLogger.debug({}, 'Content processing completed successfully');
-          }
-        } catch (embeddingError) {
-          childLogger.warn(
-            { error: embeddingError },
-            'Embedding service failed - continuing with degraded functionality'
-          );
-        }
-        if (!indexed) {
-          note = 'Embedding service unavailable; returning content without semantic search';
-          warnings.push('embedding_unavailable');
-          unindexedChunks = chunks.map(chunk => ({
-            id: chunk.id,
-            text: chunk.text,
-            sectionPath: chunk.sectionPath.length > 0 ? [chunk.sectionPath.join(' > ')] : undefined,
-          }));
-        }
-
-        documentMetadata = {
-          ...document,
-          url: normalizedUrl,
-          last_crawled: new Date().toISOString(),
-        };
-      }
-    }
-
-    // Phase 4: Query Processing & Similarity Search
-    const hasQuery = !isQueryEmpty(input.query);
-
-    let queryResults: { query: string; results: RelevantChunkType[] }[];
-
-    if (!hasQuery) {
-      // No query provided - return all chunks in document order without similarity scoring
-      await context?.sendProgress(70, 100, 'Retrieving all page content...');
-      childLogger.debug({}, 'No query provided - returning all chunks in document order');
-
-      queryResults = await withTiming(childLogger, 'query.getAllChunks', async () => {
-        if (unindexedChunks) return [{ query: '', results: unindexedChunks }];
-        try {
-          const allChunks = await getAllChunksByUrl(normalizedUrl, { correlationId });
-
-          childLogger.info(
-            { totalChunks: allChunks.length },
-            'Retrieved all chunks without query filter'
-          );
-
-          return [
-            {
-              query: '', // Empty query string to indicate full content retrieval
-              results: allChunks.map(chunk => ({
-                id: chunk.id,
-                text: chunk.text,
-                // score field omitted when no similarity search performed
-                sectionPath: chunk.section_path ? chunk.section_path.split('|') : undefined,
-              })),
-            },
-          ];
-        } catch (error) {
-          childLogger.warn({ error }, 'Failed to retrieve all chunks');
-          throw error;
-        }
-      });
-    } else {
-      // Query provided - perform similarity search
-      await context?.sendProgress(70, 100, 'Processing similarity search...');
-      const rawQueries = Array.isArray(input.query) ? input.query : [input.query!];
-      // Filter out any null/undefined/empty queries that might have slipped through
-      const queries = rawQueries.filter(q => q && typeof q === 'string' && q.trim() !== '');
-
-      queryResults = await withTiming(childLogger, 'query.process', async () => {
-        if (unindexedChunks) {
-          const chunks = unindexedChunks;
-          return queries.map(query => ({
-            query,
-            results: filterChunksByQuery(chunks, query)
-              .slice(0, input.maxResults)
-              .map(chunk => ({ ...chunk, score: 0.5 })),
-          }));
-        }
-
-        if (searchManager) {
-          try {
-            const similarityResults = await searchManager.searchMultiple(
-              queries,
-              normalizedUrl,
-              input.maxResults,
-              { correlationId }
-            );
-
-            return queries.map(query => ({
-              query,
-              results: RelevantChunkMapper.mapChunksToRelevant(similarityResults.get(query) || []),
-            }));
-          } catch (queryError) {
-            childLogger.warn({ error: queryError }, 'Similarity search failed');
-            if (
-              queryError instanceof EmbeddingError ||
-              (queryError instanceof Error &&
-                'type' in queryError &&
-                queryError.type === 'embedding')
-            ) {
-              note = 'Embedding service unavailable; returning content without semantic search';
-              if (!warnings.includes('embedding_unavailable'))
-                warnings.push('embedding_unavailable');
-            }
-          }
-        }
-
-        childLogger.debug({}, 'Using fallback content retrieval without embeddings');
-        try {
-          return await searchFallbackChunks(
-            normalizedUrl,
-            queries,
-            input.maxResults,
-            correlationId
-          );
-        } catch (fallbackError) {
-          childLogger.warn({ error: fallbackError }, 'Fallback search also failed');
-          throw fallbackError;
-        }
-      });
-    }
-
-    // Phase 5: Response Construction
-    await context?.sendProgress(90, 100, 'Building response...');
-    if (!documentMetadata) {
-      throw new Error('Internal error: documentMetadata was not set during processing');
-    }
-
-    // Another URL may have reset this model's index while we were retrieving results.
-    if (!unindexedChunks && !(await getDocument(normalizedUrl, { correlationId }))) {
-      throw new DatabaseError('Stored page index was invalidated during retrieval');
-    }
-
-    const response: ReadFromPageOutputType = {
-      url: input.url,
-      title: documentMetadata.metadata
-        ? documentMetadata.metadata.title
-        : documentMetadata.title ?? null,
-      ...(input.includeMetadata && { metadata: documentMetadata.metadata ?? null }),
-      lastCrawled: documentMetadata.last_crawled || new Date().toISOString(),
-      queries: queryResults,
-      note,
-      ...(warnings.length > 0 && { warnings }),
+// Share document vectors, never query failures. Preserve the single-query
+// mixed POST (and its retry accounting) when no sibling can be affected.
+async function rankTransient(chunks: RelevantChunkType[], settlement: Settlement, max: number) {
+  const { queries } = settlement;
+  const env = getEnvironment();
+  const provider = await createEmbeddingProvider({
+    type: 'http',
+    serverUrl: env.EMBEDDING_SERVER_URL,
+    apiKey: env.EMBEDDING_SERVER_API_KEY,
+    modelName: env.EMBEDDING_MODEL_NAME,
+    batchSize: env.EMBEDDING_BATCH_SIZE,
+  });
+  const dot = (a: number[], b: number[]) => a.reduce((sum, n, i) => sum + n * b[i], 0);
+  try {
+    const texts = chunks.map(c => c.text);
+    const prepare = (docs: number[][]) => {
+      const dimension = docs[0]?.length;
+      const units = docs.map(v => unitVector(v, dimension));
+      return { docs: units, dimension, squaredNorms: units.map(v => dot(v, v)) };
     };
+    const shared =
+      queries.length > 1
+        ? prepare(await settlement.embedDocuments(() => provider.embed(texts)))
+        : undefined;
+    return await settleQueries(settlement, async query => {
+      const [queryVector, ...mixed] = shared
+        ? await provider.embed([query], 1, shared.dimension)
+        : await provider.embed([query, ...texts], 1);
+      const { docs, dimension, squaredNorms } = shared ?? prepare(mixed);
+      const q = unitVector(queryVector, dimension);
+      const squaredNorm = dot(q, q);
+      return chunks
+        .map((chunk, j) => ({
+          ...chunk,
+          score: boundedCosine(dot(q, docs[j]) / Math.sqrt(squaredNorm * squaredNorms[j])),
+        }))
+        .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, max);
+    });
+  } finally {
+    await provider.close();
+  }
+}
 
-    await context?.sendProgress(100, 100, 'Completed');
-
-    childLogger.info(
-      {
-        totalQueries: queryResults.length,
-        totalResults: queryResults.reduce((sum, q) => sum + q.results.length, 0),
-        hasEmbeddings: !warnings.includes('embedding_unavailable'),
-      },
-      'Read from page completed successfully'
+async function retrieve(
+  input: ReadFromPageInputType,
+  url: string,
+  log: pino.Logger,
+  correlationId: string,
+  token: PageToken,
+  settlement: Settlement,
+  context?: HandlerContext
+) {
+  const env = getEnvironment();
+  const { budget } = scope();
+  const policy = flows(env);
+  const { queries, requested } = settlement;
+  // The lexical preview and final delivery must leave the same space for
+  // the response fields, including when JSON escapes limit the text prefix.
+  const responseFields = (document: DocumentRow) => ({
+    url: input.url,
+    title: document.metadata ? document.metadata.title : document.title ?? null,
+    ...(input.includeMetadata && { metadata: document.metadata ?? null }),
+    lastCrawled: document.last_crawled ?? new Date().toISOString(),
+  });
+  const allocate = (payload: Pick<ReadFromPageOutputType, 'queries'>) => {
+    const results = payload.queries;
+    deliverEvidence(
+      results.map((entry, occurrence) => ({
+        query: entry.query,
+        source: url,
+        occurrence,
+        chunks: entry.results,
+        truncate: () => {
+          entry.note = 'truncated';
+        },
+      })),
+      payload,
+      settlement.owners,
+      (occurrence, omitEvidence) => {
+        const entry = results[occurrence];
+        return omitEvidence ? { ...entry, results: [], note: 'limit_exceeded' } : entry;
+      }
     );
+  };
+  const reserveLexical = (chunks: RelevantChunkType[]) => {
+    const lexical = queries.map(query => resolveQuery(query, undefined, chunks, input.maxResults));
+    const bytes = lexical.map(entry => outputBytes(entry.results));
+    // On revalidation the document work is already paid. If a whole match
+    // exceeds its share, measure the lexical fallback with the same allocator
+    // before reserving. An entry that would still be dropped must not prevent
+    // ranking. The preview owns its own result objects and spends nothing.
+    if (cachedChunks && !budget.allowance && requested.length > 1) {
+      const slots = settlement.slots;
+      if (slots.some(({ index, child }) => bytes[index] > child.remaining('textBytes'))) {
+        const preview = requested.map(({ query, index }) =>
+          index < 0 ? resolveQuery(query, undefined, undefined, input.maxResults) : lexical[index]
+        );
+        allocate({ ...responseFields(document), queries: preview });
+        requested.forEach(({ index }, position) => {
+          if (index >= 0) bytes[index] = outputBytes(preview[position].results);
+        });
+      }
+      for (const { index, child } of slots)
+        if (bytes[index] <= child.remaining('textBytes')) child.reserveOutput(bytes[index]);
+      return;
+    }
+    settlement.reserveLexical(bytes);
+  };
+  const warnings: WarningCode[] = [];
+  let note: string | undefined;
+  const degraded = () => {
+    warnings.push('embedding_unavailable');
+    note = [
+      note,
+      semantic.some(Boolean)
+        ? 'Semantic search unavailable for some queries'
+        : 'Embedding service unavailable; returning content without semantic search',
+    ]
+      .filter(Boolean)
+      .join('. ');
+    log.warn({ reason: 'embedding_unavailable' });
+  };
+  await context?.sendProgress(0, 100, 'cache_check');
+  if (input.find && !input.forceRefresh && policy.retain) {
+    const page = getPageText(url);
+    if (page) {
+      budget.charge('textBytes', page.bytes);
+      const result = findResponse(input, input.find, page);
+      await context?.sendProgress(100, 100, 'completed');
+      return result;
+    }
+  }
+  const key = 'index:' + url;
+  const stored =
+    !input.find && !input.forceRefresh && policy.embed && hasDecision(key)
+      ? await getDocument(url)
+      : null;
+  const existing = eligibleRecord(key, stored?.content_hash) ? stored : null;
+  await context?.sendProgress(10, 100, 'page_fetch');
+  const response = await fetchUrl(url, existing?.etag ? { etag: existing.etag } : {}, token);
+  checkDeadline();
+  let document: DocumentRow;
+  let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
+  let eligible: RelevantChunkType[] | undefined;
+  let semantic: SemanticAttempts = [];
+  let unconfigured = false;
+  let manager: SimilaritySearchManager | null = null;
+  try {
+    if (response.notModified) {
+      if (!existing?.etag || !eligibleRecord(key, existing.content_hash))
+        throw new DatabaseError('unverified_record');
+      document = existing;
+      budget.charge('textBytes', textBytes(existing.title) + textBytes(existing.metadata));
+      cachedChunks = await getAllChunksByUrl(url, { correlationId });
+      budget.charge('chunks', cachedChunks.length);
+      for (const chunk of cachedChunks)
+        budget.charge('textBytes', textBytes(chunk.text) + textBytes(chunk.section_path));
+      reserveLexical(
+        cachedChunks.map(c => ({ id: c.id, text: c.text, sectionPath: c.section_path?.split('|') }))
+      );
+      unconfigured = admittedIndexDimension(url) === 0;
+      if (queries.length && !unconfigured) {
+        manager = await SimilaritySearchManager.create(log, { correlationId });
+      }
+    } else {
+      await context?.sendProgress(30, 100, 'extract');
+      const { extraction, metadata, chunks } = await preparePage(
+        response.bodyText,
+        url,
+        !!input.find,
+        env.EMBEDDING_TOKENS_SIZE,
+        token
+      );
+      if (extraction.extractionMethod === 'raw') {
+        warnings.push('raw_fallback');
+        note = extraction.note;
+      }
+      const page = rememberPageText(url, extraction, metadata);
+      if (input.find) {
+        const result = findResponse(input, input.find, page);
+        await context?.sendProgress(100, 100, 'completed');
+        return result;
+      }
+      const fields = {
+        title: metadata.title ?? undefined,
+        metadata,
+        etag: response.etag,
+        last_modified: response.lastModified,
+        content_hash: sha256Hex(extraction.textContent),
+      };
+      document = { ...fields, url, last_crawled: new Date().toISOString() };
+      const local = chunks.map(({ id, text, sectionPath }) => ({
+        id,
+        text,
+        sectionPath: sectionPath.length ? [sectionPath.join(' > ')] : undefined,
+      }));
+      reserveLexical(local);
+      const canEmbed =
+        policy.embed &&
+        chunks.length + Number(queries.length > 0) <= budget.remaining('embeddingInputs');
+      if (canEmbed && policy.retain) {
+        try {
+          await context?.sendProgress(50, 100, 'embed');
+          checkDeadline();
+          manager = await SimilaritySearchManager.create(log, { correlationId });
+          if (!manager) throw new EmbeddingError('unavailable');
+          const store = () =>
+            manager!.storeWithEmbeddings(url, chunks, { correlationId, document: fields });
+          if (queries.length) await settlement.embedDocuments(store);
+          else await store();
+          admitRecord(key, fields.content_hash);
+        } catch {
+          checkDeadline();
+          if (!queries.length) degraded();
+          eligible = local;
+        }
+      } else {
+        eligible = local;
+        if (canEmbed && queries.length) {
+          try {
+            const ranked = await rankTransient(local, settlement, input.maxResults);
+            semantic = ranked.attempts;
+          } catch {
+            checkDeadline();
+          }
+        }
+      }
+    }
+    if (!eligible) {
+      await context?.sendProgress(70, 100, 'retrieve');
+      if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
+      if (manager && queries.length) {
+        try {
+          const matches = await manager.searchMultiple(
+            queries,
+            url,
+            input.maxResults,
+            {
+              correlationId,
+            },
+            settlement
+          );
+          semantic = matches.attempts.map(
+            chunks => chunks && RelevantChunkMapper.mapChunksToRelevant(chunks)
+          );
+        } catch {
+          checkDeadline();
+        }
+      }
+      if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
+      const all = cachedChunks ?? (await getAllChunksByUrl(url, { correlationId }));
+      eligible = all.map(c => ({
+        id: c.id,
+        text: c.text,
+        sectionPath: c.section_path?.split('|'),
+      }));
+      const current = await getDocument(url, { correlationId });
+      if (
+        !current ||
+        current.content_hash !== document.content_hash ||
+        !eligibleRecord(key, current.content_hash)
+      )
+        throw new DatabaseError('index_invalidated');
+    }
 
+    settlement.chargeLexical();
+    const results: Matches = requested.length
+      ? requested.map(({ query, index }) =>
+          resolveQuery(
+            query,
+            semantic[index],
+            index < 0 ? undefined : eligible,
+            input.maxResults,
+            unconfigured
+          )
+        )
+      : [{ query: '', results: eligible }];
+    if (results.some(entry => entry.warnings?.includes('embedding_unavailable'))) degraded();
+    if (allPathsMissed(results)) note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
+    const payload: ReadFromPageOutputType = {
+      ...responseFields(document),
+      queries: results,
+      note,
+      ...(warnings.length && { warnings }),
+    };
+    if (requested.length && !budget.allowance) allocate(payload);
+    // Web enrichment is intermediate. Its final allocation and debit happen
+    // together after the provider's other links have settled.
+    if (!budget.allowance) {
+      const owners = settlement.owners;
+      results.forEach((entry, i) => {
+        const bytes = outputBytes(entry.results);
+        const owner = owners[i] ?? budget;
+        if (requested.length > 1 && bytes > owner.remaining('textBytes')) {
+          entry.results = [];
+          entry.note = 'limit_exceeded';
+        } else owner.charge('textBytes', bytes);
+      });
+    }
+    const notify = async () => context?.sendProgress(100, 100, 'completed');
+    void notify().catch(() => {});
     return {
       content: [
         {
-          type: 'text',
-          text: JSON.stringify(
-            response,
-            (key, value) => (typeof value === 'bigint' ? value.toString() : value),
-            2
+          type: 'text' as const,
+          text: JSON.stringify(payload, (_key, value) =>
+            typeof value === 'bigint' ? value.toString() : value
           ),
         },
       ],
     };
-  } catch (error) {
-    childLogger.error({ error }, 'Read from page failed');
-
-    return toolErrorResult(error);
   } finally {
-    releasePageRead();
-    // Cleanup resources
-    if (searchManager) {
-      await searchManager.close();
-    }
+    await manager?.close();
   }
 }

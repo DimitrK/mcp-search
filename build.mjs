@@ -5,6 +5,7 @@ import * as glob from 'glob';
 
 const baseConfig = {
   bundle: true,
+  splitting: true,
   platform: 'node',
   target: 'node20',
   format: 'esm',

@@ -1,9 +1,9 @@
 import { describe, expect, jest, test, afterEach } from '@jest/globals';
-import { request } from 'undici';
+import { serviceRequest as request } from '../../../../../src/core/security/fetchGuard';
 import { BraveSearchProvider } from '../../../../../src/core/search/providers/braveSearchProvider';
 
-jest.mock('undici', () => ({
-  request: jest.fn(),
+jest.mock('../../../../../src/core/security/fetchGuard', () => ({
+  serviceRequest: jest.fn(),
 }));
 
 type JsonBody = { json: () => Promise<unknown> };
@@ -61,7 +61,8 @@ describe('BraveSearchProvider', () => {
       expect.stringContaining('api.search.brave.com/res/v1/web/search'),
       expect.objectContaining({
         headers: expect.objectContaining({ 'X-Subscription-Token': 'brave-key' }),
-      })
+      }),
+      expect.any(String)
     );
     expect(result.queries[0].result).toMatchObject({
       provider: 'brave',
@@ -179,6 +180,9 @@ describe('BraveSearchProvider', () => {
     });
 
     const provider = new BraveSearchProvider('brave-key', 2);
-    expect((await provider.search('test query')).queries[0].error).toMatchObject({ code: 'auth_required', status: 401 });
+    expect((await provider.search('test query')).queries[0].error).toMatchObject({
+      code: 'auth_required',
+      status: 401,
+    });
   });
 });

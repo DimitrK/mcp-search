@@ -3,25 +3,7 @@ import { promisifyConnect, promisifyRun, promisifyAll, DuckDbDatabaseLike } from
 export async function runSchema(db: DuckDbDatabaseLike): Promise<void> {
   const conn = await promisifyConnect(db);
   try {
-    const skipVss =
-      process.env.SKIP_VSS_INSTALL === '1' ||
-      process.env.SKIP_VSS_INSTALL?.toLowerCase() === 'true';
-
-    if (!skipVss) {
-      try {
-        // Install and load VSS extension (allow_unsigned_extensions set during instance creation)
-        await promisifyRun(conn, `INSTALL vss;`);
-        await promisifyRun(conn, `LOAD vss;`);
-        if (process.env.NODE_ENV !== 'test') {
-          console.log('✓ VSS extension loaded successfully');
-        }
-      } catch (e) {
-        if (process.env.NODE_ENV !== 'test') {
-          console.warn(`VSS extension failed to load: ${(e as Error).message}`);
-        }
-      }
-    }
-
+    // DuckDB's built-in array distance operators require no extension download.
     await promisifyRun(conn, `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);`);
     await promisifyRun(
       conn,
@@ -53,9 +35,6 @@ export async function runSchema(db: DuckDbDatabaseLike): Promise<void> {
       }
     } catch {
       // Meta table might not exist yet, use default dimension
-      if (process.env.NODE_ENV !== 'test') {
-        console.log(`Using default embedding dimension ${embeddingDim}`);
-      }
     }
 
     await promisifyRun(

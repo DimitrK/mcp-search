@@ -1,8 +1,11 @@
+import { configurationGeneration } from '../../../config/environment';
+import { checkGeneration, checkDeadline, onCancel } from '../../security/budget';
 import {
   dbAll as defaultDbAll,
   dbRun as defaultDbRun,
   closeDb as defaultCloseDb,
   connectToWorker,
+  retireOpeningWorker,
 } from './worker/db-client';
 import { logger, createChildLogger } from '../../../utils/logger';
 
@@ -15,11 +18,13 @@ interface WorkerConnShape {
 
 type Callback = (err: Error | null, result?: unknown) => void;
 
+class StatementTimeout extends Error {}
+
 function withTimeout<T>(p: Promise<T>, timeoutMs: number, log: typeof logger = logger): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      log.warn({ timeoutMs }, 'Worker operation timeout');
-      reject(new Error('Worker operation timeout'));
+      log.warn({ reason: 'worker_timeout' });
+      reject(new StatementTimeout('Worker operation timeout'));
     }, timeoutMs);
     timer.unref();
     p.then(v => {
@@ -43,12 +48,20 @@ type QueryOps = Pick<DbOps, 'dbRun' | 'dbAll'>;
 function makeFakeConnection(
   ops: QueryOps,
   log: typeof logger,
-  timeoutMs?: number
+  timeoutMs?: number,
+  retireOnTimeout?: () => Promise<void>
 ): WorkerConnShape {
   const wait = <T>(operation: Promise<T>): Promise<T> =>
-    timeoutMs === undefined ? operation : withTimeout(operation, timeoutMs, log);
+    timeoutMs === undefined
+      ? operation
+      : withTimeout(operation, timeoutMs, log).catch(async error => {
+          // Transactions have their own acknowledged rollback / retirement path.
+          if (error instanceof StatementTimeout) await retireOnTimeout?.();
+          throw error;
+        });
   return {
     run(sql: string, ...args: unknown[]): void {
+      checkDeadline();
       const cb = args[args.length - 1] as Callback;
       const params = args.slice(0, -1) as unknown[];
       log.debug({ op: 'run', sql, paramsLength: params.length, timeoutMs }, 'Worker DB run');
@@ -57,6 +70,7 @@ function makeFakeConnection(
         .catch((e: Error) => cb(e));
     },
     all(sql: string, ...args: unknown[]) {
+      checkDeadline();
       const cb = args[args.length - 1] as Callback;
       const params = args.slice(0, -1) as unknown[];
       log.debug({ op: 'all', sql, paramsLength: params.length, timeoutMs }, 'Worker DB all');
@@ -98,7 +112,7 @@ export class WorkerDuckDbPool {
     this.log.info({ acquireTimeoutMs: this.acquireTimeoutMs }, 'WorkerDuckDbPool created');
   }
 
-  private async acquireSession(): ReturnType<typeof connectToWorker> {
+  private async acquireSession() {
     if (this.isClosed) throw new Error('Pool is closing');
     this.log.debug('WorkerDuckDbPool acquire');
     const available = this.connectionAvailable;
@@ -112,20 +126,43 @@ export class WorkerDuckDbPool {
       release();
       throw new Error('Pool is closing');
     }
-    this.activeLease = { released, release };
+    let session: Awaited<ReturnType<typeof connectToWorker>> | undefined;
+    let retired: Promise<void> | undefined;
+    const retire = () => (retired ??= session ? session.retire() : retireOpeningWorker());
+    let cancel!: () => void;
+    const cancelled = new Promise<void>(resolve => {
+      cancel = resolve;
+    });
     try {
-      // Initialization has its own budget. Start statement timers only on a ready session.
-      const session = await this.connectToSession();
+      checkDeadline();
+      // Own cancellation before starting the worker, but never while queued
+      // behind a different caller's session.
+      const detach = onCancel(() => {
+        cancel();
+        return retire();
+      });
+      this.activeLease = {
+        released,
+        release: () => {
+          detach();
+          release();
+        },
+      };
+      session = await this.connectToSession();
+      checkDeadline();
       if (this.isClosed) throw new Error('Pool is closing');
-      return session;
+      return { ...session, retire, cancelled };
     } catch (error) {
-      this.release();
+      await retired?.catch(() => {});
+      if (this.activeLease) this.release();
+      else release();
       throw error;
     }
   }
 
   async acquire(): Promise<WorkerConnShape> {
-    return makeFakeConnection(await this.acquireSession(), this.log, this.acquireTimeoutMs);
+    const ops = await this.acquireSession();
+    return makeFakeConnection(ops, this.log, this.acquireTimeoutMs, ops.retire);
   }
 
   release(_conn?: WorkerConnShape): void {
@@ -134,35 +171,63 @@ export class WorkerDuckDbPool {
     lease?.release();
   }
 
-  async withConnection<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {
-    this.log.debug('WorkerDuckDbPool withConnection start');
-    const c = await this.acquire();
+  private async withSession<T>(
+    work: (ops: Awaited<ReturnType<typeof connectToWorker>>) => Promise<T>
+  ): Promise<T> {
+    checkDeadline();
+    const ops = await this.acquireSession();
     try {
-      const result = await fn(c);
-      this.log.debug('WorkerDuckDbPool withConnection success');
-      return result;
+      // Install the race before invoking a callback that may abort synchronously.
+      return await Promise.race([
+        ops.cancelled.then((): never => {
+          throw new Error('database_interrupted');
+        }),
+        Promise.resolve().then(() => {
+          checkDeadline();
+          return work(ops);
+        }),
+      ]);
+    } catch (error) {
+      // A synchronous deadline check can fail before the abort timer fires.
+      try {
+        checkDeadline();
+      } catch {
+        await ops.retire().catch(() => {});
+      }
+      throw error;
     } finally {
-      this.release(c);
+      this.release();
     }
   }
 
+  async withConnection<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {
+    return this.withSession(ops =>
+      fn(makeFakeConnection(ops, this.log, this.acquireTimeoutMs, ops.retire))
+    );
+  }
+
   async runInTransaction<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {
-    const ops = await this.acquireSession();
-    try {
+    // Bind even direct, unscoped writes to the decision at submission.
+    const generation = configurationGeneration();
+    return this.withSession(async ops => {
       const conn = makeFakeConnection(ops, this.log, this.acquireTimeoutMs);
       // Wait for commit acknowledgement before releasing the lease.
       const transaction = makeFakeConnection(ops, this.log);
       await this.runSql(transaction, 'BEGIN');
       try {
+        checkDeadline();
         const result = await fn(conn);
+        checkDeadline();
+        checkGeneration(generation);
         await this.runSql(transaction, 'COMMIT');
         return result;
       } catch (e) {
+        checkDeadline();
         try {
           // A timed-out statement may still be running. Reuse requires an acknowledged rollback.
           await this.runSql(conn, 'ROLLBACK');
-        } catch (error) {
-          this.log.warn({ error }, 'Worker rollback could not be confirmed, retiring session');
+        } catch {
+          this.log.warn({ reason: 'worker_retire' });
           await ops.retire().catch(error => {
             this.log.error({ error }, 'Worker session retirement failed');
             throw error;
@@ -170,9 +235,7 @@ export class WorkerDuckDbPool {
         }
         throw e;
       }
-    } finally {
-      this.release();
-    }
+    });
   }
 
   private async runSql(conn: WorkerConnShape, sql: string): Promise<void> {

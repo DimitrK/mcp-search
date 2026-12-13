@@ -14,7 +14,14 @@ import type {
 jest.mock('../../../src/core/search/searchProviderFactory');
 jest.mock('../../../src/handlers/readFromPage');
 jest.mock('../../../src/config/environment', () => ({
+  configurationGeneration: () => 0,
   getEnvironment: jest.fn(() => ({
+    ...jest
+      .requireActual<
+        typeof import('../../../src/config/environment')
+      >('../../../src/config/environment')
+      .getEnvironment(),
+    ALLOW_SEARCH_DISCLOSURE: true,
     SEARCH_PROVIDER: 'google',
     SEARCH_ENGINE_API_KEY: 'test-key',
     GOOGLE_SEARCH_ENGINE_ID: 'test-engine',
@@ -691,26 +698,41 @@ describe('Web Search Handler', () => {
   }));
 
   test('10. One of three crawl failures leaves three provider items with one typed error', async () => {
-    mockSearchProvider.search.mockResolvedValue(mockProviderResponse('test', { items: threeItems }));
+    mockSearchProvider.search.mockResolvedValue(
+      mockProviderResponse('test', { items: threeItems })
+    );
     MockedHandleReadFromPage.mockImplementation(async (args: unknown) => {
       const url = (args as { url: string }).url;
       if (url.endsWith('/2')) return toolErrorResult(new HttpStatusError(404));
-      return { content: [{ type: 'text', text: JSON.stringify({ queries: [{ results: [] }], lastCrawled: '2026-01-01' }) }] };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ queries: [{ results: [] }], lastCrawled: '2026-01-01' }),
+          },
+        ],
+      };
     });
     const result = await handleWebSearch({ query: 'test', minimal: false }, mockLogger);
     const items = JSON.parse(result.content[0].text).queries[0].result.items;
     expect(result).not.toHaveProperty('isError');
     expect(items).toHaveLength(3);
-    expect(items[1]).toMatchObject({ title: 'Title 2', providerField: 'field-2', error: { code: 'not_found', status: 404 } });
+    expect(items[1]).toMatchObject({
+      title: 'Title 2',
+      providerField: 'field-2',
+      error: { code: 'not_found', status: 404 },
+    });
     expect(items[0]).not.toHaveProperty('error');
     expect(items[2]).not.toHaveProperty('error');
   });
 
   test('11. Every provider query failure returns all_queries_failed with ordered entries', async () => {
-    mockSearchProvider.search.mockResolvedValue({ queries: [
-      { query: 'q1', error: toToolError(new HttpStatusError(429)) },
-      { query: 'q2', error: toToolError(new HttpStatusError(503)) },
-    ] });
+    mockSearchProvider.search.mockResolvedValue({
+      queries: [
+        { query: 'q1', error: toToolError(new HttpStatusError(429)) },
+        { query: 'q2', error: toToolError(new HttpStatusError(503)) },
+      ],
+    });
     const result = await handleWebSearch({ query: ['q1', 'q2'] }, mockLogger);
     const payload = JSON.parse(result.content[0].text);
     expect(result).toHaveProperty('isError', true);
@@ -720,11 +742,16 @@ describe('Web Search Handler', () => {
   });
 
   test('12. One failed query keeps its error while a successful query keeps results', async () => {
-    mockSearchProvider.search.mockResolvedValue({ queries: [
-      { query: 'q1', error: toToolError(new HttpStatusError(429)) },
-      { query: 'q2', result: { provider: 'google', items: threeItems } },
-    ] });
-    const result = await handleWebSearch({ query: ['q1', 'q2'], enableSimilaritySearch: false }, mockLogger);
+    mockSearchProvider.search.mockResolvedValue({
+      queries: [
+        { query: 'q1', error: toToolError(new HttpStatusError(429)) },
+        { query: 'q2', result: { provider: 'google', items: threeItems } },
+      ],
+    });
+    const result = await handleWebSearch(
+      { query: ['q1', 'q2'], enableSimilaritySearch: false },
+      mockLogger
+    );
     const payload = JSON.parse(result.content[0].text);
     expect(result).not.toHaveProperty('isError');
     expect(payload.queries[0].error.code).toBe('rate_limited');
@@ -732,30 +759,39 @@ describe('Web Search Handler', () => {
   });
 
   test('13. Every crawl failure with provider items remains a successful search', async () => {
-    mockSearchProvider.search.mockResolvedValue(mockProviderResponse('test', { items: threeItems }));
+    mockSearchProvider.search.mockResolvedValue(
+      mockProviderResponse('test', { items: threeItems })
+    );
     MockedHandleReadFromPage.mockResolvedValue(toolErrorResult(new HttpStatusError(503)));
     const result = await handleWebSearch({ query: 'test' }, mockLogger);
     const items = JSON.parse(result.content[0].text).queries[0].result.items;
     expect(result).not.toHaveProperty('isError');
     expect(items).toHaveLength(3);
-    expect(items.every((item: { error?: { code: string } }) => item.error?.code === 'http_error')).toBe(true);
+    expect(
+      items.every((item: { error?: { code: string } }) => item.error?.code === 'http_error')
+    ).toBe(true);
   });
 
   test('14. Minimal item errors keep code status and retryAfterMs but omit message', async () => {
-    mockSearchProvider.search.mockResolvedValue(mockProviderResponse('test', { items: threeItems.slice(0, 1) }));
-    MockedHandleReadFromPage.mockResolvedValue(toolErrorResult(new HttpStatusError(429, false, 30000)));
+    mockSearchProvider.search.mockResolvedValue(
+      mockProviderResponse('test', { items: threeItems.slice(0, 1) })
+    );
+    MockedHandleReadFromPage.mockResolvedValue(
+      toolErrorResult(new HttpStatusError(429, false, 30000))
+    );
     const result = await handleWebSearch({ query: 'test', minimal: true }, mockLogger);
     const error = JSON.parse(result.content[0].text).queries[0].result.items[0].error;
     expect(error).toEqual({ code: 'rate_limited', status: 429, retryAfterMs: 30000 });
   });
 
   test('17. A returned page error envelope is never interpreted as zero matches', async () => {
-    mockSearchProvider.search.mockResolvedValue(mockProviderResponse('test', { items: threeItems.slice(0, 1) }));
+    mockSearchProvider.search.mockResolvedValue(
+      mockProviderResponse('test', { items: threeItems.slice(0, 1) })
+    );
     MockedHandleReadFromPage.mockResolvedValue(toolErrorResult(new HttpStatusError(404)));
     const result = await handleWebSearch({ query: 'test' }, mockLogger);
     const item = JSON.parse(result.content[0].text).queries[0].result.items[0];
     expect(item.error.code).toBe('not_found');
     expect(item).not.toHaveProperty('inPageMatchingReferences');
   });
-
 });

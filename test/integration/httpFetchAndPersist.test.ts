@@ -1,3 +1,6 @@
+import { admitRecord } from '../../src/core/security/policy';
+import '../fixtures/publicDeployment';
+import { Readable } from 'node:stream';
 import { describe, test, expect, beforeEach, jest } from '@jest/globals';
 import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPersist';
 import { clearEnvironmentCache } from '../../src/config/environment';
@@ -44,7 +47,7 @@ jest.mock('@duckdb/node-api', () => {
     } as unknown;
   });
   const connect = jest.fn(async () => ({ run, runAndReadAll, closeSync: jest.fn() }));
-  const create = jest.fn(async (_path: string) => ({ connect }));
+  const create = jest.fn(async (_path: string) => ({ connect, closeSync: jest.fn() }));
   return { DuckDBInstance: { create } };
 });
 type UndiciTextBody = { text: () => Promise<string> };
@@ -73,19 +76,13 @@ describe('fetchAndPersistDocument integration (200→304)', () => {
         return Promise.resolve({
           statusCode: 200,
           headers: { etag: 'W/"abc"', 'last-modified': 'Mon, 01 Jan 2024 00:00:00 GMT' },
-          body: {
-            text: () => Promise.resolve(firstBody),
-            arrayBuffer: () => Promise.resolve(new TextEncoder().encode(firstBody).buffer),
-          },
+          body: Readable.from([Buffer.from(firstBody)]),
         });
       }
       return Promise.resolve({
         statusCode: 304,
         headers: {},
-        body: {
-          text: () => Promise.resolve(''),
-          arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
-        },
+        body: Readable.from([]),
       });
     });
 
@@ -122,15 +119,19 @@ describe('fetchAndPersistDocument integration (200→304)', () => {
         canonicalUrl: null,
       },
     };
-    await upsertDocument({ url: 'https://example.com/a', title: 'Stored', etag: 'e1', metadata });
+    await upsertDocument({
+      url: 'https://example.com/a',
+      title: 'Stored',
+      etag: 'e1',
+      metadata,
+      content_hash: 'stored',
+    });
+    admitRecord('http:https://example.com/a', 'stored');
     mockRequest.mockImplementation(() =>
       Promise.resolve({
         statusCode: 304,
         headers: {},
-        body: {
-          text: () => Promise.resolve(''),
-          arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
-        },
+        body: Readable.from([]),
       })
     );
     await fetchAndPersistDocument('https://example.com/a');
@@ -163,10 +164,7 @@ describe('fetchAndPersistDocument integration (200→304)', () => {
       Promise.resolve({
         statusCode: 200,
         headers: {},
-        body: {
-          text: () => Promise.resolve('<p>new</p>'),
-          arrayBuffer: () => Promise.resolve(new TextEncoder().encode('<p>new</p>').buffer),
-        },
+        body: Readable.from([Buffer.from('<p>new</p>')]),
       })
     );
     await fetchAndPersistDocument('https://example.com/a');

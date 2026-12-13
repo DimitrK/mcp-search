@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /* eslint-disable no-console */
 import dotenv from 'dotenv';
+import { withTemporaryDatabase } from './temporary-database.mjs';
 
 dotenv.config();
 
@@ -28,7 +29,7 @@ async function main() {
   console.log('[worker-smoke] success');
 }
 
-main().catch(err => {
+withTemporaryDatabase(main).catch(err => {
   console.error('[worker-smoke] error:', err);
   process.exit(1);
 });

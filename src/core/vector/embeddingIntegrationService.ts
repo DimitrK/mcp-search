@@ -1,8 +1,40 @@
+import { validateVector } from './validateVector';
+import { admittedIndexDimension, flows, hasDecision, eligibleRecord } from '../security/policy';
+import { checkDeadline, withCall, scope } from '../security/budget';
+import { ControlError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
-import { replaceChunksForUrl, similaritySearch, type DocumentRow } from './store';
+import {
+  getAllChunksByUrl,
+  getDocument,
+  replaceChunksForUrl,
+  similaritySearch,
+  type DocumentRow,
+} from './store';
+import { EmbeddingError } from '../../mcp/errors';
+import { textBytes } from '../content/textBytes';
+import { prepareEmbeddingRows } from '../content/chunkBudget';
 import type { ContentChunk } from '../content/chunker';
 import type { SimilarChunkRow } from './store/chunks';
 import { createChildLogger, withTiming, generateCorrelationId } from '../../utils/logger';
+
+function requireIndex() {
+  checkDeadline();
+  if (!flows().embed || !flows().retain) throw new ControlError('disclosure_denied');
+}
+
+// Zero denotes an admitted document without a ranking model. A missing
+// admission must never trigger a read of retained text.
+export async function unconfiguredChunks(url: string, opts?: { correlationId?: string }) {
+  if (!flows().embed || !hasDecision('index:' + url) || admittedIndexDimension(url) !== 0) return;
+  const rows = await getAllChunksByUrl(url, opts);
+  requireIndex();
+  const { budget } = scope();
+  budget.charge('chunks', rows.length);
+  return rows.map(({ id, text, section_path }) => {
+    budget.charge('textBytes', textBytes(text) + textBytes(section_path));
+    return { id, text, sectionPath: section_path?.split('|') };
+  });
+}
 
 export interface StoreWithEmbeddingsOptions {
   correlationId?: string;
@@ -11,7 +43,7 @@ export interface StoreWithEmbeddingsOptions {
 
 /**
  * Integration service that connects the embedding provider with vector storage.
- * Handles the end-to-end flow of generating embeddings and storing them in DuckDB VSS.
+ * Handles the end-to-end flow of generating embeddings and storing them in DuckDB.
  */
 export class EmbeddingIntegrationService {
   private readonly embeddingProvider: EmbeddingProvider;
@@ -30,80 +62,75 @@ export class EmbeddingIntegrationService {
     chunks: ContentChunk[],
     opts?: StoreWithEmbeddingsOptions
   ): Promise<void> {
-    if (chunks.length === 0) {
-      this.log.debug({ url }, 'No chunks to process, skipping embedding generation');
-      await replaceChunksForUrl(url, [], opts);
-      return;
-    }
-
-    const correlationId = opts?.correlationId || generateCorrelationId();
-    const log = createChildLogger(correlationId);
-
-    await withTiming(log, 'embedding-integration.storeWithEmbeddings', async () => {
-      log.info(
-        {
-          url,
-          chunkCount: chunks.length,
-          totalTokens: chunks.reduce((sum, chunk) => sum + chunk.tokens, 0),
-        },
-        'Starting embedding generation and storage'
-      );
-
-      // Step 1: Generate embeddings for all chunk texts
-      const chunkTexts = chunks.map(chunk => chunk.text);
-      let embeddings: number[][];
-
-      try {
-        embeddings = await withTiming(
-          log,
-          'embedding-integration.embed',
-          () => this.embeddingProvider.embed(chunkTexts),
-          {
-            chunkCount: chunkTexts.length,
-            provider: this.embeddingProvider.getModelName(),
-          }
-        );
-      } catch (error) {
-        log.error(
-          { error: (error as Error).message, url, chunkCount: chunks.length },
-          'Failed to generate embeddings'
-        );
-        throw error;
+    return withCall(async () => {
+      requireIndex();
+      if (chunks.length === 0) {
+        this.log.debug({}, 'No chunks to process, skipping embedding generation');
+        await replaceChunksForUrl(url, [], opts);
+        return;
       }
 
-      const modelName = this.embeddingProvider.getModelName();
-      const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
+      const correlationId = opts?.correlationId || generateCorrelationId();
+      const log = createChildLogger(correlationId);
 
-      const chunkRows = chunks.map((chunk, index) => ({
-        id: chunk.id,
-        section_path: chunk.sectionPath.length > 0 ? chunk.sectionPath.join(' > ') : undefined,
-        text: chunk.text,
-        tokens: chunk.tokens,
-        embedding: embeddings[index],
-      }));
-
-      try {
-        await replaceChunksForUrl(url, chunkRows, {
-          ...opts,
-          correlationId,
-          embeddingConfig: { modelName, dimension },
-        });
+      await withTiming(log, 'embedding-integration.storeWithEmbeddings', async () => {
         log.info(
           {
-            url,
-            storedChunks: chunkRows.length,
-            dimension,
-            modelName,
+            chunkCount: chunks.length,
+            totalTokens: chunks.reduce((sum, chunk) => sum + chunk.tokens, 0),
           },
-          'Successfully stored chunks with embeddings'
+          'Starting embedding generation and storage'
         );
-      } catch (error) {
-        log.error(
-          { error: (error as Error).message, url, chunkCount: chunkRows.length },
-          'Failed to store chunks in database'
-        );
-        throw error;
-      }
+
+        // Step 1: Generate embeddings for all chunk texts
+        // Snapshot the paid representation before handing control to the provider.
+        const chunkRows = prepareEmbeddingRows(chunks);
+        const chunkTexts = chunkRows.map(chunk => chunk.text);
+        let embeddings: number[][];
+
+        try {
+          embeddings = await withTiming(
+            log,
+            'embedding-integration.embed',
+            () => this.embeddingProvider.embed(chunkTexts),
+            {
+              chunkCount: chunkTexts.length,
+              provider: this.embeddingProvider.getModelName(),
+            }
+          );
+        } catch (error) {
+          log.error({ reason: 'embedding_unavailable' }, 'Failed to generate embeddings');
+          throw error;
+        }
+
+        const modelName = this.embeddingProvider.getModelName();
+        const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
+
+        chunkRows.forEach((row, index) => {
+          validateVector(embeddings[index], dimension);
+          row.embedding = embeddings[index];
+        });
+
+        try {
+          requireIndex();
+          await replaceChunksForUrl(url, chunkRows, {
+            ...opts,
+            correlationId,
+            embeddingConfig: { modelName, dimension },
+          });
+          log.info(
+            {
+              storedChunks: chunkRows.length,
+              dimension,
+              modelName,
+            },
+            'Successfully stored chunks with embeddings'
+          );
+        } catch (error) {
+          log.error({ reason: 'failed' }, 'Failed to store chunks in database');
+          throw error;
+        }
+      });
     });
   }
 
@@ -120,55 +147,65 @@ export class EmbeddingIntegrationService {
     const correlationId = opts?.correlationId || generateCorrelationId();
     const log = createChildLogger(correlationId);
 
-    return await withTiming(log, 'embedding-integration.searchSimilar', async () => {
-      log.debug({ url, queryLength: queryText.length, limit }, 'Starting similarity search');
+    return withCall(async () => {
+      scope().budget.validateQueries(queryText);
+      requireIndex();
+      const key = 'index:' + url;
+      if (!hasDecision(key)) return [];
+      return await withTiming(log, 'embedding-integration.searchSimilar', async () => {
+        log.debug({ limit }, 'Starting similarity search');
 
-      // Step 1: Generate embedding for query text
-      let queryEmbedding: number[];
-      try {
-        const queryEmbeddings = await this.embeddingProvider.embed([queryText]);
-        queryEmbedding = queryEmbeddings[0];
+        // Step 1: Generate embedding for query text
+        let queryEmbedding: number[];
+        try {
+          const document = await getDocument(url, { includeDimension: true });
+          requireIndex();
+          if (!eligibleRecord(key, document?.content_hash)) return [];
+          if (admittedIndexDimension(url) === 0) throw new EmbeddingError('embedding_unavailable');
+          const dimension = document?.embeddingDimension;
+          const queryEmbeddings =
+            dimension === undefined
+              ? await this.embeddingProvider.embed([queryText], 1)
+              : await this.embeddingProvider.embed([queryText], 1, dimension);
+          validateVector(queryEmbeddings[0], dimension);
+          if (!eligibleRecord(key, document?.content_hash)) return [];
+          queryEmbedding = queryEmbeddings[0];
 
-        log.debug(
-          {
-            dimension: queryEmbedding.length,
-            model: this.embeddingProvider.getModelName(),
-          },
-          'Generated query embedding'
-        );
-      } catch (error) {
-        log.error(
-          { error: (error as Error).message, queryText },
-          'Failed to generate query embedding'
-        );
-        throw error;
-      }
+          log.debug(
+            {
+              dimension: queryEmbedding.length,
+              model: this.embeddingProvider.getModelName(),
+            },
+            'Generated query embedding'
+          );
+        } catch (error) {
+          log.error({ reason: 'query_embedding_failed' }, 'Failed to generate query embedding');
+          throw error;
+        }
 
-      // Step 2: Perform similarity search in vector database
-      try {
-        const results = await similaritySearch(url, queryEmbedding, limit, queryEmbedding.length);
+        // Step 2: Perform similarity search in vector database
+        try {
+          requireIndex();
+          const results = await similaritySearch(url, queryEmbedding, limit, queryEmbedding.length);
 
-        log.info(
-          {
-            url,
-            resultsCount: results.length,
-            limit,
-            averageScore:
-              results.length > 0
-                ? results.reduce((sum, r) => sum + r.score, 0) / results.length
-                : 0,
-          },
-          'Similarity search completed'
-        );
+          log.info(
+            {
+              resultsCount: results.length,
+              limit,
+              averageScore:
+                results.length > 0
+                  ? results.reduce((sum, r) => sum + r.score, 0) / results.length
+                  : 0,
+            },
+            'Similarity search completed'
+          );
 
-        return results;
-      } catch (error) {
-        log.error(
-          { error: (error as Error).message, url, limit },
-          'Failed to perform similarity search'
-        );
-        throw error;
-      }
+          return results;
+        } catch (error) {
+          log.error({ reason: 'failed' }, 'Failed to perform similarity search');
+          throw error;
+        }
+      });
     });
   }
 
@@ -179,11 +216,8 @@ export class EmbeddingIntegrationService {
     try {
       await this.embeddingProvider.close();
       this.log.debug({}, 'Embedding integration service closed');
-    } catch (error) {
-      this.log.warn(
-        { error: (error as Error).message },
-        'Error closing embedding provider - continuing anyway'
-      );
+    } catch {
+      this.log.warn({ reason: 'failed' }, 'Error closing embedding provider - continuing anyway');
       // Don't throw - cleanup failures shouldn't crash the application
     }
   }

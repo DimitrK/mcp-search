@@ -1,3 +1,5 @@
+import type { BrowserContext } from 'playwright';
+import { guardBrowserRoutes } from '../../security/fetchGuard';
 export const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 
@@ -22,7 +24,7 @@ export function browserContextOptions(
     userAgent: BROWSER_USER_AGENT,
     locale: 'en-US',
     viewport,
-    ignoreHTTPSErrors: true,
+    ignoreHTTPSErrors: false,
     ...(blockServiceWorkers && { serviceWorkers: 'block' as const }),
     extraHTTPHeaders: {
       'sec-ch-ua': '"Chromium";v="122", "Not(A:Brand";v="24"',
@@ -52,4 +54,8 @@ export async function installBrowserInitScript(
       },
     });
   }, hints);
+}
+
+export function guardBrowserContext(context: BrowserContext) {
+  return guardBrowserRoutes(context, BROWSER_USER_AGENT);
 }

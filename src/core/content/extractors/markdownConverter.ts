@@ -121,8 +121,7 @@ export class MarkdownConverter {
       markdown = this.postProcessMarkdown(markdown);
 
       return markdown.trim();
-    } catch (error) {
-      console.warn('Markdown conversion failed, falling back to text extraction:', error);
+    } catch {
       // Fallback: strip HTML tags if Turndown fails
       return cleanedHtml
         .replace(/<[^>]*>/g, ' ')
