@@ -662,9 +662,16 @@ test('one-token admission steps preserve winners and wire in both orders', async
   for (const { kind, groups, limits, expected, enrich } of admissionSteps()) {
     jest.clearAllMocks();
     const [a, b] = await orders(groups, limits, { enrich });
+    // Both orders could deterministically prefer the more expensive explicit
+    // score. Each extra token buys two ASCII bytes across the two copies.
+    const snippet =
+      1038 +
+      2 * ((limits.resultTokens ?? 1000) - 1000) -
+      (Buffer.byteLength(groups[0][0].raw.title) - 1);
     if (
       winners(a) !== expected ||
       winners(b) !== expected ||
+      (kind === 'default' && items(a)[0].snippet.length !== snippet) ||
       JSON.stringify(a) !== JSON.stringify(b)
     )
       (failures[kind] ??= []).push(index);
