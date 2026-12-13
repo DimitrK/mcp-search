@@ -6,6 +6,20 @@ The comparison starts at `47beb0b` on `feat/security-i1b` in the dedicated I1b w
 
 **Latency remains uncertified. This gate cannot be certified while other work is running on the host.** The [five round 1 pairs](i1b-offline.md#round-1-descriptive-comparison) gave a descriptive median of +2.394675% under a superseded protocol. The shared process, fixed order, missing raw samples and missing control preclude release conclusions. Both revisions completed all twelve tasks in twelve calls in those runs. The largest ordinary candidate envelope was 90 estimated tokens. See the [v5.2 protocol](i1b-offline.md#protocol-for-v52) and [publication costs](i1b-offline.md#round-1-response-costs).
 
+## Round 7 allocation (§9)
+
+The previous handler admitted one link per query and reserved its evidence before considering the other links. A failed opening could give its sibling priority over a better reference elsewhere. The handler now gathers every eligible reference, title and snippet before allocating. It orders them by descending score, ascending query position, then ascending UTF-16 ID length and lexicographic ID. A trial adds the link, source and coverage on first use and measures the complete response. Undoing the last field removes those costs. Headings and display labels compete only after evidence, with display labels ranked by the best surviving reference or, if none survived, the provider score.
+
+```ts
+const ranked = eligibleLinks.flatMap(offersForLink).sort(compareByScoreQueryAndId);
+const lengths = allocate(plan, groupByQuery(ranked), { sources, fitsPreference });
+attachHeadingsAndDisplayFieldsInRankOrder(lengths);
+```
+
+For multi-query searches the shared preference still targets up to 400 UTF-8 bytes of text per successful query. At a zero-byte boundary, the fit check temporarily includes an empty item with the shortest URL for each unrepresented query if the combined items fit. Probes are removed before the next trial. Actual winners pay their own measured cost. The preference can fall short when the available evidence, source budget, or remaining serialized capacity is smaller. Section 9 permits this. The example 700/100 split depends on remaining capacity and scores.
+
+See the [round 7 reversals and mutations](i1b-mutations.md#round-7) for the serialized results.
+
 ## Round 6 allocation (§9)
 
 For #24, `compareOffers` in `src/handlers/webSearch.ts` compares each eligible link's sorted offers until the first difference. Tied titles and snippets therefore leave the best references to decide which link is tried first, before admission and reservation. A longer list wins when one list is an exact prefix of the other. The handler assigns source IDs by sorted unique normalized URL so reversing the links also preserves the IDs in both representations. Fetches retain their original order.

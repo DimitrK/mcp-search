@@ -237,3 +237,35 @@ Each mutation ran alone in `src/handlers/webSearch.ts` with `npm test -- --runIn
 | 150 | Remove the sort of unique normalized URLs before assigning source IDs. | Both reversals kept the correct evidence but swapped source IDs, failing response equality. | 2 / 1 |
 
 On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` passed. The first full `npm test -- --runInBand` run passed 63 suites with 1 skipped out of 64, and 816 tests with 37 skipped out of 853. There were zero failures and zero snapshots. The offline latency measurement was not run.
+
+## Round 7
+
+The [round 7 allocation](i1b-evidence.md#round-7-allocation-9) tests measure the entire serialized response in UTF-8 bytes. A/B and B/A denote the order of the two provider links. Letters stand for 64-character IDs. Each reproduction kept both titles and snippets. All three reported `truncated`, `budgetTruncated: true` and `continuation_unavailable`, with matching text and structured bodies. The fixed responses are byte-identical across each reversal.
+
+| Case | `6295772` A/B | `6295772` B/A | Fixed A/B | Fixed B/A |
+| --- | --- | --- | --- | --- |
+| #24, retained reference | b · 7,444 | b · 7,444 | a · 7,444 | a · 7,444 |
+| #26, retained references | a,c · 7,690 | a,c · 7,690 | a,b · 7,872 | a,b · 7,872 |
+| #27, display fields | A · 3,756 | B · 3,756 | A · 3,756 | A · 3,756 |
+
+For #24 the 307-token source allowance covers 1,228 bytes. After the 1,223-byte URL and one byte each for title and snippet, three bytes remain. The four-byte apple cannot open. At equal scores, a precedes b. In #26 the extra reference container costs 182 bytes more than retaining c beside a. The full response still fits under 8,000 bytes. In #27 both matches and A's heading survive. The 100-token pool permits one pair of display fields with default `minimal`.
+
+Two additional tests cover a 0.999 opening followed by a 0.90 sibling competing with a 0.99 reference. One fails on the first code point and the other on a 4,000-byte ID. In the latter test even two empty items would exceed the result budget. The winning link must be able to displace the other URL and source record.
+
+Each mutation ran separately with `npm test -- --runInBand --runTestsByPath test/unit/handlers/webSearch.test.ts -t 'global evidence selection|lock in the cost'` for 151–152 and `-t 'repricing an earlier'` for 153. The files were restored after each run.
+
+| ID | Change | Detected by | Failed / passed |
+| ---: | --- | --- | ---: |
+| 151 | Restore the reservation and allocation paths from `6295772`, retaining the display sort. | #24 kept b, #26 kept a,c and both fallback tests kept the lower-scoring sibling. | 4 / 1 |
+| 152 | Remove the display sort. | #27 reversed the display winner. | 1 / 4 |
+| 153 | Omit the other queries' temporary item costs at the shared boundary. | The four-query repricing test lost an entire item. | 1 / 0 |
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` exited successfully. After restoration, `npm test -- --runInBand` passed on the first full run with zero failures. The offline latency measurement was skipped.
+
+```text
+Test Suites: 1 skipped, 63 passed, 63 of 64 total
+Tests:       37 skipped, 821 passed, 858 total
+Snapshots:   0 total
+Time:        233.804 s
+Ran all test suites.
+```
