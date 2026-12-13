@@ -52,6 +52,7 @@ import {
   clearEmbeddingConfig,
 } from '../../src/core/vector/store/meta';
 import {
+  upsertChunks,
   deleteChunkById,
   deleteChunksByUrl,
   replaceChunksForUrl,
@@ -2669,4 +2670,26 @@ test('config clear rechecks retention after acquiring its transaction', async ()
     expect(
       await pool.withConnection(conn => promisifyAll(conn, 'SELECT * FROM meta'))
     ).toHaveLength(2);
+  }));
+
+test('chunk upsert revokes every prior ID owner and supplied URL across batches', async () =>
+  withStore(async () => {
+    const urls = ['one', 'two', 'target', 'untouched'].map(path => 'https://example.test/' + path);
+    const row = (id: string) => ({ id, text: id, tokens: 1, embedding: [1, 0] });
+    for (const url of urls) {
+      await replaceChunksForUrl(url, [row(url)], {
+        embeddingConfig: { modelName: 'model', dimension: 2 },
+      });
+      expect(await similaritySearch(url, [1, 0], 1, 2)).toMatchObject([{ text: url }]);
+    }
+    const ids = [urls[0], ...Array.from({ length: 99 }, (_, i) => String(i)), urls[1]];
+    await upsertChunks(ids.map(id => ({ ...row(id), url: urls[2], text: 'replacement' })));
+    const pool = await getPool();
+    const rows = await pool.withConnection(conn =>
+      promisifyAll(conn, "SELECT id FROM chunks WHERE text = 'replacement'")
+    );
+    expect(rows).toHaveLength(101);
+    expect(await similaritySearch(urls[0], [1, 0], 1, 2)).toEqual([]);
+    expect(urls.map(url => hasDecision('index:' + url))).toEqual([false, false, false, true]);
+    expect(await similaritySearch(urls[3], [1, 0], 1, 2)).toMatchObject([{ text: urls[3] }]);
   }));

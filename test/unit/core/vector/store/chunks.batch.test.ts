@@ -6,6 +6,7 @@ import { promisifyRunParams } from '../../../../../src/core/vector/store/connect
 // Mock the connection module to spy on SQL calls
 jest.mock('../../../../../src/core/vector/store/connection', () => ({
   promisifyRunParams: jest.fn(),
+  promisifyAll: jest.fn(async () => []),
 }));
 
 jest.mock('../../../../../src/core/vector/store/pool', () => ({

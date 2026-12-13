@@ -40,10 +40,24 @@ export async function upsertChunks(
 
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
+  const affected = new Set(chunks.map(chunk => chunk.url));
   await withTiming(log ?? (console as unknown as pino.Logger), 'db.upsertChunks', async () =>
-    pool.runInTransaction(conn => writeChunkBatches(conn, chunks, false))
+    pool.runInTransaction(async conn => {
+      // The primary key is the ID. Capture existing owners before any batch
+      // can replace a row, even when its supplied URL differs.
+      for (let start = 0; start < chunks.length; start += 100) {
+        const ids = chunks.slice(start, start + 100).map(chunk => chunk.id);
+        const owners = await promisifyAll<{ url: string }>(
+          conn,
+          `SELECT DISTINCT url FROM chunks WHERE id IN (${ids.map(() => '?').join(', ')})`,
+          ids
+        );
+        for (const owner of owners) affected.add(owner.url);
+      }
+      await writeChunkBatches(conn, chunks, false);
+    })
   );
-  for (const chunk of chunks) invalidateRecord('index:' + chunk.url);
+  for (const url of affected) invalidateRecord('index:' + url);
 }
 
 export async function replaceChunksForUrl(
