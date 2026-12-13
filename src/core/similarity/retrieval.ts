@@ -20,24 +20,23 @@ export async function settleQueries<T>(
   const attempts: (T | undefined)[] = [];
   const { budget, end, page } = scope();
   const reserve = lexicalReserveMs();
+  // Reserve first submissions, then assign spare retries by absolute position
+  // once. Unused retries stay uncharged and cannot migrate to later batches.
+  const retries =
+    Math.min(budget.remaining('queries'), budget.remaining('embeddingInputs')) - queries.length;
   for (let i = 0; i < queries.length; i += concurrency) {
     checkDeadline();
     const batches = Math.ceil((queries.length - i) / concurrency);
     const share = Math.max(1, Math.floor((end - performance.now() - reserve) / batches) + reserve);
     const batch = queries.slice(i, i + concurrency);
-    // Reserve one submission per outstanding query before allocating retries.
-    // Allocate spare slots in request order, independent of response timing.
-    // Child limits constrain transport admission without charging unused slots.
-    const pending = queries.length - i;
-    const spareQueries = budget.remaining('queries') - pending;
-    const spareInputs = budget.remaining('embeddingInputs') - pending;
     const settled = await Promise.allSettled(
       batch.map(async (query, offset) => {
-        if (pending === 1) return rank(query);
+        if (queries.length === 1) return rank(query);
+        const submissions = i + offset < retries ? 2 : 1;
         return withCall(() => rank(query), undefined, {
           concurrency: 1,
-          queries: offset < spareQueries ? 2 : 1,
-          embeddingInputs: offset < spareInputs ? 2 : 1,
+          queries: submissions,
+          embeddingInputs: submissions,
           ...(page && batches > 1 && { pageMs: share }),
         });
       })
