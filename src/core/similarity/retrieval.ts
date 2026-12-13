@@ -1,50 +1,17 @@
 import type { ReadFromPageOutputType, RelevantChunkType } from '../../mcp/schemas';
-import { checkDeadline, lexicalReserveMs, requireLimit, scope, withCall } from '../security/budget';
+import { checkDeadline, settleQueryBatch } from '../security/budget';
 
 type Entry = ReadFromPageOutputType['queries'][number];
 export type SemanticChunk = RelevantChunkType & { sourceChunkIds?: string[] };
 export type SemanticAttempts = (SemanticChunk[] | undefined)[];
 
-// A stalled batch must leave later batches a chance to rank. Divide only
-// the remaining semantic time, keeping the provider's recovery reserve.
 export async function settleQueries<T>(
   queries: string[],
   rank: (query: string) => Promise<T>,
-  concurrency = scope().budget.limits.concurrency
+  concurrency?: number
 ): Promise<(T | undefined)[]> {
-  requireLimit(
-    Number.isSafeInteger(concurrency) &&
-      concurrency > 0 &&
-      concurrency <= scope().budget.limits.concurrency
-  );
-  const attempts: (T | undefined)[] = [];
-  const { budget, end, page } = scope();
-  const reserve = lexicalReserveMs();
-  // Reserve first submissions, then assign spare retries by absolute position
-  // once. Unused retries stay uncharged and cannot migrate to later batches.
-  const retries =
-    Math.min(budget.remaining('queries'), budget.remaining('embeddingInputs')) - queries.length;
-  for (let i = 0; i < queries.length; i += concurrency) {
-    checkDeadline();
-    const batches = Math.ceil((queries.length - i) / concurrency);
-    const share = Math.max(1, Math.floor((end - performance.now() - reserve) / batches) + reserve);
-    const batch = queries.slice(i, i + concurrency);
-    const settled = await Promise.allSettled(
-      batch.map(async (query, offset) => {
-        if (queries.length === 1) return rank(query);
-        const submissions = i + offset < retries ? 2 : 1;
-        return withCall(() => rank(query), undefined, {
-          concurrency: 1,
-          queries: submissions,
-          embeddingInputs: submissions,
-          ...(page && batches > 1 && { pageMs: share }),
-        });
-      })
-    );
-    for (const result of settled)
-      attempts.push(result.status === 'fulfilled' ? result.value : undefined);
-  }
-  return attempts;
+  const settled = await settleQueryBatch(queries, rank, concurrency);
+  return settled.map(result => (result.status === 'fulfilled' ? result.value : undefined));
 }
 
 // §8.7.1. An empty array means the path ran. Undefined means it did not.

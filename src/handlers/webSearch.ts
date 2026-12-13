@@ -1,4 +1,4 @@
-import { withCall, scope, checkDeadline } from '../core/security/budget';
+import { withCall, scope, checkDeadline, settleQueryBatch } from '../core/security/budget';
 import { flows } from '../core/security/policy';
 import type pino from 'pino';
 import {
@@ -24,7 +24,7 @@ import {
   type WarningCode,
   type ToolResult,
 } from '../core/errors';
-import type { SearchProviderResult, SearchQueryResult } from '../core/search/searchProvider';
+import type { SearchProvider, SearchProviderResult } from '../core/search/searchProvider';
 
 interface PageSearch {
   warnings?: WarningCode[];
@@ -105,7 +105,7 @@ export async function handleWebSearch(
     if (!flows().search) return toolErrorResult(undefined, { code: 'disclosure_denied' });
     const queries = Array.isArray(input.query) ? input.query : [input.query];
     const childLogger = logger.child({ correlationId: generateCorrelationId() });
-    let provider;
+    let provider: SearchProvider;
     try {
       provider = createSearchProviderFromEnvironment(getEnvironment(), childLogger);
     } catch (cause) {
@@ -113,37 +113,21 @@ export async function handleWebSearch(
     }
 
     await context?.sendProgress(0, 100, 'search_started');
-    let providerQueries: SearchQueryResult[];
-    try {
-      const response = await provider.search(input.query, {
+    // Keep the provider submission, retries and every enriched item under the
+    // same query's allowance, even when a page read embeds a mixed batch.
+    const searchQuery = async (query: string) => {
+      const response = await provider.search(query, {
         resultsPerQuery: input.resultsPerQuery,
         topic: input.topic,
         searchDepth: input.searchDepth,
         timeRange: input.timeRange,
       });
-      providerQueries = response.queries;
-    } catch (cause) {
-      providerQueries = queries.map(query => ({ query, error: toToolError(cause) }));
-    }
-
-    // Keep the caller's order even if a provider returns only its successful queries.
-    const remaining = [...providerQueries];
-    const ordered = queries.map(query => {
-      const index = remaining.findIndex(entry => entry.query === query);
-      if (index >= 0) return remaining.splice(index, 1)[0];
-      return { query, error: toToolError(undefined) };
-    });
-
-    const warnings = new Set<WarningCode>();
-    const enhancedResults: SearchResultWithSimilarityType[] = [];
-    for (const entry of ordered) {
+      const entry = response.queries.find(item => item.query === query);
+      const warnings = new Set<WarningCode>();
       checkDeadline();
-      if (entry.error || !entry.result) {
-        enhancedResults.push({
-          query: entry.query,
-          error: minimalError(entry.error ?? toToolError(undefined), input.minimal),
-        });
-        continue;
+      if (entry?.error || !entry?.result) {
+        const error = minimalError(entry?.error ?? toToolError(undefined), input.minimal);
+        return { entry: { query, error }, warnings };
       }
 
       const result: Record<string, unknown> = { ...entry.result };
@@ -207,11 +191,28 @@ export async function handleWebSearch(
       } else if (items) {
         result.items = items;
       }
-      enhancedResults.push({
-        query: entry.query,
-        result: (input.minimal ? minimizeProviderResult(result) : result) as SearchProviderResult,
-      });
-    }
+      const output = (
+        input.minimal ? minimizeProviderResult(result) : result
+      ) as SearchProviderResult;
+      return { entry: { query, result: output }, warnings };
+    };
+
+    // Retained pages serialize by URL. Start each query's clock after the
+    // preceding read releases its lock, even if both providers return one URL.
+    const serial = flows().retain && input.enableSimilaritySearch !== false;
+    const settled = await settleQueryBatch(queries, searchQuery, serial ? 1 : undefined);
+    checkDeadline();
+    const warnings = new Set<WarningCode>();
+    const enhancedResults: SearchResultWithSimilarityType[] = settled.map((attempt, index) => {
+      if (attempt.status === 'rejected') {
+        return {
+          query: queries[index],
+          error: minimalError(toToolError(attempt.reason), input.minimal),
+        };
+      }
+      for (const warning of attempt.value.warnings) warnings.add(warning);
+      return attempt.value.entry;
+    });
 
     await context?.sendProgress(100, 100, 'completed');
     if (enhancedResults.length > 0 && enhancedResults.every(entry => entry.error)) {

@@ -170,16 +170,17 @@ async function rankTransient(
   const dot = (a: number[], b: number[]) => a.reduce((sum, n, i) => sum + n * b[i], 0);
   try {
     const texts = chunks.map(c => c.text);
-    const mixed = queries.length === 1;
-    const vectors = mixed
-      ? await provider.embed([...queries, ...texts], 1)
-      : await provider.embed(texts);
-    const docs = mixed ? vectors.slice(1) : vectors;
-    const dimension = docs[0]?.length;
-    for (const v of docs) validateVector(v, dimension);
-    const norms = docs.map(v => Math.sqrt(dot(v, v)));
+    const prepare = (docs: number[][]) => {
+      const dimension = docs[0]?.length;
+      for (const v of docs) validateVector(v, dimension);
+      return { docs, dimension, norms: docs.map(v => Math.sqrt(dot(v, v))) };
+    };
+    const shared = queries.length > 1 ? prepare(await provider.embed(texts)) : undefined;
     return await settleQueries(queries, async query => {
-      const q = mixed ? vectors[0] : (await provider.embed([query], 1, dimension))[0];
+      const [q, ...mixed] = shared
+        ? await provider.embed([query], 1, shared.dimension)
+        : await provider.embed([query, ...texts], 1);
+      const { docs, dimension, norms } = shared ?? prepare(mixed);
       validateVector(q, dimension);
       const norm = Math.sqrt(dot(q, q));
       return chunks

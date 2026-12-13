@@ -6,6 +6,12 @@ import { ControlError } from '../errors';
 import { operatorLimits, reduceLimits, type Limits } from './limits';
 
 type Unit = 'queries' | 'pages' | 'chunks' | 'embeddingInputs' | 'textBytes' | 'images';
+interface QueryAllowance {
+  readonly queries: number;
+  readonly embeddingInputs: number;
+  readonly durationMs: number;
+  readonly lexicalTimeReserved: boolean;
+}
 export function requireLimit(ok: boolean): asserts ok {
   if (!ok) throw new ControlError('limit_exceeded');
 }
@@ -29,7 +35,8 @@ export class Budget {
   private activePages = 0;
   constructor(
     reductions?: Partial<Limits>,
-    private parent?: Budget
+    private parent?: Budget,
+    readonly allowance?: QueryAllowance
   ) {
     if (parent) {
       this.limits = reduceLimits(parent.limits, reductions ?? {});
@@ -44,13 +51,15 @@ export class Budget {
     this.limits = reductions ? reduceLimits(base, reductions) : base;
   }
   remaining(unit: Unit): number {
-    return Math.min(this.limits[unit] - this.used[unit], this.parent?.remaining(unit) ?? Infinity);
+    // A partition may have zero inputs even though configured limits are positive.
+    const share =
+      unit === 'queries' || unit === 'embeddingInputs' ? this.allowance?.[unit] : undefined;
+    const capacity = Math.min(this.limits[unit], share ?? Infinity);
+    return Math.min(capacity - this.used[unit], this.parent?.remaining(unit) ?? Infinity);
   }
   charge(unit: Unit, count = 1) {
     checkDeadline();
-    requireLimit(
-      Number.isSafeInteger(count) && count >= 0 && this.used[unit] + count <= this.limits[unit]
-    );
+    requireLimit(Number.isSafeInteger(count) && count >= 0 && count <= this.remaining(unit));
     this.parent?.charge(unit, count);
     this.used[unit] += count;
   }
@@ -382,7 +391,49 @@ export function claimNavigation(url: string) {
 }
 export function lexicalReserveMs() {
   const { page, budget } = scope();
-  return page ? Math.min(500, Math.ceil(budget.limits.pageMs / 4)) : 0;
+  if (!page || budget.allowance?.lexicalTimeReserved) return 0;
+  return Math.min(500, Math.ceil(budget.limits.pageMs / 4));
+}
+
+// Partition at settlement, before starting even the first batch. Quotas follow
+// input positions (including duplicates). Only actual submissions debit ancestors.
+export async function settleQueryBatch<T>(
+  queries: string[],
+  work: (query: string) => Promise<T>,
+  concurrency = scope().budget.limits.concurrency
+): Promise<PromiseSettledResult<T>[]> {
+  const { budget, end, page, signal } = scope();
+  requireLimit(
+    Number.isSafeInteger(concurrency) && concurrency > 0 && concurrency <= budget.limits.concurrency
+  );
+  if (!queries.length) return [];
+  const batches = Math.ceil(queries.length / concurrency);
+  const available = end - performance.now() - lexicalReserveMs();
+  const durationMs = Math.floor(available / batches);
+  const submissions = budget.remaining('queries');
+  const inputs = budget.remaining('embeddingInputs');
+  const share = (total: number, index: number) =>
+    Math.floor(total / queries.length) + Number(index < total % queries.length);
+  const plans = queries.map((query, index) => {
+    const allowance = {
+      queries: share(submissions, index),
+      embeddingInputs: share(inputs, index),
+      durationMs,
+      lexicalTimeReserved: !!page,
+    };
+    const child = new Budget({ concurrency: 1 }, budget, allowance);
+    return async () => {
+      checkDeadline();
+      if (allowance.durationMs <= 0) throw new TimeoutError('timeout', 0);
+      return timed(child, allowance.durationMs, () => work(query), signal, page);
+    };
+  });
+  const settled: PromiseSettledResult<T>[] = [];
+  for (let i = 0; i < plans.length; i += concurrency) {
+    const batch = plans.slice(i, i + concurrency);
+    settled.push(...(await Promise.allSettled(batch.map(start => start()))));
+  }
+  return settled;
 }
 
 export function withRequest<T>(work: () => Promise<T>, timeoutMs?: number) {

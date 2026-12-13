@@ -24,6 +24,10 @@ const logger = createLogger({ write() {} });
 const servers: Server[] = [];
 let data: string;
 const routes = ['fresh', '304', 'transient'] as const;
+const orders = [
+  ['needle', 'sibling'],
+  ['sibling', 'needle'],
+];
 type Route = (typeof routes)[number];
 type Reply = number[] | 400 | 503 | 'stall';
 
@@ -390,7 +394,7 @@ test.each([
     MAX_QUERIES: settings.MAX_QUERIES,
     MAX_EMBEDDING_INPUTS: settings.MAX_EMBEDDING_INPUTS,
   });
-  for (const [first, second] of [['needle', 'sibling'], ['sibling', 'needle']]) {
+  for (const [first, second] of orders) {
     replies.set(second, [503, [1, 0]]);
     const control = await read([first, second]);
     replies.set(first, [503, [1, 0]]);
@@ -419,7 +423,7 @@ test('a stalled sibling cannot change the time available for a funded retry (#55
     REQUEST_TIMEOUT_MS: '2600',
   });
   jest.spyOn(Math, 'random').mockReturnValue(0.9); // 1400 ms backoff
-  for (const [first, second] of [['needle', 'sibling'], ['sibling', 'needle']]) {
+  for (const [first, second] of orders) {
     replies.set(second, [503, [1, 0]]);
     const immediate = await read([first, second]);
     replies.set(first, ['stall']);
@@ -430,6 +434,13 @@ test('a stalled sibling cannot change the time available for a funded retry (#55
     expect(stalled.queries).toMatchObject([fallback, fallback]);
     expect(posts).toEqual([first, second]);
   }
+  // A retry that fits the same slice must still run after a stall.
+  jest.spyOn(Math, 'random').mockReturnValue(0);
+  replies.set('needle', ['stall']);
+  replies.set('sibling', [503, [1, 0]]);
+  posts.length = 0;
+  expect((await read(['needle', 'sibling'])).queries).toMatchObject([fallback, hybrid]);
+  expect(posts).toEqual(['needle', 'sibling', 'sibling']);
 });
 
 test('same-hash rebuild during admission never ranks a stale width (#44)', async () => {
@@ -499,11 +510,8 @@ test('two leases keep the ranking snapshot across a rebuild after width validati
 test.each([true, false])(
   'minimal=%s enrichment cannot spend a sibling query on a retry (#54)',
   async minimal => {
-    const { replies, posts, searches } = await fixture('transient', {
-      MAX_QUERIES: '4',
-      CONCURRENCY: '2',
-    });
-    for (const [first, second] of [['needle', 'sibling'], ['sibling', 'needle']]) {
+    const { replies, posts, searches } = await fixture('transient', { MAX_QUERIES: '4' });
+    for (const [first, second] of orders) {
       replies.set(first, [503, [1, 0]]);
       posts.length = searches.length = 0;
       const response = await handleWebSearch({ query: [first, second], minimal }, logger);
@@ -522,6 +530,35 @@ test.each([true, false])(
     }
   }
 );
+
+test('a document retry stays within its web query’s embedding inputs (#54)', async () => {
+  const { read, replies, posts } = await fixture('fresh', { MAX_EMBEDDING_INPUTS: '4' });
+  await read(['warmup']);
+  const document = posts[0];
+  replies.set(document, [503, [1, 0]]);
+  posts.length = 0;
+  await withCall(async () => {
+    const response = await handleWebSearch({ query: ['needle', 'sibling'] }, logger);
+    const result = JSON.parse(response.content[0].text);
+    expect(result.queries[0].result.items[0].warnings).toEqual(['embedding_unavailable']);
+    const sibling = result.queries[1].result.items[0];
+    expect(sibling.retrieval).toEqual({ outcome: 'hybrid_match', method: 'hybrid' });
+    expect(sibling.warnings).toBeUndefined();
+    expect(posts).toEqual([document, document, document, 'sibling']);
+    expect(scope().budget.used).toMatchObject({ queries: 3, embeddingInputs: 4 });
+  });
+});
+
+test('a stalled enrichment leaves time for a sibling on the same retained URL (#54, #55)', async () => {
+  const { replies } = await fixture('304', { CONCURRENCY: '2', REQUEST_TIMEOUT_MS: '2600' });
+  replies.set('needle', ['stall']);
+  const response = await handleWebSearch({ query: ['needle', 'sibling'] }, logger);
+  const result = JSON.parse(response.content[0].text);
+  const sibling = result.queries[1].result.items[0];
+  expect(sibling.retrieval).toEqual({ outcome: 'hybrid_match', method: 'hybrid' });
+  expect(sibling.inPageMatchingReferences.relevantChunks).toMatchObject([{ score: 1 }]);
+  expect(sibling.warnings).toBeUndefined();
+});
 
 test.each([true, false])(
   'minimal=%s enrichment preserves degradation at item and request levels',
