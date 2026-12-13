@@ -365,6 +365,37 @@ export async function extractWithSpa(
   html: string,
   options: ExtractorOptions
 ): Promise<ExtractionResult> {
+  return withPage(async () => {
+    const { prepareSpa } = await import('../pageProcessor');
+    return prepareSpa(html, options.url);
+  });
+}
+
+export function convertRendered(
+  extractedData: RenderedPageData,
+  browserSettled: boolean
+): ExtractionResult {
+  const { markedText, marker, cleanedHtml, ...data } = extractedData;
+  const normalized = markedText.replace(/\s+/g, ' ').trim();
+  const cleaned = stripHeadingMarkers(cleanRenderedCssFromText(normalized), marker);
+  const { textContent, headingOffset } = cleaned.textContent
+    ? cleaned
+    : stripHeadingMarkers(normalized, marker);
+  return {
+    ...data,
+    textContent,
+    ...convertWithTextHeadings(cleanedHtml || `<div>${textContent}</div>`, headingOffset),
+    extractionMethod: 'browser' as const,
+    browserSettled,
+    note: 'Content extracted using browser rendering for JavaScript-heavy page',
+  };
+}
+
+export async function renderSpa(
+  html: string,
+  options: ExtractorOptions,
+  visibleTextLength: number
+) {
   const logger = createChildLogger(options.correlationId || 'unknown');
 
   return withPage(async () => {
@@ -428,7 +459,6 @@ export async function extractWithSpa(
 
         const page = await context.newPage();
         try {
-          const visibleTextLength = getVisibleHtmlTextLength(html);
           const navigateFirst = visibleTextLength < SPA_EXTRACTION_OPTIONS.shellTextThreshold;
           let browserSettled = false;
           if (navigateFirst) {
@@ -525,21 +555,7 @@ export async function extractWithSpa(
             'SPA content extraction completed successfully'
           );
 
-          const { markedText, marker, cleanedHtml, ...data } = extractedData;
-          const normalized = markedText.replace(/\s+/g, ' ').trim();
-          const cleaned = stripHeadingMarkers(cleanRenderedCssFromText(normalized), marker);
-          const { textContent, headingOffset } = cleaned.textContent
-            ? cleaned
-            : stripHeadingMarkers(normalized, marker);
-          return {
-            ...data,
-            textContent,
-            cleanedHtml: cleanedHtml.replace(new RegExp(` data-${marker}="\\d+"`, 'g'), ''),
-            ...convertWithTextHeadings(cleanedHtml || `<div>${textContent}</div>`, headingOffset),
-            extractionMethod: 'browser' as const,
-            browserSettled,
-            note: 'Content extracted using browser rendering for JavaScript-heavy page',
-          };
+          return { extractedData, browserSettled };
         } finally {
           check();
         }
@@ -555,5 +571,5 @@ export async function extractWithSpa(
         throw error;
       throw new BrowserFailureError();
     }
-  });
+  }, true);
 }

@@ -80,6 +80,7 @@ interface Scope {
   budget: Budget;
   signal: AbortSignal;
   end: number;
+  pending?: Set<Promise<unknown>>;
   page?: { requests: number };
 }
 const scopes = new AsyncLocalStorage<Scope>();
@@ -87,6 +88,32 @@ export function scope(): Scope {
   const current = scopes.getStore();
   if (!current) throw new Error('missing_budget');
   return current;
+}
+export function currentSignal() {
+  return scopes.getStore()?.signal;
+}
+
+// Register transport callbacks that outlive the operation that scheduled them.
+export function track<T>(operation: Promise<T>) {
+  const current = scope();
+  const pending = (current.pending ??= new Set());
+  pending.add(operation);
+  const remove = () => pending.delete(operation);
+  operation.then(remove, remove);
+  return operation;
+}
+async function drain(pending: Promise<unknown>[]) {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, 500);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 export function checkDeadline() {
   const current = scopes.getStore();
@@ -123,10 +150,13 @@ async function timed<T>(
   extra?.addEventListener('abort', cancel, { once: true });
   if (parent?.aborted || extra?.aborted) controller.abort(new TimeoutError('timeout', ms));
   const { signal } = controller;
+  const current: Scope = { budget, end, signal, page };
+  let operation: Promise<T> | undefined;
   try {
-    return await scopes.run({ budget, end, signal, page }, async () => {
+    return await scopes.run(current, async () => {
       checkDeadline();
-      const result = await Promise.race([work(), expired]);
+      operation = work();
+      const result = await Promise.race([operation, expired]);
       checkDeadline();
       return result;
     });
@@ -134,7 +164,13 @@ async function timed<T>(
     clearTimeout(timer);
     extra?.removeEventListener('abort', cancel);
     parent?.removeEventListener('abort', cancel);
-    controller.abort(completed); // Detached callbacks cannot continue with a spent scope.
+    const cancelled = signal.aborted;
+    controller.abort(completed);
+    if (cancelled || current.pending?.size) {
+      const pending = Array.from(current.pending ?? []);
+      if (cancelled && operation) pending.push(operation);
+      await drain(pending);
+    }
   }
 }
 export async function withCall<T>(

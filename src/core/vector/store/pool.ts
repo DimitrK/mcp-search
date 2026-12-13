@@ -1,3 +1,4 @@
+import { checkDeadline, currentSignal } from '../../security/budget';
 import { getEnvironment } from '../../../config/environment';
 import { initDuckDb, DuckDbDatabaseLike, DuckDbConnectionLike } from './connection';
 
@@ -108,9 +109,14 @@ export class DuckDbPool {
     const transaction = this.transactionTail.then(async () => {
       const conn = await this.acquire();
       let reusable = true;
+      const signal = currentSignal();
+      const interrupt = () => conn.interrupt?.();
+      signal?.addEventListener('abort', interrupt, { once: true });
       try {
+        checkDeadline();
         await this.run(conn, 'BEGIN');
         const result = await fn(conn);
+        checkDeadline();
         await this.run(conn, 'COMMIT');
         return result;
       } catch (error) {
@@ -121,6 +127,7 @@ export class DuckDbPool {
         }
         throw error;
       } finally {
+        signal?.removeEventListener('abort', interrupt);
         if (reusable) this.release(conn);
         else this.discardConnection(conn);
       }

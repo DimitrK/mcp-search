@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContext, Page } from 'playwright';
-import { browserRequest, checkDeadline, scope } from '../../security/budget';
+import { browserRequest, checkDeadline, scope, track } from '../../security/budget';
 import { publicRequest } from '../../security/fetchGuard';
 import { BlockedAddressError } from '../../security/publicHttpUrl';
 import { ControlError, UrlInputError } from '../../errors';
@@ -79,70 +79,78 @@ export async function guardBrowserContext(context: BrowserContext) {
   };
   await context.routeWebSocket(
     '**/*',
-    AsyncLocalStorage.bind(async socket => {
-      try {
-        browserRequest();
-        failure = new BlockedAddressError();
-      } catch (error) {
-        failure = error;
-      }
-      await socket.close().catch(() => {});
-    })
+    AsyncLocalStorage.bind(socket =>
+      track(
+        (async () => {
+          try {
+            browserRequest();
+            failure = new BlockedAddressError();
+          } catch (error) {
+            failure = error;
+          }
+          await socket.close().catch(() => {});
+        })()
+      )
+    )
   );
   const lanes = Array.from({ length: budget.limits.concurrency }, () => Promise.resolve());
   let next = 0;
   await context.route(
     '**/*',
-    AsyncLocalStorage.bind(async route => {
-      try {
-        check();
-        browserRequest();
-        const request = route.request();
-        if (request.method() !== 'GET') return await route.abort();
-        const lane = next++ % lanes.length;
-        const task = lanes[lane].then(async () => {
-          check();
-          const response = await publicRequest(
-            new URL(request.url()),
-            {
-              'user-agent': request.headers()['user-agent'] ?? BROWSER_USER_AGENT,
-              accept: request.headers().accept ?? '*/*',
-              'accept-encoding': 'gzip, br, deflate',
-            },
-            true
-          );
-          check();
-          if (request.isNavigationRequest() && request.url() !== response.url.href) {
-            // Never install redirected content under the starting origin. Chromium
-            // may bypass routing on a native redirect, so initiate a new navigation.
-            if (request.frame().parentFrame() === null) redirect = response.url;
-            return route.abort();
+    AsyncLocalStorage.bind(route =>
+      track(
+        (async () => {
+          try {
+            check();
+            browserRequest();
+            const request = route.request();
+            if (request.method() !== 'GET') return await route.abort();
+            const lane = next++ % lanes.length;
+            const task = lanes[lane].then(async () => {
+              check();
+              const response = await publicRequest(
+                new URL(request.url()),
+                {
+                  'user-agent': request.headers()['user-agent'] ?? BROWSER_USER_AGENT,
+                  accept: request.headers().accept ?? '*/*',
+                  'accept-encoding': 'gzip, br, deflate',
+                },
+                true
+              );
+              check();
+              if (request.isNavigationRequest() && request.url() !== response.url.href) {
+                // Never install redirected content under the starting origin. Chromium
+                // may bypass routing on a native redirect, so initiate a new navigation.
+                if (request.frame().parentFrame() === null) redirect = response.url;
+                return route.abort();
+              }
+              const headers: Record<string, string> = {};
+              for (const key of [
+                'content-type',
+                'content-security-policy',
+                'access-control-allow-origin',
+                'x-content-type-options',
+                'cross-origin-resource-policy',
+              ]) {
+                const value = response.headers[key];
+                if (typeof value === 'string') headers[key] = value;
+              }
+              await route.fulfill({ status: response.statusCode, headers, body: response.bytes });
+            });
+            lanes[lane] = task.catch(() => {});
+            await task;
+          } catch (error) {
+            if (
+              error instanceof ControlError ||
+              error instanceof BlockedAddressError ||
+              error instanceof UrlInputError
+            )
+              failure = error;
+            await route.abort().catch(() => {});
           }
-          const headers: Record<string, string> = {};
-          for (const key of [
-            'content-type',
-            'content-security-policy',
-            'access-control-allow-origin',
-            'x-content-type-options',
-            'cross-origin-resource-policy',
-          ]) {
-            const value = response.headers[key];
-            if (typeof value === 'string') headers[key] = value;
-          }
-          await route.fulfill({ status: response.statusCode, headers, body: response.bytes });
-        });
-        lanes[lane] = task.catch(() => {});
-        await task;
-      } catch (error) {
-        if (
-          error instanceof ControlError ||
-          error instanceof BlockedAddressError ||
-          error instanceof UrlInputError
-        )
-          failure = error;
-        await route.abort().catch(() => {});
-      }
-    })
+        })()
+      )
+    )
   );
   return Object.assign(check, {
     async navigate(page: Page, url: string, timeout: number) {

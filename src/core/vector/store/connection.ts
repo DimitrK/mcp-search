@@ -9,6 +9,7 @@ import { runSchema } from './schema';
 export type DuckDbConnectionLike = {
   run: (sql: string, cb: (err: Error | null) => void) => void;
   all: (sql: string, cb: (err: Error | null, rows?: unknown[]) => void) => void;
+  interrupt?: () => void;
   close: () => void;
 };
 
@@ -70,6 +71,7 @@ export async function initDuckDb(): Promise<DuckDbDatabaseLike> {
                   })
                   .catch(e => cb2(e));
               },
+              interrupt: () => conn.interrupt(),
               close: () => {
                 try {
                   conn.closeSync();

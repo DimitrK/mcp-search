@@ -26,12 +26,12 @@ export function capabilityState() {
   };
 }
 
-async function launch(): Promise<Browser> {
+async function launch(timeout = 10000): Promise<Browser> {
   const { chromium } = await import('playwright');
   return chromium.launch({
     chromiumSandbox: true,
     headless: true,
-    timeout: 10000,
+    timeout,
     // Only fulfilled routes may communicate with the network.
     args: [
       '--disable-background-networking',
@@ -97,15 +97,15 @@ export async function withBrowser<T>(work: (browser: Browser) => Promise<T>) {
     throw new ControlError('capability_unavailable');
   const { signal } = scope();
   checkDeadline();
-  let browser: Browser;
-  try {
-    browser = await launch();
-  } catch {
-    throw new BrowserFailureError();
-  }
-  const close = () => browser.close().catch(() => {});
+  let launching: Promise<Browser>;
+  let closing: Promise<void> | undefined;
+  const close = () => (closing ??= launching.then(browser => browser.close()).catch(() => {}));
   signal.addEventListener('abort', close, { once: true });
+  launching = launch(Math.max(1, Math.min(10000, scope().end - performance.now())));
   try {
+    const browser = await launching.catch(() => {
+      throw new BrowserFailureError();
+    });
     checkDeadline();
     await assertSandbox(browser);
     checkDeadline();

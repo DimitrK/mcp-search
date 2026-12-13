@@ -742,3 +742,80 @@ test('round late 503 preserves lexical fallback', async () => {
     )
   ).resolves.toBe('lexical');
 });
+
+import { Worker } from 'node:worker_threads';
+import { preparePage } from '../../src/core/content/pageProcessor';
+import { WorkerDuckDbPool } from '../../src/core/vector/store/workerPool';
+import { DuckDbPool } from '../../src/core/vector/store/pool';
+test.each([300, 40000])('round DOM worker exits before timeout is returned (%i)', async n => {
+  const termination = jest.spyOn(Worker.prototype, 'terminate');
+  const started = performance.now();
+  await expect(
+    withCall(
+      () =>
+        withPage(() =>
+          preparePage('<p>' + 'x'.repeat(n) + '</p>', 'https://example.test/', true, 512)
+        ),
+      undefined,
+      { pageMs: 10 }
+    )
+  ).rejects.toThrow(TimeoutError);
+  expect(termination.mock.contexts.length).toBeGreaterThan(0);
+  expect(termination.mock.contexts[0].threadId).toBe(-1);
+  expect(performance.now() - started).toBeLessThan(500);
+});
+test('round browser launch cancelled before resolution closes before return', async () => {
+  const b = fakeBrowser(
+    jest
+      .fn()
+      .mockResolvedValue(
+        'Seccomp-BPF sandbox Yes\nPID namespaces Yes\nYou are adequately sandboxed.'
+      )
+  );
+  const close = jest.spyOn(b, 'close');
+  jest
+    .mocked(chromium.launch)
+    .mockResolvedValueOnce(b)
+    .mockImplementationOnce(async () => {
+      await wait(60);
+      return b;
+    });
+  await probeBrowser();
+  close.mockClear();
+  await expect(
+    withCall(() => withPage(() => withBrowser(jest.fn())), undefined, { pageMs: 20 })
+  ).rejects.toThrow(TimeoutError);
+  expect(close).toHaveBeenCalledTimes(1);
+});
+test.each(['inline', 'worker'])('round cancelled %s transaction never commits', async mode => {
+  const sqls: string[] = [];
+  const run = async (sql: string) => {
+    sqls.push(sql);
+  };
+  const pool =
+    mode === 'worker'
+      ? new WorkerDuckDbPool(1000, {
+          dbRun: run,
+          closeDb: async () => {
+            sqls.push('retire');
+          },
+        })
+      : new DuckDbPool({
+          connect: cb =>
+            cb(null, {
+              run: (sql, done) => {
+                void run(sql);
+                done(null);
+              },
+              all: jest.fn(),
+              close: jest.fn(),
+            }),
+        });
+  await expect(
+    withCall(() => withPage(() => pool.runInTransaction(() => wait(80))), undefined, { pageMs: 20 })
+  ).rejects.toThrow(TimeoutError);
+  await wait(100);
+  expect(sqls).not.toContain('COMMIT');
+  expect(sqls).toEqual(['BEGIN', expect.stringMatching(/ROLLBACK|retire/)]);
+  await pool.close();
+});

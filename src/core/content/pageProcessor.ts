@@ -1,10 +1,11 @@
+import { capabilityState } from '../security/capabilities';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { extractContent } from './htmlContentExtractor';
-import { extractWithSpa } from './extractors/spaExtractor';
+import { renderSpa, convertRendered, getVisibleHtmlTextLength } from './extractors/spaExtractor';
 import { extractMetadata } from './metadata';
 import { semanticChunker } from './chunker';
-import { checkDeadline, requireLimit, scope } from '../security/budget';
+import { checkDeadline, requireLimit, scope, track } from '../security/budget';
 import { ControlError, BrowserFailureError } from '../errors';
 import { ExtractionError } from '../../mcp/errors';
 import type { ExtractionResult } from './types/extraction';
@@ -38,15 +39,18 @@ async function processPage(job: Job, render: () => Promise<ExtractionResult>) {
 }
 
 type Processed = Awaited<ReturnType<typeof processPage>>;
+type SpaJob = { html: string; url: string; spa: true };
 type Reply =
-  | { kind: 'render' }
+  | { kind: 'render'; visible: number }
   | { kind: 'limit' | 'failed' }
-  | { kind: 'result'; value: Processed };
+  | { kind: 'result'; value: Processed | ExtractionResult };
 
 // DOM parsers and synchronous regular expressions can't observe AbortSignal.
 // Use a disposable worker for large or structurally dense inputs. It has no
 // endpoint credentials, shared page state or browser authority.
-async function isolated(job: Job, render: () => Promise<ExtractionResult>): Promise<Processed> {
+async function isolated(job: Job): Promise<Processed>;
+async function isolated(job: SpaJob): Promise<ExtractionResult>;
+async function isolated(job: Job | SpaJob): Promise<Processed | ExtractionResult> {
   const { signal } = scope();
   const source = import.meta.url.endsWith('.ts');
   const path = source
@@ -62,19 +66,18 @@ async function isolated(job: Job, render: () => Promise<ExtractionResult>): Prom
       resourceLimits: { maxOldGenerationSizeMb: 192 },
     }
   );
-  const stop = () => {
-    void worker.terminate();
-  };
+  let stopped: Promise<number> | undefined;
+  const stop = () => (stopped ??= worker.terminate());
   signal.addEventListener('abort', stop, { once: true });
   try {
-    return await new Promise<Processed>((resolve, reject) => {
+    return await new Promise<Processed | ExtractionResult>((resolve, reject) => {
       const fail = () => reject(new ExtractionError('processing_failed'));
       worker.once('exit', fail);
       worker.once('error', fail);
       worker.on('message', (message: Reply) => {
         if (signal.aborted) return;
         if (message.kind === 'render') {
-          render()
+          track(renderSpa(job.html, { url: job.url }, message.visible))
             .then(
               result => worker.postMessage(result),
               error => {
@@ -91,7 +94,7 @@ async function isolated(job: Job, render: () => Promise<ExtractionResult>): Prom
     });
   } finally {
     signal.removeEventListener('abort', stop);
-    await worker.terminate();
+    await stop();
   }
 }
 
@@ -99,15 +102,25 @@ if (parentPort && workerData?.type === 'process_page') {
   const port = parentPort;
   const render = () =>
     new Promise<ExtractionResult>((resolve, reject) => {
-      port.once('message', result =>
-        result ? resolve(result) : reject(new BrowserFailureError())
-      );
-      port.postMessage({ kind: 'render' });
+      port.once('message', result => {
+        if (!result) return reject(new BrowserFailureError());
+        try {
+          resolve(convertRendered(result.extractedData, result.browserSettled));
+        } catch {
+          reject(new BrowserFailureError());
+        }
+      });
+      port.postMessage({ kind: 'render', visible: getVisibleHtmlTextLength(workerData.job.html) });
     });
-  processPage(workerData.job, render).then(
+  (workerData.job.spa ? render() : processPage(workerData.job, render)).then(
     value => port.postMessage({ kind: 'result', value }),
     error => port.postMessage({ kind: error instanceof ControlError ? 'limit' : 'failed' })
   );
+}
+
+export async function prepareSpa(html: string, url: string) {
+  checkDeadline();
+  return isolated({ html, url, spa: true });
 }
 
 export async function preparePage(html: string, url: string, find: boolean, maxTokens: number) {
@@ -121,10 +134,21 @@ export async function preparePage(html: string, url: string, find: boolean, maxT
     maxChunks: budget.remaining('chunks'),
     maxText: budget.remaining('textBytes'),
   };
-  const render = () => extractWithSpa(html, { url });
-  const run = html.length > 32768 || (html.match(/</g)?.length ?? 0) > 512 ? isolated : processPage;
+  // Only tiny fragments with ample slack can amortize parser startup inline.
+  // Browser output has independent size and complexity, so always isolate it.
+  const inline =
+    Buffer.byteLength(html) <= 256 &&
+    (html.match(/</g)?.length ?? 0) <= 8 &&
+    scope().end - performance.now() > 1000 &&
+    !capabilityState().capabilities.browserExtraction;
   requireLimit(job.maxText > 0 && (find || job.maxChunks > 0));
-  const result = await run(job, render).catch(error => {
+  const result = await (
+    inline
+      ? processPage(job, async () => {
+          throw new BrowserFailureError();
+        })
+      : isolated(job)
+  ).catch(error => {
     // A worker that hits a cap cannot report exact partial work. Don't spend
     // the same allowance again on subsequent enrichment pages.
     if (error instanceof ControlError && error.reason === 'limit_exceeded') {

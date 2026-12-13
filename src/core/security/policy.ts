@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { getEnvironment, type Environment } from '../../config/environment';
 import { ControlError } from '../errors';
 import { assertPublicHttpUrl, BlockedAddressError } from './publicHttpUrl';
-import { checkDeadline, scope } from './budget';
+import { checkDeadline, scope, track } from './budget';
 
 export const policyVersion = 'i1a.1';
 
@@ -122,7 +122,17 @@ export async function authorizeEndpoints() {
 // the exact URL match. No connection pooling across operations or retry attempts.
 function socketLookup(check: (addresses: string[]) => void): LookupFunction {
   return (name, options, callback) => {
+    const { signal } = scope();
+    let finish!: () => void;
+    track(
+      new Promise<void>(resolve => {
+        finish = resolve;
+      })
+    );
     lookup(name, { all: true }, (err, records) => {
+      finish();
+      if (signal.aborted) return callback(new ControlError('endpoint_denied'), []);
+
       if (err || !records.length) return callback(new ControlError('endpoint_denied'), []);
       try {
         check([...new Set(records.map(r => r.address))].sort());

@@ -1,3 +1,4 @@
+import { checkDeadline, currentSignal } from '../../security/budget';
 import {
   dbAll as defaultDbAll,
   dbRun as defaultDbRun,
@@ -147,17 +148,29 @@ export class WorkerDuckDbPool {
   }
 
   async runInTransaction<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {
+    checkDeadline();
     const ops = await this.acquireSession();
+    const signal = currentSignal();
+    let retired: Promise<void> | undefined;
+    const cancel = () => {
+      retired = ops.retire();
+      void retired.catch(() => {});
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+
     try {
+      checkDeadline();
       const conn = makeFakeConnection(ops, this.log, this.acquireTimeoutMs);
       // Wait for commit acknowledgement before releasing the lease.
       const transaction = makeFakeConnection(ops, this.log);
       await this.runSql(transaction, 'BEGIN');
       try {
         const result = await fn(conn);
+        checkDeadline();
         await this.runSql(transaction, 'COMMIT');
         return result;
       } catch (e) {
+        if (retired) throw e;
         try {
           // A timed-out statement may still be running. Reuse requires an acknowledged rollback.
           await this.runSql(conn, 'ROLLBACK');
@@ -171,6 +184,8 @@ export class WorkerDuckDbPool {
         throw e;
       }
     } finally {
+      signal?.removeEventListener('abort', cancel);
+      await retired?.catch(() => {});
       this.release();
     }
   }
