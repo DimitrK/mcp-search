@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { withCall } from '../dist/core/security/budget.js';
+import { authorizeEndpoints } from '../dist/core/security/policy.js';
 import { extractContent } from '../dist/core/content/htmlContentExtractor.js';
 import { semanticChunker } from '../dist/core/content/chunker.js';
 import { fetchUrl } from '../dist/core/content/httpContentFetcher.js';
@@ -333,6 +335,7 @@ async function main() {
 
         try {
           const env = getEnvironment();
+          await authorizeEndpoints();
           const embeddingProvider = await createEmbeddingProvider({
             type: 'http',
             serverUrl: env.EMBEDDING_SERVER_URL,
@@ -528,7 +531,7 @@ async function main() {
   }
 }
 
-main()
+withCall(main)
   .then(() => {
     console.error(`[extract-content] Process completed successfully`);
     // Resources should be properly closed by now - no force exit needed
