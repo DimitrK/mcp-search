@@ -601,6 +601,24 @@ test('embedding retries and successive batches cannot exceed the input ceiling',
   expect(hits).toBe(1);
 });
 
+test('a pending HTTP response cannot delay cleanup after client destruction', async () => {
+  let finish!: () => void;
+  const requests = jest.spyOn(HttpClient.prototype, 'request').mockImplementation(
+    () =>
+      new Promise((_, reject) => {
+        finish = () => reject(new Error('finished'));
+      }) as never
+  );
+  const request = fetchUrl('https://example.test', { timeoutMs: 30 }).catch(error => error);
+  try {
+    expect(await Promise.race([request, wait(300).then(() => null)])).toBeInstanceOf(TimeoutError);
+    expect(requests.mock.contexts[0].destroyed).toBe(true);
+  } finally {
+    finish?.();
+    await request;
+  }
+});
+
 test.each([
   [
     'eligibility',

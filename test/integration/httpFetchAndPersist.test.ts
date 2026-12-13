@@ -47,7 +47,7 @@ jest.mock('@duckdb/node-api', () => {
     } as unknown;
   });
   const connect = jest.fn(async () => ({ run, runAndReadAll, closeSync: jest.fn() }));
-  const create = jest.fn(async (_path: string) => ({ connect }));
+  const create = jest.fn(async (_path: string) => ({ connect, closeSync: jest.fn() }));
   return { DuckDBInstance: { create } };
 });
 type UndiciTextBody = { text: () => Promise<string> };

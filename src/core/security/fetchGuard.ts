@@ -1,15 +1,15 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContext, Page } from 'playwright';
 import { BlockedAddressError } from './publicHttpUrl';
-import { UrlInputError } from '../errors';
 import { Client } from 'undici';
 import type { LookupFunction } from 'node:net';
 import { Writable, Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
-import { ControlError, HttpStatusError } from '../errors';
+import { ControlError, HttpStatusError, UrlInputError } from '../errors';
 import {
   browserRequest,
+  onCancel,
   track,
   withAcquisition,
   type PageToken,
@@ -87,39 +87,43 @@ async function exchange({
   body,
 }: ServiceRequest & { url: URL; lookup: LookupFunction }) {
   const { signal, budget } = scope();
-  return track(
-    budget.slot(async () => {
-      const client = new Client(url.origin, {
-        connect: { lookup, signal },
-        pipelining: 0,
-        maxHeaderSize: 16384,
+  return budget.slot(async () => {
+    const client = new Client(url.origin, {
+      connect: { lookup, signal },
+      pipelining: 0,
+      maxHeaderSize: 16384,
+    });
+    let closing: Promise<void> | undefined;
+    const destroy = () => (closing ??= Promise.resolve(client.destroy()));
+    const detach = onCancel(destroy);
+    try {
+      const response = await client.request({
+        path: url.pathname + url.search,
+        method,
+        headers,
+        body,
+        signal,
       });
-      try {
-        const response = await client.request({
-          path: url.pathname + url.search,
-          method,
-          headers,
-          body,
-          signal,
-        });
-        const { statusCode, headers: received } = response;
-        const location = received.location;
-        if ((redirects.has(statusCode) && location) || statusCode === 304) {
-          response.body.on('error', () => {}).destroy();
-          return {
-            statusCode,
-            headers: received,
-            bytes: Buffer.alloc(0),
-            location: Array.isArray(location) ? location[0] : location,
-          };
-        }
-        const bytes = await readBody(response.body, String(received['content-encoding'] ?? ''));
-        return { statusCode, headers: received, bytes };
-      } finally {
-        await client.destroy();
+      if (signal.aborted) response.body.on('error', () => {}).destroy();
+      checkDeadline();
+      const { statusCode, headers: received } = response;
+      const location = received.location;
+      if ((redirects.has(statusCode) && location) || statusCode === 304) {
+        response.body.on('error', () => {}).destroy();
+        return {
+          statusCode,
+          headers: received,
+          bytes: Buffer.alloc(0),
+          location: Array.isArray(location) ? location[0] : location,
+        };
       }
-    })
-  );
+      const bytes = await readBody(response.body, String(received['content-encoding'] ?? ''));
+      return { statusCode, headers: received, bytes };
+    } finally {
+      await destroy();
+      detach();
+    }
+  });
 }
 
 export async function publicRequest(
