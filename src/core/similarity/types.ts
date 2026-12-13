@@ -3,6 +3,7 @@ export interface ConsolidatedChunk {
   text: string;
   score: number;
   section_path?: string;
+  sourceChunkIds?: string[];
 }
 
 export interface SimilaritySearchOptions {

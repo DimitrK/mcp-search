@@ -197,12 +197,7 @@ export class SimilaritySearchManager {
           'Similarity search completed with consolidation'
         );
 
-        return consolidatedResults.map(result => ({
-          id: result.id,
-          text: result.text,
-          score: result.score,
-          section_path: result.section_path,
-        }));
+        return consolidatedResults;
       } catch (error) {
         const classifiedError = this.classifyError(error);
 

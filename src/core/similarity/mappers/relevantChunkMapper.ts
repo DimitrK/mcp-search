@@ -1,10 +1,11 @@
 import { ConsolidatedChunk } from '../types';
-import { RelevantChunkType } from '../../../mcp/schemas';
+import type { SemanticChunk } from '../retrieval';
 
 export class RelevantChunkMapper {
-  static mapChunksToRelevant(chunks: ConsolidatedChunk[]): RelevantChunkType[] {
+  static mapChunksToRelevant(chunks: ConsolidatedChunk[]): SemanticChunk[] {
     return chunks.map(chunk => ({
       id: chunk.id,
+      sourceChunkIds: chunk.sourceChunkIds,
       text: chunk.text,
       score: chunk.score,
       sectionPath: chunk.section_path ? chunk.section_path.split('|') : undefined,

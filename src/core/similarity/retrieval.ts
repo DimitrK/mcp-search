@@ -2,7 +2,8 @@ import type { ReadFromPageOutputType, RelevantChunkType } from '../../mcp/schema
 import { checkDeadline, lexicalReserveMs, requireLimit, scope, withCall } from '../security/budget';
 
 type Entry = ReadFromPageOutputType['queries'][number];
-export type SemanticAttempts = (RelevantChunkType[] | undefined)[];
+export type SemanticChunk = RelevantChunkType & { sourceChunkIds?: string[] };
+export type SemanticAttempts = (SemanticChunk[] | undefined)[];
 
 // A stalled batch must leave later batches a chance to rank. Divide only
 // the remaining semantic time, keeping the provider's recovery reserve.
@@ -67,7 +68,7 @@ const outcomes = {
 
 export function resolveQuery(
   query: string,
-  semantic: RelevantChunkType[] | undefined,
+  semantic: SemanticChunk[] | undefined,
   eligible: RelevantChunkType[] | undefined,
   max: number
 ): Entry {
@@ -81,8 +82,13 @@ export function resolveQuery(
   const state = semantic === undefined ? 'unavailable' : semantic.length ? 'hit' : 'miss';
   const row = outcomes[state][lexical.length ? 'hit' : 'miss'];
   // Semantic rank and scores take precedence, even for an overlapping hit.
-  const results = [...(semantic ?? [])];
-  const seen = new Set(results.map(chunk => chunk.id));
+  // Keep provenance through the merge, but omit it from the public chunk schema.
+  const seen = new Set<string>();
+  const results = (semantic ?? []).map(({ sourceChunkIds, ...chunk }) => {
+    seen.add(chunk.id);
+    for (const id of sourceChunkIds ?? []) seen.add(id);
+    return chunk;
+  });
   for (const chunk of lexical) {
     if (results.length >= max) break;
     if (seen.has(chunk.id)) continue;
