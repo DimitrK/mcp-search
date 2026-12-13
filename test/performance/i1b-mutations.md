@@ -1,6 +1,8 @@
 # I1b mutation evidence
 
-Each row changes one expression or statement in a disposable copy. The harness ran the named Jest test by file and title with ts-jest isolated transpilation, restored the file, and checked the Jest JSON for an actual failing assertion. Compilation errors, suite startup errors and timeouts did not count. The regular checks use the repository configuration. All 90 mutation/test pairs failed as intended. There are 89 distinct changes. Rows 4 and 26 test the same allowance check at two different levels. The repeated checks after edits replace their earlier runs.
+The clean round 1 run detected all **113 of 113** mutation and test pairs across 112 distinct changes. Rows 4 and 26 exercise the same allowance at different levels. The original 90 controls keep their IDs. Rows 17, 37 and 74 follow the new measurement and rendering expressions. Row 34 checks immediate quota release because the generation check can independently refuse an obsolete handle.
+
+Each target used a fresh source copy, one substitution, the repository test setup and mocks, and the indicated Jest title filter with isolated TypeScript transpilation. The run checked each copy against the original plus that substitution and inspected Jest JSON for the named failed test. Row 101 failed with the expected publication error `limit_exceeded`. All other rows produced assertion failures. Row 109 exercises two inconsistent cases. No compilation, setup or timeout failure counted. Earlier scratch attempts with incomplete test dependencies were discarded in full.
 
 Tests marked `integration` are in `test/integration/securityI1b.test.ts`. The two handler suites live in `test/unit/handlers`. The remaining suites live in `test/unit/mcp`. Production file paths are relative to `src` and omit the TypeScript extension.
 
@@ -22,7 +24,7 @@ Tests marked `integration` are in `test/integration/securityI1b.test.ts`. The tw
 | 14 | `mcp/results/envelope` | `sources.map(s => s.classification)` → `sources.filter(eligible).map(s => s.classification)` | `results` | `withheld classification contributes to aggregate` |
 | 15 | `mcp/results/envelope` | `source.findingsOmitted += source.findings.length;` → deleted | `results` | `optional finding overflow keeps omission count` |
 | 16 | `mcp/results/envelope` | `decision: first.decision` → `decision: 'allow'` | `results` | `host decisions survive compact encoding 0` |
-| 17 | `mcp/results/publish` | `const total = jsonBytes(output)` → `const total = jsonBytes(body)` | `results` | `escaped UTF-8 bytes include both representations` |
+| 17 | `mcp/results/publish` | `bothCopies(json) +` → `Buffer.byteLength(json) +` | `results` | `escaped UTF-8 bytes include both representations` |
 | 18 | `mcp/results/publish` | `!linked(plan, parsed.data.payload)` → `false` | `results` | `closed validator rejects {"sourceId":"s2"}` |
 | 19 | `mcp/results/contract` | `read = z.strictObject` → `read = z.object` | `results` | `closed validator rejects {"raw":"private"}` |
 | 20 | `mcp/results/envelope` | `!Object.values(s.coverage).includes('failed')` → `true` | `results` | `no evidence linked to a failed inspection` |
@@ -39,10 +41,10 @@ Tests marked `integration` are in `test/integration/securityI1b.test.ts`. The tw
 | 31 | `core/security/continuations` | `if (snapshot.expires <= now)` → `if (false)` | `cursors` | `expiry is absolute even across replays` |
 | 32 | `core/security/continuations` | `replacementHash !== snapshot.hash` → `false` | `cursors` | `refresh rejects superseded content of the same normalized document` |
 | 33 | `core/security/continuations` | `document && document !== snapshot.document` → `false` | `cursors` | `a different document cannot invalidate this handle` |
-| 34 | `core/security/continuations` | `remove(key, replacementHash ? 'cursor_stale' : 'cursor_revoked')` → `void 0` | `cursors` | `purge or quarantine revokes even if content hash is unchanged` |
+| 34 | `core/security/continuations` | `remove(key, replacementHash ? 'cursor_stale' : 'cursor_revoked')` → `void 0` | `cursors` | `purge releases the full handle quota immediately` |
 | 35 | `core/security/continuations` | `.update(JSON.stringify(position))` → deleted | `cursors` | `a different position needs its own authenticator` |
 | 36 | `core/security/continuations` | `budget.charge('chunks', s.chunks);` → deleted | `cursors` | `replay charges work each time` |
-| 37 | `core/security/continuations` | `budget.charge('textBytes', s.encrypted.length);` → deleted | `cursors` | `replay charges work each time` |
+| 37 | `core/security/continuations` | `budget.charge('textBytes', s.textBytes);` → deleted | `cursors` | `replay charges work each time` |
 | 38 | `core/security/continuations` | `count >= 256` → `false` | `cursors` | `scope handle quota` |
 | 39 | `core/security/continuations` | `entries.size >= 1024` → `false` | `cursors` | `global handle quota` |
 | 40 | `core/security/continuations` | `local + extra > 16 * 1024 * 1024` → `false` | `cursors` | `per-scope byte quota is independent of handle count` |
@@ -79,7 +81,7 @@ Tests marked `integration` are in `test/integration/securityI1b.test.ts`. The tw
 | 71 | `mcp/results/envelope` | `conditions.add('more_available')` → `void 0` | `integration` | `compressed below both transport ceilings continues from a cursor alone` |
 | 72 | `mcp/results/envelope` | `conditions.add('withheld')` → `void 0` | `integration` | `confidential source withheld before lexical fallback` |
 | 73 | `mcp/results/envelope` | `'Untrusted web data.'` → `''` | `integration` | `compressed below both transport ceilings continues from a cursor alone` |
-| 74 | `mcp/results/publish` | `text: JSON.stringify(body)` → `text: JSON.stringify({...body, notice:'divergent'})` | `results` | `escaped UTF-8 bytes include both representations` |
+| 74 | `mcp/results/publish` | `header.prefix + json + '}' : json` → `header.prefix + json + '}' : JSON.stringify({...body,notice:'divergent'})` | `results` | `escaped UTF-8 bytes include both representations` |
 | 75 | `mcp/results/publish` | `budget.meter('resultTextBytes', textBytes);` → deleted | `results` | `escaped UTF-8 bytes include both representations` |
 | 76 | `mcp/results/envelope` | `findingsOmitted: sources.reduce<number>((sum, s) => sum + s.findingsOmitted, 0)` → `findingsOmitted: 0` | `results` | `optional finding overflow keeps omission count` |
 | 77 | `core/errors/index` | `invalid_cursor: 'none',` → `invalid_cursor: 'invalid',` | `results` | `invalid_cursor recovery` |
@@ -96,3 +98,26 @@ Tests marked `integration` are in `test/integration/securityI1b.test.ts`. The tw
 | 88 | `mcp/results/publish` | `for (const heading of m.sectionPath) bytes += Buffer.byteLength(heading);` → deleted | `results` | `literal evidence includes repeated context, heading and title` |
 | 89 | `mcp/results/publish` | `payload.title ? Buffer.byteLength(payload.title) : 0` → `0` | `results` | `literal evidence includes repeated context, heading and title` |
 | 90 | `mcp/results/publish` | `Buffer.byteLength(m.text) +` → deleted | `results` | `literal evidence includes repeated context, heading and title` |
+| 91 | `core/security/continuations` | `current.id !== snapshot.generation \|\|` → `false \|\|` | `cursors` | `purge releases the full handle quota immediately` |
+| 92 | `core/security/continuations` | `else if (!replacementHash) generations.delete(document);` → `else if (!replacementHash) void 0;` | `integration` | `purge during progress 100 prevents late issuance` |
+| 93 | `handlers/readFromPage` | `extraction.markdownContent, metadata.title` → `extraction.textContent, metadata.title` | `integration` | `href-only replacement invalidates the old Markdown chain` |
+| 94 | `core/security/continuations` | `ids.add(chunk.id);` → `ids.add(String(ids.size));` | `integration` | `two query occurrences of one extracted chunk resume under MAX_CHUNKS one` |
+| 95 | `core/security/continuations` | `ids.size > limits.chunks` → `false` | `cursors` | `two distinct chunks cannot be issued against a one-chunk replay limit` |
+| 96 | `core/security/continuations` | `work > limits.textBytes` → `false` | `cursors` | `UTF-8 reconstruction work governs both issuance and replay` |
+| 97 | `core/security/continuations` | `budget.charge('textBytes', s.textBytes);` → `budget.charge('textBytes', s.encrypted.length);` | `cursors` | `UTF-8 reconstruction work governs both issuance and replay` |
+| 98 | `mcp/results/publish` | `item.link,` → deleted | `allocation` | `a provider link alone can exceed the source ceiling` |
+| 99 | `mcp/results/publish` | `const textBytes = total -` → `JSON.stringify(output); const textBytes = total -` | `results` | `cached literal publication serializes evidence once and meters every escaped byte` |
+| 100 | `mcp/results/contract` | `matches: z.array( z.strictObject` → `matches: z.array( z.object` | `results` | `ordinary literal path rejects undeclared nested fields after a valid call` |
+| 101 | `mcp/results/publish` | `trimFindings(plan, () => assemble(plan, false, image).ok)` → `trimFindings(plan)` | `results` | `combined response cost trims findings below the logical cap` |
+| 102 | `handlers/webSearch` | `if (sourceUnavailable(error.code))` → `if (true)` | `integration` | `local page exhaustion is partial retrieval without source unavailability` |
+| 103 | `handlers/webSearch` | `reportFailure(error);` → `conditions.push('source_unavailable');` | `webSearch` | `provider budget error is local even if no query succeeded` |
+| 104 | `handlers/webSearch` | `allocate(plan, [offers], true);` → `void 0;` | `webSearch` | `admission reserves enriched evidence for both queries before more links` |
+| 105 | `handlers/webSearch` | `c.score ?? 0.5` → `0.1` | `webSearch` | `a stronger chunk outranks a long provider snippet` |
+| 106 | `mcp/results/pages` | `payload.title = null;` → `payload.title = title;` | `allocation` | `literal match and context outrank the optional title` |
+| 107 | `handlers/webSearch` | `if (!flows().search)` → `if (!flows().search \|\| classification() === 'confidential')` | `integration` | `advertised provider-only search stays available for confidential documents` |
+| 108 | `handlers/webSearch` | `if (enrich && confidential)` → `if (false)` | `integration` | `confidential enrichment is withheld without fetching the document` |
+| 109 | `mcp/results/contract` | `return ( more === !!d.cursor` → `return true \|\| ( more === !!d.cursor` | `results` | `inconsistent or unissued continuation rejected {"conditions":["more_available"]}`, `inconsistent or unissued continuation rejected {"truncated":true,"conditions":["more_available"]}` |
+| 110 | `mcp/results/publish` | `!issuedForRead(plan.cursor, body.payload.url)` → `false` | `results` | `inconsistent or unissued continuation rejected {"truncated":true,"cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}` |
+| 111 | `mcp/results/publish` | `peak <= caps.source` → `peak <= getEnvironment().MAX_EVIDENCE_TOKENS` | `results` | `the wire and per-source ceilings stay fixed when the evidence pool is reduced` |
+| 112 | `mcp/results/publish` | `!linked(plan, parsed.data)` → `false` | `results` | `ordinary literal publication rechecks match linkage on every call` |
+| 113 | `core/security/capabilities` | `state.provider !== provider` → `false` | `results` | `cached framing follows current provider authorization and exact byte cost` |
