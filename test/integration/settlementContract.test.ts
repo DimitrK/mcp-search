@@ -8,7 +8,11 @@ import { withCall, scope, onCancel, settleQueryBatch } from '../../src/core/secu
 import { fetchUrl } from '../../src/core/content/httpContentFetcher';
 import { serviceRequest } from '../../src/core/security/fetchGuard';
 import * as retrieval from '../../src/core/similarity/retrieval';
-import { replaceChunksForUrl, similaritySearch } from '../../src/core/vector/store/chunks';
+import {
+  replaceChunksForUrl,
+  similaritySearch,
+  upsertChunks,
+} from '../../src/core/vector/store/chunks';
 import { promisifyAll } from '../../src/core/vector/store/connection';
 import { ensureEmbeddingConfig } from '../../src/core/vector/store/meta';
 import { getPool, closeGlobalPool } from '../../src/core/vector/store/pool';
@@ -304,6 +308,15 @@ const vectors = [
 ];
 const hex = (values: number[]) => Buffer.from(Float32Array.from(values).buffer).toString('hex');
 describe.each(['fresh', '304', 'transient'])('C6 %s', route => {
+  test('cosine is reported directly even when subtracting distance loses a bit', async () => {
+    process.env.ALLOW_RETENTION = String(route !== 'transient');
+    process.env.SIMILARITY_THRESHOLD = '0.3';
+    clearEnvironmentCache();
+    embeddings(text => (text === 'synonym' ? [-1, 1] : [1, 2]));
+    if (route === '304') await read(['warm']);
+    const result = await read(['synonym']);
+    expect(result.queries[0].results[0].score).toBe(0.31622776601683794);
+  });
   test.each(vectors)(
     'bound unit bytes and exact threshold $threshold (#56)',
     async ({ doc, query, threshold, score, stored, bound }) => {
@@ -385,6 +398,82 @@ test('C6 storage documentation names the installed format (#73)', async () => {
   expect(await readFile('README.md', 'utf8')).toContain('`unit-v2`');
 });
 
+test('C6 bound batches preserve zero-leading directions and nullable paths across row 100', async () => {
+  process.env.ALLOW_RETENTION = 'true';
+  clearEnvironmentCache();
+  await ensureEmbeddingConfig('model', 3);
+  const rows = Array.from({ length: 150 }, (_, i) => ({
+    id: String(i),
+    url,
+    text: String(i),
+    tokens: 1,
+    section_path: i % 2 ? 'section' : undefined,
+    embedding: [0, 5, 7],
+  }));
+  await upsertChunks(rows);
+  const result = await (
+    await getPool()
+  ).withConnection(c =>
+    promisifyAll(
+      c,
+      'SELECT section_path, embedding[1] AS x, embedding[2] AS y, embedding[3] AS z FROM chunks ORDER BY id::INTEGER'
+    )
+  );
+  expect(result).toEqual(
+    rows.map(row => ({
+      section_path: row.section_path ?? null,
+      x: 0,
+      y: 0.5812382102012634,
+      z: 0.8137334585189819,
+    }))
+  );
+});
+
+test.each([56, 59, 60, 61, 62, 543, 6001, 20261213])(
+  'C9 configured 304 output shares seed %i (#65, #67)',
+  async seed => {
+    Object.assign(process.env, { ALLOW_RETENTION: 'true', CONCURRENCY: String(1 + (seed % 2)) });
+    clearEnvironmentCache();
+    const small = 'sibling'.padEnd(90 + (seed % 10), 'b');
+    await replaceChunksForUrl(
+      url,
+      [
+        { id: 'large', text: 'a'.repeat(420), tokens: 120, embedding: [1, 0] },
+        { id: 'small', text: small, tokens: 120, embedding: [0, 1] },
+      ],
+      {
+        document: { content_hash: 'contract', etag: 'v1' },
+        embeddingConfig: { modelName: process.env.EMBEDDING_MODEL_NAME!, dimension: 2 },
+      }
+    );
+    const expected = { ...hybrid, query: 'sibling', results: [{ text: small, score: 1 }] };
+    for (const order of [
+      ['other', 'sibling'],
+      ['sibling', 'other'],
+    ]) {
+      for (const fail of [true, false]) {
+        embeddings(q => (q === 'sibling' ? [0, 1] : fail ? [0, 0] : [1, 0]));
+        await withCall(
+          async () => {
+            const page = await read(order);
+            const sibling = page.queries[order.indexOf('sibling')];
+            expect(sibling).toMatchObject(expected);
+            expect(sibling.warnings).toBeUndefined();
+            expect(scope().budget.used.textBytes).toBe(420 + 2 * small.length + (fail ? 7 : 14));
+            expect(page.queries[order.indexOf('other')]).toMatchObject(
+              fail
+                ? { method: 'lexical', warnings: ['embedding_unavailable'] }
+                : { note: 'limit_exceeded', results: [] }
+            );
+          },
+          undefined,
+          { textBytes: 1000 }
+        );
+      }
+    }
+  }
+);
+
 async function cached(text: string) {
   process.env.ALLOW_RETENTION = 'true';
   clearEnvironmentCache();
@@ -415,6 +504,18 @@ test.each(['fresh', '304', 'transient'])(
   }
 );
 
+test('C7 direct ranking preserves the position of an unfunded occurrence', async () => {
+  await withCall(async () => {
+    scope().budget.charge('queries', 3);
+    const batch = await retrieval.settleQueries(['sibling', 'needle'], async query => {
+      scope().budget.queries(query);
+      return query;
+    });
+    expect(batch.attempts).toEqual([undefined, 'needle']);
+    expect(scope().budget.used.queries).toBe(4);
+  });
+});
+
 test('C8 continuation advances by delivered UTF-8 bytes or emits no cursor', async () => {
   const page = async (offset: number, bytes: number) =>
     withCall(async () =>
@@ -427,6 +528,42 @@ test('C8 continuation advances by delivered UTF-8 bytes or emits no cursor', asy
   expect(await page(2, 4)).toMatchObject([{ text: '😀', cursor: 6, truncated: true }]);
   expect((await page(2, 3))[0]).toEqual({ text: '', truncated: true });
   expect((await page(6, 3))[0]).toEqual({ text: 'abc', truncated: false });
+});
+
+test('C7 continuation charges the same last submission and returned text', async () => {
+  for (const order of [pair, [...pair].reverse()]) {
+    await withCall(async () => {
+      scope().budget.charge('queries', 3);
+      const output = settleEvidence(
+        order.map(query => ({
+          query,
+          source: url,
+          score: 1,
+          text: 'aπ',
+          offset: 1,
+        })),
+        { bytes: 10, tokens: 10 }
+      );
+      expect(output[order.indexOf('needle')].text).toBe('π');
+      expect(output[order.indexOf('sibling')]).toMatchObject({ text: '', truncated: true });
+      expect(scope().budget.used).toMatchObject({ queries: 4, textBytes: 2 });
+    });
+  }
+});
+
+test('§9 direct 304 duplicates share one source cap and mark truncation', async () => {
+  await cached('needle sibling '.repeat(300));
+  const { queries } = await read(pair);
+  expect(queries.map((row: any) => row.results[0].text.length)).toEqual([2800, 400]);
+  expect(queries.map((row: any) => row.note)).toEqual(['truncated', 'truncated']);
+});
+
+test('C6 a new unconfigured write revokes the previous model even at the same width and hash', async () => {
+  await cached('needle');
+  await replaceChunksForUrl(url, [{ id: 'one', text: 'other', tokens: 10, embedding: [1, 0] }], {
+    document: { content_hash: 'contract', etag: 'v1' },
+  });
+  expect(await similaritySearch(url, [1, 0], 1)).toEqual([]);
 });
 
 test('C9 one funded success cannot replace both occurrences with a limit error (#65)', async () => {
