@@ -134,3 +134,76 @@ test('embedding script shares two input slots across storage, query and reportin
   expect(result.code).toBe(1);
   expect(result.stderr).toContain('limit_exceeded');
 });
+
+// Inspect physical rows from a new process. No process-local eligibility
+// decision or retrieval filter can conceal deletion of a pre-existing row.
+async function records(data: string, seed = false) {
+  const { stdout } = await run(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+    import {getPool,closeGlobalPool} from './dist/core/vector/store/pool.js';
+    import {replaceChunksForUrl} from './dist/core/vector/store/chunks.js';
+    import {promisifyAll} from './dist/core/vector/store/connection.js';
+    if (${seed}) await replaceChunksForUrl('${page}', [{
+      id:'original', text:'original text', tokens:2,embedding:[0,1]
+    }],{document:{content_hash:'original hash'},embeddingConfig:{modelName:'fixture',dimension:2}});
+    const pool=await getPool();
+    const rows=await pool.withConnection(async conn=>[
+      await promisifyAll(conn,'SELECT url,content_hash FROM documents'),
+      await promisifyAll(conn,'SELECT url,id,text FROM chunks')
+    ]);
+    await closeGlobalPool();
+    console.log(JSON.stringify(rows));
+  `,
+    ],
+    { cwd: root, env: { ...process.env, ...approved, JEST_WORKER_ID: '', DATA_DIR: data } }
+  );
+  return JSON.parse(stdout.trim().split('\n').at(-1)!);
+}
+
+const originalRows = [
+  [{ url: page, content_hash: 'original hash' }],
+  [{ url: page, id: 'original', text: 'original text' }],
+];
+
+test('unknown stateless fetch preserves the original document and chunk', async () => {
+  const data = await mkdtemp(join(root, 'unknown-'));
+  expect(await records(data, true)).toEqual(originalRows);
+  const result = await script('run-fetch-once', {
+    DATA_DIR: data,
+    INPUT_CLASSIFICATION: 'unknown',
+  });
+  expect(result.code).toBe(0);
+  expect(result.stdout).toContain('fixture needle');
+  expect(await records(data)).toEqual(originalRows);
+});
+
+test('failed embedding preserves the original document and chunk', async () => {
+  const data = await mkdtemp(join(root, 'failure-'));
+  expect(await records(data, true)).toEqual(originalRows);
+  const result = await script('run-extract-content', { DATA_DIR: data }, 400);
+  expect(result.inputs).toHaveLength(1);
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain('HTTP 400');
+  expect(await records(data)).toEqual(originalRows);
+});
+
+test.each(['run-fetch-once', 'run-extract-content'])(
+  '%s successful write cleans only the invocation database',
+  async name => {
+    const data = await mkdtemp(join(root, 'written-'));
+    const temp = await mkdtemp(join(root, 'scratch-'));
+    expect(await records(data, true)).toEqual(originalRows);
+    const result = await script(name, { DATA_DIR: data, TMPDIR: temp, TEMP: temp });
+    expect(result.code).toBe(0);
+    expect(await records(data)).toEqual(originalRows);
+    expect(
+      (await (await import('node:fs/promises')).readdir(temp)).filter(name =>
+        name.startsWith('mcp-search-')
+      )
+    ).toEqual([]);
+  }
+);
