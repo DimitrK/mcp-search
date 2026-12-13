@@ -67,6 +67,7 @@ export async function fetchAndPersistDocument(
     }
 
     const bodyText = res.bodyText;
+    scope().budget.charge('textBytes', textBytes(bodyText) + textBytes(existing?.title));
     const contentHash = sha256Hex(bodyText);
 
     if (flows().retain) {

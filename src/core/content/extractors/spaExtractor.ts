@@ -329,7 +329,7 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
   requireLimit(
     extractedData !== null &&
       Buffer.byteLength(extractedData.cleanedHtml) <= budget.limits.decodedBytes &&
-      Buffer.byteLength(extractedData.markedText) <= budget.limits.textBytes - budget.used.textBytes
+      Buffer.byteLength(extractedData.markedText) <= budget.remaining('textBytes')
   );
   return { ...extractedData, renderedHtml, marker };
 }

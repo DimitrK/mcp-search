@@ -1268,15 +1268,12 @@ test('SPA conversion and visibility parsing stay off the parent thread', async (
     newPage: async () => ({
       goto: jest.fn(),
       waitForTimeout: jest.fn(),
-      evaluate: jest
-        .fn()
-        .mockResolvedValueOnce(html)
-        .mockResolvedValueOnce({
-          markedText: text,
-          cleanedHtml: html,
-          contentLength: text.length,
-          sectionPaths: [],
-        }),
+      evaluate: jest.fn().mockResolvedValueOnce(html).mockResolvedValueOnce({
+        markedText: text,
+        cleanedHtml: html,
+        contentLength: text.length,
+        sectionPaths: [],
+      }),
     }),
   });
   jest.mocked(chromium.launch).mockResolvedValue(b);
@@ -1287,4 +1284,32 @@ test('SPA conversion and visibility parsing stay off the parent thread', async (
   expect(result.markdownContent).toContain('rendered');
   expect(convert).not.toHaveBeenCalled();
   expect(visible).not.toHaveBeenCalled();
+});
+
+test('nested network accounting reaches the enclosing budget', async () => {
+  const url = await fixture((_req, res) => res.end('page'), true);
+  await withCall(async () => {
+    await withCall(() => fetchUrl(url), undefined, { pages: 1 });
+    expect(scope().budget.used).toMatchObject({ wireBytes: 4, decodedBytes: 4, pages: 1 });
+  });
+});
+test('raw worker IPC has only a bounded code for failing SQL', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.ipc-'));
+  const worker = new Worker(join(process.cwd(), 'src/core/vector/store/worker/db-worker.js'), {
+    workerData: { dbPath: join(dir, 'db.duckdb') },
+  });
+  try {
+    const [ready] = await once(worker, 'message');
+    expect(ready.type).toBe('init-success');
+    worker.postMessage({ id: 42, type: 'run', sql: 'SELECT secretRoundMarker FROM missing_table' });
+    expect((await once(worker, 'message'))[0]).toEqual({
+      id: 42,
+      type: 'error',
+      error: 'database_failed',
+    });
+  } finally {
+    worker.postMessage({ id: 43, type: 'close' });
+    await once(worker, 'exit');
+    await rm(dir, { recursive: true, force: true });
+  }
 });

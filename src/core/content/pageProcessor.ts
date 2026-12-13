@@ -81,7 +81,10 @@ async function isolated(job: Job | SpaJob): Promise<Processed | ExtractionResult
             .then(
               result => worker.postMessage(result),
               error => {
-                if (error instanceof ControlError && error.reason === 'limit_exceeded')
+                if (
+                  'spa' in job ||
+                  (error instanceof ControlError && error.reason === 'limit_exceeded')
+                )
                   reject(error);
                 else worker.postMessage(null);
               }
@@ -121,7 +124,9 @@ if (parentPort && workerData?.type === 'process_page') {
 
 export async function prepareSpa(html: string, url: string) {
   checkDeadline();
-  return isolated({ html, url, spa: true });
+  const extraction = await isolated({ html, url, spa: true });
+  scope().budget.charge('textBytes', textBytes(extraction));
+  return extraction;
 }
 
 export async function preparePage(html: string, url: string, find: boolean, maxTokens: number) {

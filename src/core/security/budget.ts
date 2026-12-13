@@ -60,10 +60,16 @@ export class Budget {
         list.every(q => Buffer.byteLength(q) <= this.limits.queryBytes)
     );
   }
+  // These limits are per response, page or image. Keep the aggregate counters
+  // visible in enclosing calls without turning them into per-call caps.
+  meter(unit: 'wireBytes' | 'decodedBytes' | 'browserRequests' | 'imageBytes', count: number) {
+    this.parent?.meter(unit, count);
+    this.used[unit] += count;
+  }
   image(pixels: number, bytes: number) {
     requireLimit(pixels <= this.limits.pixels && bytes <= this.limits.imageBytes);
     this.charge('images');
-    this.used.imageBytes += bytes;
+    this.meter('imageBytes', bytes);
   }
   async slot<T>(work: () => Promise<T>, pages = false): Promise<T> {
     const key = pages ? 'activePages' : 'active';
@@ -225,5 +231,5 @@ export function browserRequest() {
   checkDeadline();
   requireLimit(!!page && page.requests < budget.limits.browserRequests);
   page.requests++;
-  budget.used.browserRequests++;
+  budget.meter('browserRequests', 1);
 }

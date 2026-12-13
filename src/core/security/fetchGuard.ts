@@ -23,7 +23,7 @@ async function readBody(body: Readable, encoding: string) {
         checkDeadline();
         wire += chunk.length;
         requireLimit(wire <= budget.limits.wireBytes);
-        budget.used.wireBytes += chunk.length;
+        budget.meter('wireBytes', chunk.length);
         done(null, chunk);
       } catch (error) {
         done(error as Error);
@@ -36,7 +36,7 @@ async function readBody(body: Readable, encoding: string) {
         checkDeadline();
         decoded += chunk.length;
         requireLimit(decoded <= budget.limits.decodedBytes);
-        budget.used.decodedBytes += chunk.length;
+        budget.meter('decodedBytes', chunk.length);
         pieces.push(chunk);
         done();
       } catch (error) {
