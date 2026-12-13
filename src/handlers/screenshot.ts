@@ -13,11 +13,8 @@ import {
 } from '../core/content/extractors/browserContext';
 import { CONTENT_SELECTORS } from '../core/content/extractors/selectors';
 import { dismissConsentOverlay } from './screenshotOverlays';
-import {
-  assertPublicHttpUrl,
-  assertPublicWebSocketUrl,
-  BlockedAddressError,
-} from './screenshotAddresses';
+import { assertPublicHttpUrl, BlockedAddressError } from '../core/security/publicHttpUrl';
+import { assertPublicWebSocketUrl } from './screenshotAddresses';
 import { fitDimensions, processScreenshot } from './screenshotImage';
 
 interface ScreenshotMetadata {
