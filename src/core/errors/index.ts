@@ -7,6 +7,10 @@ import {
 } from '../../mcp/errors';
 
 export const toolErrorCodes = [
+  'limit_exceeded',
+  'capability_unavailable',
+  'disclosure_denied',
+  'endpoint_denied',
   'invalid_url',
   'unsupported_scheme',
   'blocked_address',
@@ -45,6 +49,18 @@ export interface ToolResult {
   structuredContent: { error: ToolError; queries?: unknown[] };
 }
 
+export class ControlError extends Error {
+  constructor(
+    public readonly reason:
+      | 'limit_exceeded'
+      | 'capability_unavailable'
+      | 'disclosure_denied'
+      | 'endpoint_denied'
+  ) {
+    super(reason);
+  }
+}
+
 export class HttpStatusError extends Error {
   constructor(
     public readonly status: number,
@@ -69,6 +85,10 @@ export class UrlInputError extends Error {
 }
 
 const messages: Record<ToolErrorCode, string> = {
+  limit_exceeded: 'Resource limit exceeded.',
+  capability_unavailable: 'Operation unavailable in this deployment.',
+  disclosure_denied: 'Disclosure is not authorized.',
+  endpoint_denied: 'Service address or operation is not authorized.',
   invalid_url: 'The URL is invalid.',
   unsupported_scheme: 'The URL scheme is unsupported.',
   blocked_address: 'Access to a private or metadata address is blocked.',
@@ -126,7 +146,8 @@ export function toToolError(cause: unknown, ctx: ToolErrorContext = {}): ToolErr
   const authMarker = ctx.authMarker ?? (cause instanceof HttpStatusError && cause.authMarker);
   let code: ToolErrorCode = ctx.code ?? 'internal_error';
   if (!ctx.code) {
-    if (cause instanceof UrlInputError) code = cause.code;
+    if (cause instanceof ControlError) code = cause.reason;
+    else if (cause instanceof UrlInputError) code = cause.code;
     else if (cause instanceof Error && cause.name === 'BlockedAddressError')
       code = 'blocked_address';
     else if (status === 401 || (status === 403 && authMarker)) code = 'auth_required';

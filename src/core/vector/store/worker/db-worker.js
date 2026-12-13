@@ -53,31 +53,9 @@ const initialization = (async () => {
     if (metadataColumn.getRowObjects().length === 0)
       await conn.run('ALTER TABLE documents ADD COLUMN metadata JSON');
 
-    const skipVss =
-      process.env.SKIP_VSS_INSTALL === '1' ||
-      (process.env.SKIP_VSS_INSTALL || '').toLowerCase() === 'true';
-
-    const finishInit = () =>
-      (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
-        type: 'init-success',
-      });
-
-    if (skipVss) {
-      finishInit();
-    } else {
-      try {
-        // Install and load VSS extension (allow_unsigned_extensions set during instance creation)
-        await conn.run('INSTALL vss');
-        await conn.run('LOAD vss');
-        // VSS extension loaded successfully - no console output to avoid MCP protocol interference
-
-        // Note: VSS extension uses table functions (vss_match, array_cosine_similarity)
-        // instead of indexes for similarity search. No index creation needed.
-      } catch {
-        // VSS extension failed to load - no console output to avoid MCP protocol interference
-      }
-      finishInit();
-    }
+    (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
+      type: 'init-success',
+    });
   } catch (e) {
     (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
       type: 'init-error',

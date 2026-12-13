@@ -19,7 +19,10 @@ function blockedIpv4(address: string): boolean {
     (a === 100 && b >= 64 && b <= 127) ||
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
+    (a === 192 &&
+      (b === 168 || (b === 0 && [0, 2].includes(octets[2])) || (b === 88 && octets[2] === 99))) ||
+    (a === 198 && (b === 18 || b === 19 || (b === 51 && octets[2] === 100))) ||
+    (a === 203 && b === 0 && octets[2] === 113) ||
     (a === 100 && b === 100 && octets[2] === 100 && octets[3] === 200)
   );
 }
@@ -36,7 +39,14 @@ function blockedIpv6(address: string): boolean {
     return blockedIpv4(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
   }
   const first = Number.parseInt(value.replace(/^\[/, '').split(':')[0] || '0', 16);
-  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xffc0) === 0xfec0;
+  // Accept only global unicast. Exclude transition and documentation prefixes.
+  const second = Number.parseInt(value.split(':')[1] || '0', 16);
+  return (
+    (first & 0xe000) !== 0x2000 ||
+    first === 0x2002 ||
+    (first === 0x2001 && (second < 0x200 || second === 0xdb8)) ||
+    (first & 0xfff0) === 0x3ff0
+  );
 }
 
 const METADATA_HOSTS = new Set([

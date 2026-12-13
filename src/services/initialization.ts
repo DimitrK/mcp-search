@@ -1,3 +1,4 @@
+import { authorizeEndpoints, flows } from '../core/security/policy';
 import { validateEnvironment } from '../config/environment';
 import { initializeDataDirectory } from '../utils/dataDirectory';
 import { logger } from '../utils/logger';
@@ -11,7 +12,8 @@ export class InitializationService {
 
       // Initialize data directory structure
       logger.info('Initializing data directory structure');
-      await initializeDataDirectory();
+      await authorizeEndpoints().catch(() => logger.error({ reason: 'endpoint_denied' }));
+      if (flows().retain) await initializeDataDirectory();
 
       logger.info('Application initialized successfully');
     } catch (error) {

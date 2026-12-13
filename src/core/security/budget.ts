@@ -1,0 +1,153 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { getEnvironment } from '../../config/environment';
+import { TimeoutError } from '../../mcp/errors';
+import { ControlError } from '../errors';
+import { operatorLimits, reduceLimits, type Limits } from './limits';
+
+type Unit = 'pages' | 'chunks' | 'embeddingInputs' | 'textBytes' | 'images';
+export function requireLimit(ok: boolean): asserts ok {
+  if (!ok) throw new ControlError('limit_exceeded');
+}
+export class Budget {
+  readonly limits: Limits;
+  readonly used = {
+    pages: 0,
+    chunks: 0,
+    embeddingInputs: 0,
+    textBytes: 0,
+    images: 0,
+    wireBytes: 0,
+    decodedBytes: 0,
+    browserRequests: 0,
+    imageBytes: 0,
+  };
+  private active = 0;
+  private activePages = 0;
+  constructor(reductions: Partial<Limits> = {}) {
+    this.limits = reduceLimits(operatorLimits(getEnvironment()), reductions);
+  }
+  charge(unit: Unit, count = 1) {
+    checkDeadline();
+    requireLimit(
+      Number.isSafeInteger(count) && count >= 0 && this.used[unit] + count <= this.limits[unit]
+    );
+    this.used[unit] += count;
+  }
+  queries(input?: string | string[]) {
+    const list = Array.isArray(input) ? input : input === undefined ? [] : [input];
+    requireLimit(
+      list.length <= this.limits.queries &&
+        list.every(q => Buffer.byteLength(q) <= this.limits.queryBytes)
+    );
+  }
+  image(pixels: number, bytes: number) {
+    requireLimit(pixels <= this.limits.pixels && bytes <= this.limits.imageBytes);
+    this.charge('images');
+    this.used.imageBytes += bytes;
+  }
+  async slot<T>(work: () => Promise<T>, pages = false) {
+    const key = pages ? 'activePages' : 'active';
+    checkDeadline();
+    requireLimit(this[key] < this.limits.concurrency);
+    this[key]++;
+    try {
+      return await work();
+    } finally {
+      this[key]--;
+    }
+  }
+}
+interface Scope {
+  budget: Budget;
+  signal: AbortSignal;
+  end: number;
+  page?: { requests: number };
+}
+const scopes = new AsyncLocalStorage<Scope>();
+export function scope(): Scope {
+  const current = scopes.getStore();
+  if (!current) throw new Error('missing_budget');
+  return current;
+}
+export function checkDeadline() {
+  const current = scopes.getStore();
+  if (!current) return;
+  current.signal.throwIfAborted();
+  if (performance.now() >= current.end) throw new TimeoutError('timeout', 0);
+}
+export function delay(ms: number) {
+  checkDeadline();
+  return sleep(ms, undefined, { signal: scopes.getStore()?.signal });
+}
+async function timed<T>(
+  budget: Budget,
+  ms: number,
+  work: () => Promise<T>,
+  parent?: AbortSignal,
+  page?: Scope['page']
+) {
+  const controller = new AbortController();
+  const end = Math.min(performance.now() + ms, scopes.getStore()?.end ?? Infinity);
+  const timeout = new TimeoutError('timeout', ms);
+  const cancel = () => controller.abort(timeout);
+  const timer = setTimeout(cancel, ms);
+  parent?.addEventListener('abort', cancel, { once: true });
+  if (parent?.aborted) cancel();
+  const { signal } = controller;
+  try {
+    return await scopes.run({ budget, end, signal, page }, async () => {
+      checkDeadline();
+      const expired = new Promise<never>((_, reject) =>
+        signal.addEventListener('abort', () => reject(timeout), { once: true })
+      );
+      const result = await Promise.race([work(), expired]);
+      checkDeadline();
+      return result;
+    });
+  } finally {
+    clearTimeout(timer);
+    parent?.removeEventListener('abort', cancel);
+    cancel(); // Detached callbacks cannot continue with a spent scope.
+  }
+}
+export async function withCall<T>(
+  work: () => Promise<T>,
+  signal?: AbortSignal,
+  reductions?: Partial<Limits>
+) {
+  if (scopes.getStore()) {
+    checkDeadline();
+    return work();
+  }
+  const budget = new Budget(reductions);
+  return timed(budget, budget.limits.callMs, work, signal);
+}
+export function withPage<T>(work: () => Promise<T>) {
+  return withCall(async () => {
+    const { budget, signal, page } = scope();
+    if (page) return work();
+    budget.charge('pages');
+    return budget.slot(
+      () => timed(budget, budget.limits.pageMs, work, signal, { requests: 0 }),
+      true
+    );
+  });
+}
+export function withRequest<T>(work: () => Promise<T>, timeoutMs?: number) {
+  const { budget, signal, page } = scope();
+  return timed(
+    budget,
+    reduceLimits(budget.limits, { pageMs: timeoutMs }).pageMs,
+    work,
+    signal,
+    page
+  );
+}
+export function browserRequest() {
+  const { budget, page } = scope();
+  checkDeadline();
+  requireLimit(!!page && page.requests < budget.limits.browserRequests);
+  page.requests++;
+  budget.used.browserRequests++;
+}

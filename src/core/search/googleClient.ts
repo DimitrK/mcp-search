@@ -1,6 +1,8 @@
+import { delay } from '../security/budget';
+import { ControlError } from '../errors';
 import { HttpStatusError } from '../errors';
 import { parseRetryAfter } from '../content/retryAfter';
-import { request } from 'undici';
+import { serviceRequest } from '../security/fetchGuard';
 import type pino from 'pino';
 import { getEnvironment } from '../../config/environment';
 import {
@@ -63,10 +65,8 @@ export class GoogleClient extends BatchedSearchProvider {
       responseBody: GoogleApiResponse;
       retryAfterMs?: number;
     }> => {
-      this.logger?.debug({ query, url }, 'Issuing Google Custom Search request');
-      const { statusCode, body, headers } = await request(url, { method: 'GET' });
+      const { statusCode, body, headers } = await serviceRequest(url, { method: 'GET' }, this.name);
       const responseBody = (await body.json()) as GoogleApiResponse;
-      this.logger?.debug({ query, statusCode }, 'Google Custom Search response received');
       return {
         statusCode,
         responseBody,
@@ -89,14 +89,11 @@ export class GoogleClient extends BatchedSearchProvider {
         responseBody = res.responseBody;
         retryAfterMs = res.retryAfterMs;
       } catch (networkErr) {
+        if (networkErr instanceof ControlError) throw networkErr;
         lastError = networkErr as Error;
-        this.logger?.warn(
-          { query, error: lastError?.message },
-          'Google Custom Search network error'
-        );
         if (attempt === 0) {
           const jitter = 100 + Math.floor(Math.random() * 200) + attempt * 100;
-          await new Promise(res => setTimeout(res, jitter));
+          await delay(jitter);
           continue;
         }
         break;
@@ -108,25 +105,20 @@ export class GoogleClient extends BatchedSearchProvider {
       }
 
       if (statusCode >= 500) {
-        const message = responseBody.error?.message || 'An unknown error occurred';
         lastError = new HttpStatusError(statusCode, false, retryAfterMs);
-        this.logger?.warn({ query, statusCode, message }, 'Google Custom Search server error');
         if (attempt === 0) {
           const jitter = 100 + Math.floor(Math.random() * 200) + attempt * 100;
-          await new Promise(res => setTimeout(res, jitter));
+          await delay(jitter);
           continue;
         }
         break;
       }
 
       if (statusCode >= 400) {
-        const message = responseBody.error?.message || 'An unknown error occurred';
         lastError = new HttpStatusError(statusCode, false, retryAfterMs);
-        this.logger?.info({ query, statusCode, message }, 'Google Custom Search client error');
         break; // Do not retry 4xx including 429
       }
 
-      this.logger?.info({ query, statusCode }, 'Google Custom Search succeeded');
       const items = responseBody.items
         ?.filter(item => typeof item.link === 'string' && typeof item.title === 'string')
         .map(item => ({

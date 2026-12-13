@@ -1,10 +1,10 @@
 import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globals';
-import { request } from 'undici';
+import { serviceRequest as request } from '../../../../src/core/security/fetchGuard';
 import { GoogleClient } from '../../../../src/core/search/googleClient';
 import { getEnvironment } from '../../../../src/config/environment';
 
-jest.mock('undici', () => ({
-  request: jest.fn(),
+jest.mock('../../../../src/core/security/fetchGuard', () => ({
+  serviceRequest: jest.fn(),
 }));
 
 type JsonBody = { json: () => Promise<unknown> };
@@ -64,7 +64,7 @@ describe('GoogleClient', () => {
     });
     expect(mockedRequest).toHaveBeenCalledWith(
       expect.stringContaining('test+query'),
-      expect.any(Object)
+      expect.any(Object), expect.any(String)
     );
   });
 

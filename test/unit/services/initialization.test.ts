@@ -9,7 +9,7 @@ describe('Initialization Service', () => {
   beforeEach(() => {
     initService = new InitializationService();
     // Reset environment variables
-    process.env = { ...originalEnv };
+    process.env = { ...originalEnv, ALLOW_SEARCH_DISCLOSURE:'true' };
     process.env.SEARCH_PROVIDER = 'google';
     delete process.env.SEARCH_ENGINE_API_KEY;
     delete process.env.GOOGLE_SEARCH_ENGINE_ID;
@@ -25,6 +25,7 @@ describe('Initialization Service', () => {
 
   test('should initialize successfully with valid environment', async () => {
     // Set required environment variables
+    process.env.SEARCH_PROVIDER_URL = 'http://127.0.0.1/search';
     process.env.SEARCH_ENGINE_API_KEY = 'test-api-key';
     process.env.GOOGLE_SEARCH_ENGINE_ID = 'test-search-id';
     process.env.EMBEDDING_SERVER_URL = 'https://example.com';

@@ -1,3 +1,4 @@
+import {Readable} from 'node:stream';
 import { describe, test, expect, beforeEach, jest } from '@jest/globals';
 import { fetchUrl } from '../../../../src/core/content/httpContentFetcher';
 import { toToolError, toolErrorResult } from '../../../../src/core/errors';
@@ -39,10 +40,7 @@ describe('httpContentFetcher', () => {
     mockRequest.mockResolvedValue({
       statusCode: 200,
       headers: { etag: 'W/"abc"', 'last-modified': 'Mon, 01 Jan 2024 00:00:00 GMT' },
-      body: {
-        text: () => Promise.resolve(bodyText),
-        arrayBuffer: () => Promise.resolve(new TextEncoder().encode(bodyText).buffer),
-      } as unknown as UndiciTextBody,
+      body: Readable.from([Buffer.from(bodyText)]),
     } as unknown as UndiciResponse);
 
     const res = await fetchUrl('https://example.com/test');
@@ -56,10 +54,7 @@ describe('httpContentFetcher', () => {
     mockRequest.mockResolvedValue({
       statusCode: 304,
       headers: {},
-      body: {
-        text: () => Promise.resolve(''),
-        arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
-      } as unknown as UndiciTextBody,
+      body: Readable.from([]),
     } as unknown as UndiciResponse);
 
     const res = await fetchUrl('https://example.com/page', { etag: 'W/"abc"' });
@@ -81,10 +76,7 @@ describe('httpContentFetcher', () => {
               resolve({
                 statusCode: 200,
                 headers: {},
-                body: {
-                  text: () => Promise.resolve('late'),
-                  arrayBuffer: () => Promise.resolve(new TextEncoder().encode('late').buffer),
-                },
+                body: Readable.from([Buffer.from('late')]),
               }),
             5000
           );
@@ -111,7 +103,7 @@ describe('httpContentFetcher', () => {
     mockRequest.mockResolvedValue({
       statusCode,
       headers,
-      body: { arrayBuffer: () => Promise.resolve(new TextEncoder().encode(text).buffer) },
+      body: Readable.from([Buffer.from(text)]),
     });
   }
 

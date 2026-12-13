@@ -1,3 +1,4 @@
+import { withCall, scope, delay } from '../security/budget';
 import type pino from 'pino';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
 import { withTiming } from '../../utils/logger';
@@ -68,42 +69,48 @@ export abstract class BatchedSearchProvider implements SearchProvider {
     query: string | string[],
     options?: SearchProviderOptions
   ): Promise<SearchProviderResponse> {
-    const queries = Array.isArray(query) ? query : [query];
-    this.logger?.debug(
-      { provider: this.name, queriesCount: queries.length },
-      'Starting batched search provider requests'
-    );
-
-    const results: SearchQueryResult[] = [];
-
-    for (let i = 0; i < queries.length; i += this.concurrency) {
-      const batch = queries.slice(i, i + this.concurrency);
-      const batchNumber = Math.floor(i / this.concurrency) + 1;
-      const settled = await withTiming(
-        this.logger ?? (console as unknown as pino.Logger),
-        `${this.name}.search.batch`,
-        async () => Promise.allSettled(batch.map(q => this.searchSingleWithRateLimit(q, options))),
-        { batchNumber, batchSize: batch.length, provider: this.name }
+    return withCall(async () => {
+      const { budget } = scope();
+      budget.queries(query);
+      const concurrency = Math.min(this.concurrency, budget.limits.concurrency);
+      const queries = Array.isArray(query) ? query : [query];
+      this.logger?.debug(
+        { provider: this.name, queriesCount: queries.length },
+        'Starting batched search provider requests'
       );
 
-      for (const [index, result] of settled.entries()) {
-        if (result.status === 'fulfilled') {
-          results.push(result.value);
-        } else {
-          results.push({ query: batch[index], error: toToolError(result.reason) });
-          this.logger?.error(
-            {
-              provider: this.name,
-              batchNumber,
-              error: result.reason instanceof Error ? result.reason.message : String(result.reason),
-            },
-            'Search provider request failed'
-          );
+      const results: SearchQueryResult[] = [];
+
+      for (let i = 0; i < queries.length; i += concurrency) {
+        const batch = queries.slice(i, i + concurrency);
+        const batchNumber = Math.floor(i / concurrency) + 1;
+        const settled = await withTiming(
+          this.logger ?? (console as unknown as pino.Logger),
+          `${this.name}.search.batch`,
+          async () =>
+            Promise.allSettled(batch.map(q => this.searchSingleWithRateLimit(q, options))),
+          { batchNumber, batchSize: batch.length, provider: this.name }
+        );
+
+        for (const [index, result] of settled.entries()) {
+          if (result.status === 'fulfilled') {
+            results.push(result.value);
+          } else {
+            results.push({ query: batch[index], error: toToolError(result.reason) });
+            this.logger?.error(
+              {
+                provider: this.name,
+                batchNumber,
+                reason: toToolError(result.reason).code,
+              },
+              'Search provider request failed'
+            );
+          }
         }
       }
-    }
 
-    return { queries: results };
+      return { queries: results };
+    });
   }
 
   protected abstract searchSingle(
@@ -115,24 +122,24 @@ export abstract class BatchedSearchProvider implements SearchProvider {
     query: string,
     options?: SearchProviderOptions
   ): Promise<SearchQueryResult> {
-    await this.acquireRateLimit(query);
+    await this.acquireRateLimit();
     return this.searchSingle(query, options);
   }
 
-  private async acquireRateLimit(query: string): Promise<void> {
+  private async acquireRateLimit(): Promise<void> {
     for (;;) {
       try {
         await this.limiter.consume(this.name);
-        this.logger?.debug({ provider: this.name, query }, 'Rate limit token acquired');
+        this.logger?.debug({ provider: this.name }, 'Rate limit token acquired');
         return;
       } catch (error) {
         const res = error as RateLimiterRes;
         const delayMs = Math.max(50, res.msBeforeNext ?? 100);
         this.logger?.debug(
-          { provider: this.name, query, delayMs, remainingPoints: res.remainingPoints },
+          { provider: this.name, delayMs, remainingPoints: res.remainingPoints },
           'Rate limited; waiting'
         );
-        await new Promise(resolve => setTimeout(resolve, delayMs));
+        await delay(delayMs);
       }
     }
   }

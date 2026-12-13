@@ -1,9 +1,9 @@
 import { describe, expect, jest, test, afterEach } from '@jest/globals';
-import { request } from 'undici';
+import { serviceRequest as request } from '../../../../../src/core/security/fetchGuard';
 import { DuckDuckGoSearchProvider } from '../../../../../src/core/search/providers/duckDuckGoSearchProvider';
 
-jest.mock('undici', () => ({
-  request: jest.fn(),
+jest.mock('../../../../../src/core/security/fetchGuard', () => ({
+  serviceRequest: jest.fn(),
 }));
 
 type JsonBody = { json: () => Promise<unknown> };
@@ -46,7 +46,7 @@ describe('DuckDuckGoSearchProvider', () => {
 
     expect(mockedRequest).toHaveBeenCalledWith(
       expect.stringContaining('api.duckduckgo.com'),
-      expect.any(Object)
+      expect.any(Object), expect.any(String)
     );
     expect(result.queries[0].result).toMatchObject({
       provider: 'duckduckgo',

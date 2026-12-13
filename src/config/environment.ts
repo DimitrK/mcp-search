@@ -1,24 +1,41 @@
+import { limitSettings, operatorLimits } from '../core/security/limits';
 import { z } from 'zod';
 import envPaths from 'env-paths';
 import { join } from 'path';
 import fs from 'fs';
 import { urlString } from '../utils/urlString';
 
+const classification = z.enum(['unknown', 'public', 'confidential']).default('unknown');
+const permission = z
+  .enum(['true', 'false'])
+  .default('false')
+  .transform(value => value === 'true');
 const EnvironmentSchema = z
   .object({
-    // Required environment variables
+    ...limitSettings,
+    DEPLOYMENT_CLASSIFICATION: classification,
+    INPUT_CLASSIFICATION: classification,
+    DOCUMENT_CLASSIFICATION: classification,
+    ALLOW_SEARCH_DISCLOSURE: permission,
+    ALLOW_EMBEDDING_DISCLOSURE: permission,
+    ALLOW_RETENTION: permission,
+    SEARCH_PROVIDER_URL: urlString().optional(),
     SEARCH_ENGINE_API_KEY: z.string().optional(),
     GOOGLE_SEARCH_ENGINE_ID: z.string().optional(),
-    EMBEDDING_SERVER_URL: urlString('Valid embedding server URL is required'),
-    EMBEDDING_SERVER_API_KEY: z.string().min(1, { error: 'Embedding server API key is required' }),
-    EMBEDDING_MODEL_NAME: z.string().min(1, { error: 'Embedding model name is required' }),
+    EMBEDDING_SERVER_URL: urlString('Valid embedding server URL is required').optional(),
+    EMBEDDING_SERVER_API_KEY: z
+      .string()
+      .min(1, { error: 'Embedding server API key is required' })
+      .optional(),
+    EMBEDDING_MODEL_NAME: z
+      .string()
+      .min(1, { error: 'Embedding model name is required' })
+      .optional(),
 
     // Optional environment variables with defaults
     DATA_DIR: z.string().optional(),
     SIMILARITY_THRESHOLD: z.coerce.number().min(0).max(1).default(0.6),
-    EMBEDDING_TOKENS_SIZE: z.coerce.number().int().positive().default(512),
-    REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(20000),
-    CONCURRENCY: z.coerce.number().int().min(1).max(10).default(2),
+    EMBEDDING_TOKENS_SIZE: z.coerce.number().int().min(16).max(8192).default(512),
 
     // Embedding-specific configuration
     EMBEDDING_BATCH_SIZE: z.coerce.number().int().min(1).max(32).default(8),
@@ -35,6 +52,17 @@ const EnvironmentSchema = z
     NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   })
   .superRefine((env, ctx) => {
+    if (
+      env.ALLOW_EMBEDDING_DISCLOSURE &&
+      env.ENABLE_SIMILARITY_SEARCH !== 'false' &&
+      env.DEPLOYMENT_CLASSIFICATION === 'public' &&
+      env.INPUT_CLASSIFICATION === 'public' &&
+      env.DOCUMENT_CLASSIFICATION === 'public' &&
+      (!env.EMBEDDING_SERVER_URL || !env.EMBEDDING_SERVER_API_KEY || !env.EMBEDDING_MODEL_NAME)
+    ) {
+      ctx.addIssue({ code: 'custom', message: 'Embedding configuration required' });
+    }
+    if (!env.ALLOW_SEARCH_DISCLOSURE) return;
     if (env.SEARCH_PROVIDER === 'google') {
       if (!env.SEARCH_ENGINE_API_KEY) {
         ctx.addIssue({
@@ -64,7 +92,7 @@ const EnvironmentSchema = z
     }
   });
 
-export type Environment = z.infer<typeof EnvironmentSchema>;
+export type Environment = Readonly<z.infer<typeof EnvironmentSchema>>;
 
 let cachedEnvironment: Environment | null = null;
 
@@ -76,18 +104,14 @@ export function getEnvironment(): Environment {
   try {
     const env = EnvironmentSchema.parse(process.env);
 
-    // Fix Docker networking for embedding service
-    if (isRunningInDocker()) {
-      env.EMBEDDING_SERVER_URL = fixDockerUrl(env.EMBEDDING_SERVER_URL);
-    }
-
+    operatorLimits(env);
     // Set DATA_DIR default using env-paths if not provided
     if (!env.DATA_DIR) {
       const paths = envPaths('mcp-search');
       env.DATA_DIR = paths.data;
     }
 
-    cachedEnvironment = env;
+    cachedEnvironment = Object.freeze(env);
     return env;
   } catch (error) {
     if (error instanceof z.ZodError) {
@@ -142,7 +166,7 @@ export function getDataDirectory(): string {
 
 export function getDatabasePath(): string {
   const env = getEnvironment();
-  const modelName = env.EMBEDDING_MODEL_NAME;
+  const modelName = env.EMBEDDING_MODEL_NAME ?? 'unconfigured';
 
   // Sanitize model name for safe filename (replace special chars with hyphens)
   const safeModelName = modelName
