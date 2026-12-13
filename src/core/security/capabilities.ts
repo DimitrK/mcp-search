@@ -6,26 +6,46 @@ import { checkDeadline, scope } from './budget';
 
 type BrowserStatus = 'sandbox_unverified' | 'browser_missing' | 'verified' | 'probe_pending';
 const status = new WeakMap<Environment, BrowserStatus>();
+// Every input that can change within a deployment participates in the key.
+const states = new WeakMap<Environment, ReturnType<typeof makeState>>();
 export function capabilityState() {
   const env = getEnvironment();
   const reason = status.get(env) ?? 'sandbox_unverified';
+  const embedding = pinned('embedding');
+  const provider = pinned(env.SEARCH_PROVIDER);
+  let state = states.get(env);
+  if (
+    !state ||
+    state.reason !== reason ||
+    state.embedding !== embedding ||
+    state.provider !== provider
+  ) {
+    state = makeState(env, reason, embedding, provider);
+    states.set(env, state);
+  }
+  return state.meta;
+}
+function makeState(env: Environment, reason: BrowserStatus, embedding: boolean, provider: boolean) {
   const browser = reason === 'verified';
   const { embed, search } = flows(env);
-  return {
+  const meta = {
     capabilities: {
       httpExtraction: true,
       browserExtraction: browser,
       screenshots: browser,
-      semanticSearch: embed && pinned('embedding'),
+      semanticSearch: embed && embedding,
     },
     reasons: {
       ...(reason !== 'verified' && { browserExtraction: reason, screenshots: reason }),
-      ...(embed && !pinned('embedding') && { semanticSearch: 'endpoint_denied' }),
-      ...(search && !pinned(env.SEARCH_PROVIDER) && { search: 'endpoint_denied' }),
+      ...(embed && !embedding && { semanticSearch: 'endpoint_denied' }),
+      ...(search && !provider && { search: 'endpoint_denied' }),
       ...(!embed && { semanticSearch: 'disclosure_denied' }),
       ...(!search && { search: 'disclosure_denied' }),
     },
   };
+  Object.freeze(meta.capabilities);
+  Object.freeze(meta.reasons);
+  return { reason, embedding, provider, meta: Object.freeze(meta) };
 }
 
 async function launch(timeout = 10000): Promise<Browser> {

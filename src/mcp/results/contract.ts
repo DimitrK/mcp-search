@@ -142,7 +142,12 @@ export const read = z.strictObject({
     })
   ),
 });
-const find = z.strictObject({
+export const literalRetrieval = Object.freeze({
+  method: 'literal',
+  lexicalCoverage: 'complete',
+  semanticCoverage: 'not_run',
+} as const);
+export const find = z.strictObject({
   ...readBase,
   totalMatches: count,
   truncated: z.boolean(),

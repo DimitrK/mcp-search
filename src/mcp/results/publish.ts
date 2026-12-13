@@ -4,7 +4,7 @@ import { getEnvironment } from '../../config/environment';
 import { toToolError, type ToolErrorContext, type ToolErrorCode } from '../../core/errors';
 import { requireLimit, scope, withCall } from '../../core/security/budget';
 import { capabilityState } from '../../core/security/capabilities';
-import { Result, Meta, type Body, type Payload } from './contract';
+import { Result, Meta, find, literalRetrieval, type Body, type Payload } from './contract';
 import {
   caps,
   eligible,
@@ -124,39 +124,89 @@ export function withinLimits(
   );
 }
 
+// A serialized JSON fragment contains no raw control characters or lone
+// surrogates. Only quotes and backslashes expand in the outer text string.
+function bothCopies(json: string) {
+  let bytes = 2 * Buffer.byteLength(json);
+  for (let i = json.indexOf('"'); i >= 0; i = json.indexOf('"', i + 1)) bytes++;
+  for (let i = json.indexOf('\\'); i >= 0; i = json.indexOf('\\', i + 1)) bytes++;
+  return bytes;
+}
+const framing = new WeakMap<Published['_meta'], number>();
+function frameBytes(meta: Published['_meta']) {
+  let bytes = framing.get(meta);
+  if (bytes === undefined) {
+    if (!Meta.safeParse(meta).success) throw new Error('invalid_result');
+    // Replace the four bytes of null and the empty text's contents below.
+    bytes =
+      jsonBytes({ content: [{ type: 'text', text: '' }], structuredContent: null, _meta: meta }) -
+      4;
+    framing.set(meta, bytes);
+  }
+  return bytes;
+}
+
+// Cache only the validated, deeply frozen server fields. The payload is
+// always parsed by the same strict schema used in Result and linked anew.
+const literalHeaders = new WeakMap<object, { prefix: string; bytes: number }>();
+function literalHeader(result: ReturnType<typeof envelope>['result']) {
+  let header = literalHeaders.get(result);
+  if (!header) {
+    const fixed = { ...result, retrieval: literalRetrieval };
+    if (!Result.safeParse({ ...fixed, payload: null }).success) throw new Error('invalid_result');
+    const prefix = JSON.stringify(fixed).slice(0, -1) + ',"payload":';
+    header = { prefix, bytes: bothCopies(prefix + '}') };
+    literalHeaders.set(result, header);
+  }
+  return header;
+}
+
 function assemble(plan: Plan, final: boolean, image?: Image) {
   const { result, bytes } = envelope(plan);
-  let body: Body = {
-    ...result,
-    ...(plan.retrieval && { retrieval: plan.retrieval }),
-    ...(plan.error && { error: plan.error }),
-    payload: plan.payload,
-  };
-  let meta = capabilityState();
-  if (final) {
-    if (
-      plan.cursor !== body.delivery.cursor ||
-      (plan.cursor &&
-        (!body.payload ||
-          !('lastCrawled' in body.payload) ||
-          !issuedForRead(plan.cursor, body.payload.url)))
-    )
-      throw new Error('invalid_result');
-    const parsed = Result.safeParse(body);
-    const validated = Meta.safeParse(meta);
-    if (!parsed.success || !validated.success || !linked(plan, parsed.data.payload))
-      throw new Error('invalid_result');
-    body = parsed.data;
-    meta = validated.data;
+  const meta = capabilityState();
+  const frame = frameBytes(meta);
+  let body: Body;
+  let header;
+  if (final && plan.retrieval === literalRetrieval && Object.isFrozen(result)) {
+    header = literalHeader(result);
+    const parsed = find.safeParse(plan.payload);
+    if (!parsed.success || !linked(plan, parsed.data)) throw new Error('invalid_result');
+    body = { ...result, retrieval: literalRetrieval, payload: parsed.data };
+  } else {
+    body = {
+      ...result,
+      ...(plan.retrieval && { retrieval: plan.retrieval }),
+      ...(plan.error && { error: plan.error }),
+      payload: plan.payload,
+    };
+    if (final) {
+      if (
+        plan.cursor !== body.delivery.cursor ||
+        (plan.cursor &&
+          (!body.payload ||
+            !('lastCrawled' in body.payload) ||
+            !issuedForRead(plan.cursor, body.payload.url)))
+      )
+        throw new Error('invalid_result');
+      const parsed = Result.safeParse(body);
+      if (!parsed.success || !linked(plan, parsed.data.payload)) throw new Error('invalid_result');
+      body = parsed.data;
+    }
   }
-  const text: Text = { type: 'text', text: JSON.stringify(body) };
+  const json = JSON.stringify(header ? body.payload : body);
+  const text: Text = { type: 'text', text: header ? header.prefix + json + '}' : json };
   const output: Published = {
     content: image ? [text, image] : [text],
     structuredContent: body,
     _meta: meta,
     ...(body.error && { isError: true }),
   };
-  const total = jsonBytes(output);
+  const total =
+    frame +
+    (header?.bytes ?? 0) +
+    bothCopies(json) +
+    (image ? 1 + jsonBytes(image) : 0) +
+    (body.error ? ',"isError":true'.length : 0);
   const textBytes = total - (image?.data.length ?? 0);
   const cost = evidence(body.payload);
   return {

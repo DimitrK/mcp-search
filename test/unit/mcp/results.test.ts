@@ -1,3 +1,4 @@
+import { findPage } from '../../../src/mcp/results/pages';
 import { clearEnvironmentCache } from '../../../src/config/environment';
 import { withCall, scope } from '../../../src/core/security/budget';
 import {
@@ -265,3 +266,33 @@ test('the wire and per-source ceilings stay fixed when the evidence pool is redu
     clearEnvironmentCache();
   }
 });
+test('cached literal publication serializes evidence once and meters every escaped byte', () =>
+  withCall(async () => {
+    const payload = structuredClone(literal);
+    payload.matches[0].context = 'π"\\\u0000📚\n\ud800';
+    findPage(payload);
+    const before = scope().budget.used.resultBytes;
+    const stringify = jest.spyOn(JSON, 'stringify');
+    let traversals = 0;
+    const result = (() => {
+      try {
+        return findPage(payload);
+      } finally {
+        traversals = stringify.mock.calls.filter(
+          ([value]) => value?.matches || value?.payload || value?.structuredContent
+        ).length;
+        stringify.mockRestore();
+      }
+    })();
+    expect(traversals).toBe(1);
+    expect(scope().budget.used.resultBytes - before).toBe(jsonBytes(result));
+    expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+    expect(Result.parse(result.structuredContent)).toEqual(result.structuredContent);
+  }));
+test('ordinary literal path rejects undeclared nested fields after a valid call', () =>
+  withCall(async () => {
+    findPage(literal);
+    const bad = structuredClone(literal);
+    Object.assign(bad.matches[0], { raw: 'private' });
+    expect(() => findPage(bad)).toThrow('invalid_result');
+  }));

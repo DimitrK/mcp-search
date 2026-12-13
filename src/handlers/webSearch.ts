@@ -61,7 +61,7 @@ export async function handleWebSearch(
       remaining = queries.map(query => ({ query, error: toToolError(cause) }));
     }
     const conditions: Condition[] = [];
-    const reportFailure = (error: ToolError) => {
+    const reportFailure = (error: Pick<ToolError, 'code'>) => {
       if (denied(error.code)) conditions.push('withheld');
       else if (sourceUnavailable(error.code)) conditions.push('source_unavailable');
     };
