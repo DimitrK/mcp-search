@@ -1,6 +1,6 @@
 # I1b mutation evidence
 
-Each row changes one expression or statement in a disposable copy. The harness ran the named Jest test by file and title with ts-jest isolated transpilation, restored the file, and checked the Jest JSON for an actual failing assertion. Compilation errors, suite startup errors and timeouts did not count. The regular checks use the repository configuration. All 81 mutation/test pairs failed as intended. There are 80 distinct changes. Rows 4 and 26 test the same allowance check at two different levels. The repeated checks after edits replace their earlier runs.
+Each row changes one expression or statement in a disposable copy. The harness ran the named Jest test by file and title with ts-jest isolated transpilation, restored the file, and checked the Jest JSON for an actual failing assertion. Compilation errors, suite startup errors and timeouts did not count. The regular checks use the repository configuration. All 90 mutation/test pairs failed as intended. There are 89 distinct changes. Rows 4 and 26 test the same allowance check at two different levels. The repeated checks after edits replace their earlier runs.
 
 Tests marked `integration` are in `test/integration/securityI1b.test.ts`. The two handler suites live in `test/unit/handlers`. The remaining suites live in `test/unit/mcp`. Production file paths are relative to `src` and omit the TypeScript extension.
 
@@ -87,3 +87,12 @@ Tests marked `integration` are in `test/integration/securityI1b.test.ts`. The tw
 | 79 | `mcp/results/publish` | `budget.meter('resultTokens', tokens(textBytes));` → deleted | `integration` | `ranked replay preserves query and charges page and output again` |
 | 80 | `core/security/continuations` | `replacementHash !== snapshot.hash` → `true` | `cursors` | `unchanged content remains eligible on refresh` |
 | 81 | `core/security/continuations` | `let id = sessions.get(transport);` → `let id = "shared";` | `cursors` | `stdio transport replacement rotates session` |
+| 82 | `mcp/results/envelope` | `!plan.conditions?.length &&` → `true &&` | `results` | `ordinary page fields cannot mask {"conditions":["no_relevant_content"]}` |
+| 83 | `mcp/results/envelope` | `!plan.truncated &&` → `true &&` | `results` | `ordinary page fields cannot mask {"truncated":true}` |
+| 84 | `mcp/results/envelope` | `plan.retrieval?.semanticCoverage !== 'partial'` → `true` | `results` | `ordinary page fields cannot mask {"retrieval":{"method":"hybrid","semanticCoverage":"partial","lexicalCoverage":"complete","totalChunks":2,"embeddedChunks":1}}` |
+| 85 | `mcp/results/envelope` | `!plan.error &&` → `true &&` | `results` | `ordinary page fields cannot mask {"error":{"code":"timeout","message":"The request timed out.","recovery":"retry_later"}}` |
+| 86 | `mcp/results/publish` | `payload.matches.every(m => m.sourceId === payload.sourceId)` → `true` | `results` | `literal windows cannot switch source` |
+| 87 | `mcp/results/publish` | `+ Buffer.byteLength(m.context);` → `;` | `results` | `literal evidence includes repeated context, heading and title` |
+| 88 | `mcp/results/publish` | `for (const heading of m.sectionPath) bytes += Buffer.byteLength(heading);` → deleted | `results` | `literal evidence includes repeated context, heading and title` |
+| 89 | `mcp/results/publish` | `payload.title ? Buffer.byteLength(payload.title) : 0` → `0` | `results` | `literal evidence includes repeated context, heading and title` |
+| 90 | `mcp/results/publish` | `Buffer.byteLength(m.text) +` → deleted | `results` | `literal evidence includes repeated context, heading and title` |

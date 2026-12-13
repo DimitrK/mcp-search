@@ -2,12 +2,12 @@ import { issue, type PageState, type Position } from '../../core/security/contin
 import { flows } from '../../core/security/policy';
 import { allocate, type Offer } from './allocation';
 import type { FindPayload, ReadPayload } from './contract';
-import { caps, record, type Plan } from './envelope';
+import { caps, pageRecord, type Plan } from './envelope';
 import { fits, publish, tryPublish } from './publish';
 
 export function findPage(payload: FindPayload) {
   const plan: Plan = {
-    sources: [record('s1')],
+    sources: [pageRecord()],
     payload,
     retrieval: { method: 'literal', lexicalCoverage: 'complete', semanticCoverage: 'not_run' },
     truncated: payload.truncated,
@@ -54,7 +54,7 @@ export function readPage(
     }),
   };
   const plan: Plan = {
-    sources: [record('s1')],
+    sources: [pageRecord()],
     payload,
     retrieval,
     conditions: payload.queries.some(q => q.outcome) ? ['no_relevant_content'] : [],

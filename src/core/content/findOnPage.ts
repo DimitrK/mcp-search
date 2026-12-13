@@ -16,6 +16,9 @@ function wordBefore(text: string, offset: number): boolean {
 function contextWindow(text: string, start: number, end: number, size: number): string {
   let left = Math.max(0, start - size);
   let right = Math.min(text.length, end + size);
+  // The full window needs no word-boundary work. Keep the original string
+  // when there is no edge whitespace to trim from the context.
+  if (!left && right === text.length && text.trim().length === text.length) return text;
   if (/[\uDC00-\uDFFF]/.test(text.charAt(left))) left++;
   if (/[\uD800-\uDBFF]/.test(text.charAt(right - 1))) right--;
 

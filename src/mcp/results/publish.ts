@@ -34,6 +34,16 @@ export function isPublished(value: Published) {
 }
 
 export function evidence(payload: Payload | null) {
+  if (payload && 'matches' in payload) {
+    // All literal windows belong to the same verified page.
+    let bytes = payload.title ? Buffer.byteLength(payload.title) : 0;
+    for (const m of payload.matches) {
+      bytes += Buffer.byteLength(m.text) + Buffer.byteLength(m.context);
+      for (const heading of m.sectionPath) bytes += Buffer.byteLength(heading);
+    }
+    const peak = tokens(bytes);
+    return { tokens: peak, peak };
+  }
   const bySource = new Map<string, number>();
   const add = (id: string, ...strings: (string | null | undefined)[]) => {
     let bytes = bySource.get(id) ?? 0;
@@ -42,8 +52,6 @@ export function evidence(payload: Payload | null) {
   };
   if (payload) {
     if ('title' in payload) add(payload.sourceId, payload.title);
-    if ('matches' in payload)
-      for (const m of payload.matches) add(m.sourceId, m.text, m.context, ...m.sectionPath);
     if ('queries' in payload)
       for (const q of payload.queries) {
         if ('results' in q) {
@@ -60,11 +68,17 @@ export function evidence(payload: Payload | null) {
   return { tokens: costs.reduce((a, b) => a + b, 0), peak: Math.max(0, ...costs) };
 }
 function linked(plan: Plan, payload: Payload | null) {
+  if (payload && 'matches' in payload)
+    return (
+      plan.sources.length === 1 &&
+      eligible(plan.sources[0]) &&
+      payload.sourceId === plan.sources[0].sourceId &&
+      payload.matches.every(m => m.sourceId === payload.sourceId)
+    );
   const ids = new Set(plan.sources.filter(eligible).map(s => s.sourceId));
   if (new Set(plan.sources.map(s => s.sourceId)).size !== plan.sources.length) return false;
   if (!payload) return true;
   if ('sourceId' in payload && !ids.has(payload.sourceId)) return false;
-  if ('matches' in payload) return payload.matches.every(m => m.sourceId === payload.sourceId);
   if ('queries' in payload)
     for (const q of payload.queries) {
       if ('results' in q) {

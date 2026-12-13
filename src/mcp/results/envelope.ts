@@ -108,7 +108,44 @@ export interface Plan {
   truncated?: boolean;
   cursor?: string;
 }
+// Only the standard, immutable single-page record can reuse its envelope.
+// The current classification selects the record on every request. Neither
+// evidence nor request-specific fields participate in this cache.
+const pageRecords = new Map<Source['classification'], Source>();
+const ordinary = new WeakMap<Source, ReturnType<typeof renderEnvelope>>();
+export function pageRecord(): Source {
+  const label = classification();
+  let source = pageRecords.get(label);
+  if (!source) {
+    source = record('s1');
+    if (!eligible(source)) return source;
+    Object.freeze(source.coverage);
+    pageRecords.set(label, Object.freeze(source));
+    const value = renderEnvelope({ sources: [source], payload: null }, true);
+    Object.freeze(value.result.security.sources);
+    Object.freeze(value.result.security);
+    Object.freeze(value.result.delivery);
+    Object.freeze(value.result);
+    ordinary.set(source, Object.freeze(value));
+  }
+  return source;
+}
 export function envelope(plan: Plan, compact = true) {
+  if (
+    compact &&
+    plan.sources.length === 1 &&
+    !plan.conditions?.length &&
+    !plan.truncated &&
+    !plan.cursor &&
+    !plan.error &&
+    plan.retrieval?.semanticCoverage !== 'partial'
+  ) {
+    const value = ordinary.get(plan.sources[0]);
+    if (value) return value;
+  }
+  return renderEnvelope(plan, compact);
+}
+function renderEnvelope(plan: Plan, compact: boolean) {
   const { sources, cursor, error, truncated } = plan;
   const conditions = new Set(plan.conditions);
   const withheld = sources.filter(s => !eligible(s)).length;

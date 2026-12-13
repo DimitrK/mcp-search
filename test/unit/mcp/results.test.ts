@@ -1,6 +1,7 @@
 import { withCall, scope } from '../../../src/core/security/budget';
 import {
   envelope,
+  pageRecord,
   record,
   security,
   jsonBytes,
@@ -8,7 +9,7 @@ import {
   type Plan,
 } from '../../../src/mcp/results/envelope';
 import { Result, type Body, type Source } from '../../../src/mcp/results/contract';
-import { publish, withinLimits } from '../../../src/mcp/results/publish';
+import { evidence, publish, withinLimits } from '../../../src/mcp/results/publish';
 import { toToolError, toolErrorCodes } from '../../../src/core/errors';
 
 const finding = {
@@ -70,6 +71,7 @@ test.each([
   ordinary(),
   warning(),
   complex(),
+  { ...ordinary(), sources: [pageRecord()] },
   { ...ordinary(), sources: [record('s1'), record('s2')] },
   {
     ...ordinary(),
@@ -83,7 +85,14 @@ test.each([
   },
 ] as Plan[])('host decisions survive compact encoding %#', plan => {
   const decode = (compact: boolean) =>
-    interpret(Result.parse({ ...envelope(plan, compact).result, payload: plan.payload }));
+    interpret(
+      Result.parse({
+        ...envelope(plan, compact).result,
+        payload: plan.payload,
+        ...(plan.retrieval && { retrieval: plan.retrieval }),
+        ...(plan.error && { error: plan.error }),
+      })
+    );
   expect(decode(true)).toStrictEqual(decode(false));
 });
 test.each([
@@ -186,3 +195,39 @@ test.each([
 ] as const)('%s recovery', (code, expected) => {
   expect(toToolError(null, { code }).recovery).toBe(expected);
 });
+
+test.each([
+  { truncated: true },
+  { conditions: ['no_relevant_content'] },
+  {
+    retrieval: {
+      method: 'hybrid',
+      semanticCoverage: 'partial',
+      lexicalCoverage: 'complete',
+      totalChunks: 2,
+      embeddedChunks: 1,
+    },
+  },
+  { error: toToolError(null, { code: 'timeout' }) },
+] as Partial<Plan>[])('ordinary page fields cannot mask %j', delta => {
+  const plan = { ...ordinary(), ...delta };
+  const reference = envelope(plan);
+  expect(envelope({ ...plan, sources: [pageRecord()] })).toEqual(reference);
+});
+const literal = {
+  sourceId: 's1',
+  url: 'https://example.com',
+  title: 'abc',
+  totalMatches: 1,
+  truncated: false,
+  matches: [{ sourceId: 's1', text: 'αβγ', context: 'αβγ', offset: 0, sectionPath: ['δδδ'] }],
+};
+test('literal evidence includes repeated context, heading and title', () => {
+  expect(evidence(literal)).toEqual({ tokens: 6, peak: 6 });
+});
+test('literal windows cannot switch source', () =>
+  withCall(async () => {
+    const payload = structuredClone(literal);
+    payload.matches[0].sourceId = 's2';
+    expect(() => publish({ payload, sources: [pageRecord()] })).toThrow('invalid_result');
+  }));
