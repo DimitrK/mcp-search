@@ -735,3 +735,74 @@ Ran all test suites.
 ```
 
 Jest exited 1 for #26 alone. All 3,072 permutation comparisons, 2,370 winner comparisons, 648 one-token steps, 277 earlier fixtures and 2,734 generated fixture/pool pairs passed.
+
+## Round 15
+
+The [copy tests](../unit/handlers/searchAllocation.test.ts#L1167) and the [permutation property](../unit/handlers/searchAllocation.test.ts#L1408) ran against the production files at `b456331` before the change in `8836bf4`. The first five focused assertions failed, including the forced transfer and crossed-title controls. See `tmp/r15-points-red.log` and `tmp/r15-property-red.log`. The three original examples also ran against earlier Git objects, with no checkout. See `tmp/r15-cmp*.log`.
+
+| Case | b456331 forward and reverse | 757a9da | 7535b36 | 20098e8 | 69da2a0 | 8836bf4 in both orders |
+| --- | --- | --- | --- | --- | --- | --- |
+| #53 at 13/13 | One item at 8 tokens, two at 13 | Pass | Pass | Pass | Pass | One item with T, S, a at 8 tokens |
+| #54 at 8/16 | BA, AB | Pass | Pass | Pass | Pass | AB with a and c at 16 tokens |
+| #55 at 8/8 | aa/A, aa/Z | Pass | zz/A, aa/A | Pass | zz/A, zz/A | aa/Z |
+
+The [selector](../../src/mcp/results/search.ts#L100) sorts each reference list by score, ID width, ID, text and heading. Within an identical field key, it compares the complete lists, then the canonical link content. Only then does it assign occurrence numbers. The title and snippet see the same owner order. Ties on all evidence fields are interchangeable and their labels are sorted after admission. Neither the signature nor the implementation of `rankSearch` changed.
+
+Admission keeps an ordered array of slots. On a successful transfer `slot.link = link` preserves both the position and the paid fields. The original #54 case now opens the canonical copy directly. The second #54 test leaves two bytes per source after T and S, so a four-byte opening fails, a transfer is required and both sources return `hi`. For #55 the winning heading retains its owner through the label lookup, even when titles cross.
+
+### Independent property results
+
+The original 5,468 bounded calls at seed 14056 are unchanged. Replaying the original sweep against `757a9da` with the round 14 trace observer reproduced 1,754 failing pairs out of 2,734 (`tmp/r15-legacy.log`). That sweep passes on the new selector.
+
+The extension takes the same 64 fixtures and adds 32 combinations of provider score (.98 or .995), first reference score (.99 or .999), distinct IDs or crossed headings and labels, another source present or absent, and source cap (8 or 13). Caller and provider query orders vary independently in both directions. Every permutation of the two or three links in the only multi-link group is exercised. Each fixture runs from zero through its full evidence cost, including optional fields actually returned. The 96 controls are separate from 15,227 bounded calls at 3,447 fixture/pool pairs.
+
+| Check | b456331 | 8836bf4 |
+| --- | ---: | ---: |
+| Rank changes | 0 | 0 |
+| Delivery changes across permutations | 158 | 0 |
+| Missing distinct witnesses at the next pool | 99 | 95 |
+| No snippets despite an affordable opening | 0 | 0 |
+| No snippets at any bounded pool | 3 | 3 |
+| Distinct failing fixture/pool pairs | 254 | 98 |
+
+The property alone caught #53 at 89/13, #54 at 82/16 and #55 at 68/8. It compares all delivered items in order within each query, including references and labels, plus the delivery record. The original and reversed callers are compared by query identity. Each prefix witness must come from the same permutation at the next capacity and can be used only once. The unrestricted response supplies a ceiling and a rank trace. The counts overlap. See `tmp/r15-property-red.log` and `tmp/r15-post.log`.
+
+Two literal assertions remain red. They are reported independently of permutation, rank and affordable-snippet failures.
+
+- **Adjacent prefixes.** In fixture 7, a 24-byte URL and T/S leave two bytes at pool 7. Section 9.2 requires continuing past the four-byte apple to admit `hi` from b. At pool 8 the higher-ranked apple from a fits, leaving two bytes and no space for a second 24-byte URL. Keeping b would require either skipping the affordable higher-ranked opening or suppressing the cheaper one at pool 7. The 95 failures comprise 75 transitions that add an item, 8 that replace a bare URL, 6 that switch from b to the apple and 6 other changes of query at the same item count. See `tmp/r15-inspect.log` for the two deliveries.
+- **Wholesale omission.** Fixtures 26, 42 and 63 never return a snippet. Each has a seven-token source ceiling. Even the shortest URL, higher-ranked hit, title and snippet need 24 + 3 + 1 + 1 = 29 bytes on a 28-byte source. Increasing only the aggregate pool cannot pay for that byte. The separate per-pool check reports a missing snippet whenever the complete title was paid and a snippet byte still fits.
+
+### Transfer, path and order mutations
+
+The temporary Jest transform changed one behavior per invocation. The log for each row is `tmp/r15-mut<ID>.log`. The focused controls distinguish the effect of binding a copy before admission from moving that copy after a successful debit.
+
+| ID | Substitution | Detection |
+| --- | --- | --- |
+| 53 | Leave equal field keys in arrival order | The reversed pair spends 13 tokens on two items |
+| 54 | Splice out the transferred slot and append it | The forced transfer gives BA. The original 8/16 example now needs no transfer and passes |
+| 55 | Fetch the label from the selected provider regardless of heading owner | The crossed-title variant gives aa/A twice. The original equal titles now select the right owner before display |
+| 47b | Remove the sort of interchangeable paid slots | The two-byte remainder admits b and c after a failed apple opening. Removing the sort gives cb twice |
+
+The [extra controls](../unit/handlers/searchAllocation.test.ts#L1167) also ran at `757a9da`. That revision passed both label cases, failed the forced transfer with BA and returned cb twice for the new paid-slot control (`tmp/r15-final-757a9da.log`).
+
+All 35 previous mutation gates and four new gates detected their substitutions (`tmp/r15-mutations.log`). For #56, suppressing snippets during multi-query admission raised the count of settlements with no bounded snippets from 3 to 43 and the count of pools with an affordable missing snippet from 0 to 647. The latter is a separate passing check on both unmodified revisions. The test did not count the existing prefix failures as detections. See `tmp/r15-mut56.log` and the final baseline replay in `tmp/r15-final-b456331.log`.
+
+The original sweep still detected 7 premature URL admissions, 37 missed equivalent-copy openings, 8 exact-fit regressions and 1,746 rank changes, including 720 changed deliveries. The 39, 39b and combined 39c mutations failed 14, 1 and 15 tests respectively. The 52 path mutation failed its crossed-title check. The strict-admission mutation failed 176 tests and removing the capacity-blind signature failed the arity check.
+
+### Verification
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run build` and the separate Prettier check of the edited test passed. Both caller orders of [#44](../unit/handlers/webSearch.test.ts#L1049) returned 13/12/15/12 snippet bytes, 7,444 wire bytes, 316 evidence tokens and a peak of 79. The publisher and independent serialization agreed (`tmp/r15-post.log`). The existing #26 test is unchanged. Its complete three-match result still costs 7,968 bytes at the 8,000-byte limit. No offline latency run was performed.
+
+The full run used an isolated data directory via the existing setup file. The command exited 1 for #26 and the two literal assertions above. The full log is `tmp/r15-full.log`.
+
+```sh
+REV=r15final npm test -- --runInBand --setupFilesAfterEnv '<rootDir>/test/setup.ts' '<rootDir>/tmp/r14.cjs'
+```
+
+```text
+Test Suites: 2 failed, 1 skipped, 62 passed, 64 of 65 total
+Tests:       3 failed, 37 skipped, 1181 passed, 1221 total
+Snapshots:   0 total
+Time:        400.879 s
+Ran all test suites.
+```
