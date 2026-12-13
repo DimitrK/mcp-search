@@ -3068,3 +3068,90 @@ test('duplicate query strings retain independent settlements and notes', async (
     expect(result.warnings).toContain('embedding_unavailable');
     expect(result.note).not.toContain('no_relevant_content');
   }));
+
+test('synchronous literal hits allocate no timers or cancellation listeners and charge exact costs', async () => {
+  const url =
+    (await fixture(
+      (_req, res) => res.end('<title>π</title><article><h2>Topic</h2>needle visible</article>'),
+      true
+    )) + '/';
+  configure({ ...trusted, ALLOW_RETENTION: 'true' });
+  const read = (signal?: AbortSignal, includeMetadata = true) =>
+    handleReadFromPage(
+      { url, find: { pattern: 'needle' }, includeMetadata },
+      logger,
+      undefined,
+      signal
+    );
+  const response = body(await read());
+  expect(response.matches).toHaveLength(1);
+  const page = getPageText(url)!;
+  expect(page.responseBytes).toEqual({
+    title: textBytes(response.title),
+    metadata: textBytes(response.metadata),
+  });
+  const controller = new AbortController();
+  const timers = jest.spyOn(global, 'setTimeout');
+  const listeners = jest.spyOn(controller.signal, 'addEventListener');
+  const result = await read(controller.signal);
+  expect(timers).not.toHaveBeenCalled();
+  expect(listeners).not.toHaveBeenCalled();
+  timers.mockRestore();
+  expect(body(result)).toEqual(response);
+  const pending = read(controller.signal);
+  controller.abort();
+  expect(body(await pending).error.code).toBe('timeout');
+  expect(body(await read(controller.signal)).error.code).toBe('timeout');
+  for (const include of [true, false])
+    await withCall(
+      async () => {
+        const hit = body(await read(undefined, include));
+        expect(hit.matches).toEqual(response.matches);
+        expect(scope().budget.used).toMatchObject({
+          pages: 1,
+          textBytes: page.bytes + textBytes(hit),
+        });
+        expect(body(await read()).error.code).toBe('limit_exceeded');
+      },
+      undefined,
+      { pages: 1 }
+    );
+  configure({ ...trusted, ALLOW_RETENTION: 'false' });
+  expect(getPageText(url)).toBeUndefined();
+});
+
+test.each(['page', 'call'])(
+  'synchronous lookup enforces the earlier %s deadline',
+  async deadline => {
+    const now = performance.now.bind(performance);
+    let offset = 0;
+    jest.spyOn(performance, 'now').mockImplementation(() => now() + offset);
+    const run = () =>
+      withPage(async () => 'miss', {
+        started: performance.now() - (deadline === 'call' ? 44990 : 0),
+        cached: () => {
+          offset += deadline === 'page' ? 20001 : 30;
+          return 'hit';
+        },
+      });
+    await expect(run()).rejects.toThrow(TimeoutError);
+  }
+);
+
+test('immutable capability records are reused only while pins, browser and deployment agree', async () => {
+  const endpoint = await fixture((_req, res) => res.end('{}'));
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint });
+  const initial = capabilityState();
+  expect(capabilityState()).toBe(initial);
+  expect(Object.isFrozen(initial.capabilities)).toBe(true);
+  expect(Object.isFrozen(initial.reasons)).toBe(true);
+  await authorizeEndpoints();
+  const pinned = capabilityState();
+  expect(pinned).not.toBe(initial);
+  expect(pinned.capabilities.semanticSearch).toBe(true);
+  await probeBrowser();
+  expect(capabilityState()).not.toBe(pinned);
+  clearEnvironmentCache();
+  expect(capabilityState()).not.toBe(initial);
+  expect(capabilityState().capabilities.semanticSearch).toBe(false);
+});

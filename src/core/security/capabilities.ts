@@ -7,26 +7,55 @@ import { checkDeadline, scope, onCancel, track, boundedCleanup, CleanupError } f
 
 type BrowserStatus = 'sandbox_unverified' | 'browser_missing' | 'verified' | 'probe_pending';
 const status = new WeakMap<Environment, BrowserStatus>();
-export function capabilityState() {
-  const env = getEnvironment();
-  const reason = status.get(env) ?? 'sandbox_unverified';
+function buildState(
+  env: Environment,
+  reason: BrowserStatus,
+  embeddingPinned: boolean,
+  searchPinned: boolean
+) {
   const browser = reason === 'verified';
   const { embed, search } = flows(env);
-  return {
-    capabilities: {
+  return Object.freeze({
+    capabilities: Object.freeze({
       httpExtraction: true,
       browserExtraction: browser,
       screenshots: browser,
-      semanticSearch: embed && pinned('embedding'),
-    },
-    reasons: {
+      semanticSearch: embed && embeddingPinned,
+    }),
+    reasons: Object.freeze({
       ...(reason !== 'verified' && { browserExtraction: reason, screenshots: reason }),
-      ...(embed && !pinned('embedding') && { semanticSearch: 'endpoint_denied' }),
-      ...(search && !pinned(env.SEARCH_PROVIDER) && { search: 'endpoint_denied' }),
+      ...(embed && !embeddingPinned && { semanticSearch: 'endpoint_denied' }),
+      ...(search && !searchPinned && { search: 'endpoint_denied' }),
       ...(!embed && { semanticSearch: 'disclosure_denied' }),
       ...(!search && { search: 'disclosure_denied' }),
-    },
-  };
+    }),
+  });
+}
+
+const published = new WeakMap<
+  Environment,
+  {
+    reason: BrowserStatus;
+    embeddingPinned: boolean;
+    searchPinned: boolean;
+    state: ReturnType<typeof buildState>;
+  }
+>();
+export function capabilityState() {
+  const env = getEnvironment();
+  const reason = status.get(env) ?? 'sandbox_unverified';
+  const embeddingPinned = pinned('embedding');
+  const searchPinned = pinned(env.SEARCH_PROVIDER);
+  const previous = published.get(env);
+  if (
+    previous?.reason === reason &&
+    previous.embeddingPinned === embeddingPinned &&
+    previous.searchPinned === searchPinned
+  )
+    return previous.state;
+  const state = buildState(env, reason, embeddingPinned, searchPinned);
+  published.set(env, { reason, embeddingPinned, searchPinned, state });
+  return state;
 }
 
 async function launch(timeout = 10000): Promise<Browser> {

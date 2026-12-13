@@ -302,18 +302,56 @@ const units = new WeakMap<
   }
 >();
 
-export function withPage<T>(work: (token: PageToken) => Promise<T>) {
+function startPage<T>(
+  budget: Budget,
+  work: (token: PageToken) => Promise<T>,
+  signal?: AbortSignal,
+  ms = budget.limits.pageMs
+) {
+  const page = { requests: 0 };
+  const token = Symbol();
+  units.set(page, { token });
+  return timed(budget, ms, () => work(token), signal, page);
+}
+
+// A literal snapshot lookup is entirely synchronous. No resource or callback
+// escapes this scope. Check the same signal and absolute deadlines inline,
+// then arm the remaining time on a miss before yielding to asynchronous work.
+const idleSignal = new AbortController().signal;
+export async function withPage<T>(
+  work: (token: PageToken) => Promise<T>,
+  options?: { cached?: () => T | undefined; signal?: AbortSignal; started: number }
+) {
+  const parent = scopes.getStore();
+  const cached = options?.cached;
+  if (cached && !(parent && options.signal)) {
+    const budget = parent?.budget ?? new Budget();
+    const signal = parent?.signal ?? options.signal ?? idleSignal;
+    const end = Math.min(
+      parent?.end ?? options.started + budget.limits.callMs,
+      performance.now() + budget.limits.pageMs
+    );
+    const current: Scope = { budget, signal, end };
+    if (signal.aborted) throw new TimeoutError('timeout', 0);
+    budget.charge('pages');
+    const result = await budget.slot(async () => {
+      const hit = scopes.run(current, () => {
+        checkDeadline();
+        const response = cached();
+        checkDeadline();
+        return response;
+      });
+      return hit ?? startPage(budget, work, signal, end - performance.now());
+    }, true);
+    if (signal.aborted || performance.now() >= end) throw new TimeoutError('timeout', 0);
+    checkGeneration(budget.generation);
+    return result;
+  }
   return withCall(async () => {
     const { budget, signal } = scope();
     budget.charge('pages');
-    const page = { requests: 0 };
-    const token = Symbol();
-    units.set(page, { token });
-    return budget.slot(
-      () => timed(budget, budget.limits.pageMs, () => work(token), signal, page),
-      true
-    );
-  });
+    return budget.slot(() => startPage(budget, work, signal), true);
+  }, options?.signal);
 }
 // A page permits one acquisition and one browser fallback at the same URL.
 // Consume the stage synchronously so concurrent attempts cannot replay it.

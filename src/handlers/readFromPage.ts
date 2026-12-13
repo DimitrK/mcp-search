@@ -64,11 +64,10 @@ async function acquirePageRead(url: string, log: pino.Logger): Promise<() => voi
   };
 }
 
-async function findResponse(
+function findResponse(
   input: Pick<ReadFromPageInputType, 'url' | 'includeMetadata'>,
   find: FindInputType,
-  page: PageText,
-  context?: HandlerContext
+  page: PageText
 ) {
   const result = findOnPage(page, find);
   const response: FindPageOutputType = {
@@ -78,20 +77,28 @@ async function findResponse(
     ...(page.raw && { warnings: ['raw_fallback'], note: page.note }),
     ...result,
   };
-  scope().budget.charge('textBytes', textBytes(response));
-  await context?.sendProgress(100, 100, 'completed');
+  const costs = page.responseBytes;
+  const bytes = costs
+    ? Buffer.byteLength(input.url) +
+      costs.title +
+      (input.includeMetadata ? costs.metadata : 0) +
+      textBytes(response.matches) +
+      textBytes(response.note) +
+      textBytes(response.warnings)
+    : textBytes(response);
+  scope().budget.charge('textBytes', bytes);
   return { content: [{ type: 'text' as const, text: JSON.stringify(response) }] };
 }
 
 export async function handleReadFromPage(
   args: unknown,
   logger: pino.Logger,
-  context?: HandlerContext
+  context?: HandlerContext,
+  signal?: AbortSignal
 ): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
+  const started = performance.now();
   const input = ReadFromPageInput.parse(args);
-  return withPage(async token => {
-    const { budget } = scope();
-    const admission = admitQueries(input.query, budget);
+  const validateUrl = () => {
     let url: string;
     try {
       url = normalizeUrl(input.url);
@@ -104,26 +111,38 @@ export async function handleReadFromPage(
       );
     }
     assertPublicHttpUrl(url);
-    // An eligible snapshot is immutable. Capture it synchronously only when
-    // there's no refresh ahead of this read. Recheck after waiting otherwise.
-    if (input.find && !input.forceRefresh && !pendingReadsByUrl.has(url)) {
-      const page = getPageText(url);
-      if (page) {
-        budget.charge('textBytes', page.bytes);
-        return findResponse(input, input.find, page, context);
+    return url;
+  };
+  const find = input.find;
+  let checkedUrl: string | undefined;
+  const cached =
+    find && !input.forceRefresh && !context
+      ? () => {
+          checkedUrl = validateUrl();
+          if (pendingReadsByUrl.has(checkedUrl)) return;
+          const page = getPageText(checkedUrl);
+          if (!page) return;
+          scope().budget.charge('textBytes', page.bytes);
+          return findResponse(input, find, page);
+        }
+      : undefined;
+  return withPage(
+    async token => {
+      const admission = admitQueries(input.query, scope().budget);
+      const url = checkedUrl ?? validateUrl();
+      const correlationId = generateCorrelationId();
+      const log = logger.child({ correlationId });
+      // No shared promise, URL key or cached extraction for transient reads.
+      const release = flows().retain ? await acquirePageRead(url, log) : undefined;
+      try {
+        checkDeadline();
+        return await retrieve(input, url, log, correlationId, token, admission, context);
+      } finally {
+        release?.();
       }
-    }
-    const correlationId = generateCorrelationId();
-    const log = logger.child({ correlationId });
-    // No shared promise, URL key or cached extraction for transient reads.
-    const release = flows().retain ? await acquirePageRead(url, log) : undefined;
-    try {
-      checkDeadline();
-      return await retrieve(input, url, log, correlationId, token, admission, context);
-    } finally {
-      release?.();
-    }
-  }).catch(error => toolErrorResult(error));
+    },
+    { cached, signal, started }
+  ).catch(error => toolErrorResult(error));
 }
 
 type Matches = ReadFromPageOutputType['queries'];
@@ -209,7 +228,9 @@ async function retrieve(
     const page = getPageText(url);
     if (page) {
       budget.charge('textBytes', page.bytes);
-      return findResponse(input, input.find, page, context);
+      const result = findResponse(input, input.find, page);
+      await context?.sendProgress(100, 100, 'completed');
+      return result;
     }
   }
   const key = 'index:' + url;
@@ -253,7 +274,11 @@ async function retrieve(
         note = extraction.note;
       }
       const page = rememberPageText(url, extraction, metadata);
-      if (input.find) return findResponse(input, input.find, page, context);
+      if (input.find) {
+        const result = findResponse(input, input.find, page);
+        await context?.sendProgress(100, 100, 'completed');
+        return result;
+      }
       const fields = {
         title: metadata.title ?? undefined,
         metadata,

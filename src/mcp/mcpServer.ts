@@ -103,6 +103,19 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     // Extract progress token from request metadata
     const progressToken = request.params._meta?.progressToken;
 
+    // The read handler owns its call and page deadlines. With no progress
+    // subscriber an eligible literal hit needs no asynchronous callbacks.
+    if (
+      request.params.name === 'web.readFromPage' &&
+      request.params.arguments?.find &&
+      progressToken === undefined
+    ) {
+      const result = await withTiming(childLogger, 'tool:web.readFromPage', () =>
+        handleReadFromPage(request.params.arguments, childLogger, undefined, extra?.signal)
+      );
+      return { ...result, _meta: capabilityState() };
+    }
+
     // Create progress notification sender
     const context: HandlerContext = {
       progressToken,
@@ -133,7 +146,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
           );
 
         case 'web.readFromPage':
-          return await withTiming(childLogger, 'tool:web.readFromPage', async () =>
+          return await withTiming(childLogger, 'tool:web.readFromPage', () =>
             handleReadFromPage(request.params.arguments, childLogger, context)
           );
 
