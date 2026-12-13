@@ -46,6 +46,10 @@ export function eligibleRecord(key: string, identity?: string | null) {
 export function invalidateRecord(key: string) {
   decisions.get(getEnvironment())?.delete(key);
 }
+export function invalidateIndexes() {
+  const records = decisions.get(getEnvironment());
+  if (records) for (const key of records.keys()) if (key.startsWith('index:')) records.delete(key);
+}
 export function admitRecord(key: string, identity: string) {
   checkDeadline();
   const env = getEnvironment();

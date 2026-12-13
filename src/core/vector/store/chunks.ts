@@ -187,7 +187,12 @@ export async function getAllChunksByUrl(
 export async function deleteChunkById(id: string): Promise<void> {
   const pool = await getPool();
   await pool.withConnection(async conn => {
-    await promisifyRunParams(conn, `DELETE FROM chunks WHERE id = ?`, [id]);
+    const removed = await promisifyAll<{ url: string }>(
+      conn,
+      'DELETE FROM chunks WHERE id = ? RETURNING url',
+      [id]
+    );
+    for (const row of removed) invalidateRecord('index:' + row.url);
   });
 }
 
@@ -195,5 +200,6 @@ export async function deleteChunksByUrl(url: string): Promise<void> {
   const pool = await getPool();
   await pool.withConnection(async conn => {
     await promisifyRunParams(conn, `DELETE FROM chunks WHERE url = ?`, [url]);
+    invalidateRecord('index:' + url);
   });
 }

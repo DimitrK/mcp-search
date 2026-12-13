@@ -39,7 +39,12 @@ import { textBytes } from '../../src/core/content/textBytes';
 import { getPageText } from '../../src/core/content/pageTextCache';
 import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
 import * as documents from '../../src/core/vector/store/documents';
-import { replaceChunksForUrl } from '../../src/core/vector/store/chunks';
+import { ensureEmbeddingConfig, clearEmbeddingConfig } from '../../src/core/vector/store/meta';
+import {
+  deleteChunkById,
+  deleteChunksByUrl,
+  replaceChunksForUrl,
+} from '../../src/core/vector/store/chunks';
 import {
   initDuckDb,
   promisifyAll,
@@ -2131,3 +2136,75 @@ test('direct inline raw fallback spends no second page when browser is unavailab
     { pages: 1 }
   );
 });
+
+test.each(['id', 'url', 'clear', 'dimension'])(
+  'removing chunks by %s revokes the index decision',
+  async method =>
+    withStore(async () => {
+      const url = 'https://example.test/one';
+      const write = (target: string, id: string) =>
+        replaceChunksForUrl(target, [{ id, text: 'indexed', tokens: 1, embedding: [1, 0] }], {
+          embeddingConfig: { modelName: 'model', dimension: 2 },
+          document: { content_hash: 'unchanged' },
+        });
+      await write(url, 'one');
+      await write(url + '2', 'two');
+      admitRecord('http:' + url, 'unchanged');
+      const provider = embedder('https://example.test');
+      const send = jest.spyOn(provider, 'embed').mockResolvedValue([[1, 0]]);
+      const search = () => new EmbeddingIntegrationService(provider).searchSimilar(url, 'query', 1);
+      expect(await search()).toMatchObject([{ id: 'one' }]);
+      expect(send).toHaveBeenCalledTimes(1);
+      send.mockClear();
+      if (method === 'id') await deleteChunkById('one');
+      if (method === 'url') await deleteChunksByUrl(url);
+      if (method === 'clear') await clearEmbeddingConfig();
+      if (method === 'dimension') await ensureEmbeddingConfig('model', 3);
+      expect(hasDecision('index:' + url)).toBe(false);
+      expect(hasDecision('index:' + url + '2')).toBe(method === 'id' || method === 'url');
+      if (method !== 'dimension')
+        expect((await documents.getDocument(url))?.content_hash).toBe('unchanged');
+      expect(await search()).toEqual([]);
+      expect(send).not.toHaveBeenCalled();
+    })
+);
+
+test('model mismatch discloses neither stored nor configured names', async () =>
+  withStore(async () => {
+    await ensureEmbeddingConfig('storedMarker', 2);
+    await expect(ensureEmbeddingConfig('configuredMarker', 2)).rejects.toThrow(
+      /^MCP error -32603: Database error: model_mismatch$/
+    );
+  }));
+
+test.each(['brave', 'embedding'] as const)(
+  'malformed %s JSON has a fixed HTTP diagnostic',
+  async op => {
+    const endpoint = await fixture((_req, res) => res.end('secretMarker invalid JSON'));
+    configure(
+      op === 'brave'
+        ? {
+            SEARCH_PROVIDER: 'brave',
+            ALLOW_SEARCH_DISCLOSURE: 'true',
+            SEARCH_PROVIDER_URL: endpoint,
+          }
+        : { ...trusted, EMBEDDING_SERVER_URL: endpoint }
+    );
+    await authorizeEndpoints();
+    const read = async () => {
+      const response =
+        op === 'brave'
+          ? await serviceRequest(providers.brave + '?q=x&count=1', { method: 'GET' }, op)
+          : await serviceRequest(
+              endpoint + '/v1/embeddings',
+              {
+                method: 'POST',
+                body: JSON.stringify({ input: ['x'], model: original.EMBEDDING_MODEL_NAME }),
+              },
+              op
+            );
+      return response.body.json();
+    };
+    await expect(withCall(read)).rejects.toThrow(/^HTTP 200$/);
+  }
+);

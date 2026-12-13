@@ -1,3 +1,4 @@
+import { invalidateIndexes } from '../../security/policy';
 import { DatabaseError } from '../../../mcp/errors';
 import {
   promisifyAll,
@@ -43,13 +44,8 @@ export async function ensureEmbeddingConfigOnConnection(
       const existingModel = modelRows[0]?.value;
       const existingDim = dimRows[0]?.value ? Number(dimRows[0].value) : undefined;
 
-      // With per-model database files, model mismatch should be impossible
-      // But keep the check as a safety guard with a clear message
       if (existingModel && existingModel !== modelName) {
-        throw new DatabaseError(
-          `Embedding model mismatch in database file: expected ${modelName}, found ${existingModel}. ` +
-            `This should not happen with per-model database files. Database may be corrupted.`
-        );
+        throw new DatabaseError('model_mismatch');
       }
 
       // Dimension mismatch with same model indicates configuration change
@@ -75,6 +71,7 @@ export async function ensureEmbeddingConfigOnConnection(
 
         // Drop and recreate chunks table with correct dimension
         await promisifyRun(conn, `DROP TABLE IF EXISTS chunks;`);
+        invalidateIndexes();
         await promisifyRun(
           conn,
           `CREATE TABLE chunks (
@@ -124,6 +121,7 @@ export async function clearEmbeddingConfig(opts?: { correlationId?: string }): P
       pool.runInTransaction(async conn => {
         // Clear all embedding-related data for clean slate
         await promisifyRun(conn, `DROP TABLE IF EXISTS chunks;`);
+        invalidateIndexes();
         await promisifyRun(
           conn,
           `DELETE FROM meta WHERE key IN ('embedding_model','embedding_dim')`

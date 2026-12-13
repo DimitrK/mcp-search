@@ -171,14 +171,20 @@ export function serviceRequest(
     const response = await exchange(serviceDestination(op, raw, request));
     if (response.statusCode >= 300 && response.statusCode < 400)
       throw new ControlError('endpoint_denied');
-    const text = response.bytes.toString('utf8');
+    const parse = (): unknown => {
+      try {
+        return JSON.parse(response.bytes.toString('utf8'));
+      } catch {
+        throw new HttpStatusError(response.statusCode);
+      }
+    };
     if (op !== 'embedding' && response.statusCode >= 200 && response.statusCode < 300) {
-      const data: unknown = JSON.parse(text);
+      const data = parse();
       if (data && typeof data === 'object' && 'error' in data && data.error)
         throw new HttpStatusError(response.statusCode);
       return { ...response, body: { json: async () => data } };
     }
-    return { ...response, body: { json: async (): Promise<unknown> => JSON.parse(text) } };
+    return { ...response, body: { json: async () => parse() } };
   }, timeoutMs);
 }
 // Playwright callbacks may run on its transport's async context. Capture the
