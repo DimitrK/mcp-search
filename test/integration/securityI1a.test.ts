@@ -1,0 +1,500 @@
+import { once } from 'node:events';
+import { createServer, type RequestListener, type Server } from 'node:http';
+import dns from 'node:dns';
+import type { AddressInfo, LookupFunction } from 'node:net';
+import { gzipSync } from 'node:zlib';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { clearEnvironmentCache, getEnvironment } from '../../src/config/environment';
+import { createLogger, generateCorrelationId } from '../../src/utils/logger';
+import { authorizeEndpoints, flows } from '../../src/core/security/policy';
+import { serviceRequest } from '../../src/core/security/fetchGuard';
+import { scope, withCall, withPage, Budget, browserRequest } from '../../src/core/security/budget';
+import { capabilityState, probeBrowser, withBrowser } from '../../src/core/security/capabilities';
+import * as addresses from '../../src/core/security/publicHttpUrl';
+import { guardBrowserContext } from '../../src/core/content/extractors/browserContext';
+import { handleReadFromPage, handleWebSearch } from '../../src/handlers';
+import { fetchUrl } from '../../src/core/content/httpContentFetcher';
+import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPersist';
+import { getPageText } from '../../src/core/content/pageTextCache';
+import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
+import * as documents from '../../src/core/vector/store/documents';
+import { replaceChunksForUrl } from '../../src/core/vector/store/chunks';
+import { closeGlobalPool } from '../../src/core/vector/store/pool';
+import { InitializationService } from '../../src/services/initialization';
+import { mcpServer } from '../../src/mcp/mcpServer';
+import { TimeoutError } from '../../src/mcp/errors';
+import type { BrowserContext, Route } from 'playwright';
+import { chromium } from 'playwright';
+
+jest.mock('playwright', () => ({ chromium: { launch: jest.fn() } }));
+const original = process.env;
+const servers: Server[] = [];
+const fixtures = new Set<string>();
+const lines: string[] = [];
+const logger = createLogger({
+  write(line: string) {
+    lines.push(line);
+  },
+});
+const MiB = 1024 ** 2;
+const trusted = {
+  DEPLOYMENT_CLASSIFICATION: 'public',
+  INPUT_CLASSIFICATION: 'public',
+  DOCUMENT_CLASSIFICATION: 'public',
+  ALLOW_EMBEDDING_DISCLOSURE: 'true',
+};
+async function fixture(handler: RequestListener, publicPage = false) {
+  const server = createServer(handler).listen(0, '127.0.0.1');
+  servers.push(server);
+  await once(server, 'listening');
+  const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  if (publicPage) fixtures.add(url);
+  return url;
+}
+function configure(values: NodeJS.ProcessEnv = {}) {
+  process.env = {
+    ...original,
+    ALLOW_RETENTION: 'false',
+    ALLOW_SEARCH_DISCLOSURE: 'false',
+    ALLOW_EMBEDDING_DISCLOSURE: 'false',
+    DEPLOYMENT_CLASSIFICATION: 'unknown',
+    INPUT_CLASSIFICATION: 'unknown',
+    DOCUMENT_CLASSIFICATION: 'unknown',
+    ...values,
+  };
+  clearEnvironmentCache();
+}
+function embedder(serverUrl: string) {
+  return new HttpEmbeddingProvider({
+    type: 'http',
+    serverUrl,
+    apiKey: original.EMBEDDING_SERVER_API_KEY,
+    modelName: original.EMBEDDING_MODEL_NAME,
+  });
+}
+function body(result: { content: Array<{ text: string }> }) {
+  return JSON.parse(result.content[0].text);
+}
+beforeEach(() => {
+  configure();
+  lines.length = 0;
+  jest.mocked(chromium.launch).mockReset().mockRejectedValue(new Error('missing'));
+  const validate = addresses.assertPublicHttpUrl;
+  jest
+    .spyOn(addresses, 'assertPublicHttpUrl')
+    .mockImplementation(value => (fixtures.has(new URL(value).origin) ? value : validate(value)));
+});
+afterEach(async () => {
+  jest.restoreAllMocks();
+  fixtures.clear();
+  for (const server of servers.splice(0)) {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+  process.env = original;
+  clearEnvironmentCache();
+});
+
+test.each([200, 503])('40 MiB streamed HTTP %i stops at the wire limit', async status => {
+  const url = await fixture((_req, res) => {
+    res.writeHead(status);
+    const chunk = Buffer.alloc(65536);
+    let count = 0;
+    function write() {
+      while (!res.destroyed && count++ < 640)
+        if (!res.write(chunk)) {
+          res.once('drain', write);
+          return;
+        }
+      res.end();
+    }
+    write();
+  }, true);
+  const result = await handleReadFromPage({ url }, logger);
+  expect(body(result).error.code).toBe('limit_exceeded');
+  expect(result.content[0].text.length).toBeLessThan(200);
+  expect(result.content[0].text).not.toContain('cursor');
+});
+test.each([200, 404])(
+  '10 MiB gzip expansion on HTTP %i is rejected while decoding',
+  async status => {
+    const compressed = gzipSync(Buffer.alloc(10 * MiB));
+    const url = await fixture(
+      (_req, res) => res.writeHead(status, { 'content-encoding': 'gzip' }).end(compressed),
+      true
+    );
+    await expect(fetchUrl(url)).rejects.toMatchObject({ reason: 'limit_exceeded' });
+  }
+);
+test('one page deadline stops redirects and disconnects a stalled body', async () => {
+  let closed = false;
+  const url = await fixture((req, res) => {
+    if (req.url === '/loop') return res.writeHead(302, { location: '/loop' }).end();
+    res.on('close', () => {
+      closed = true;
+    });
+    res.write('stalled');
+  }, true);
+  configure({ REQUEST_TIMEOUT_MS: '250' });
+  const start = Date.now();
+  await expect(fetchUrl(url + '/loop')).rejects.toThrow(/too many redirects/i);
+  await expect(fetchUrl(url, { timeoutMs: 45000 })).rejects.toThrow(TimeoutError);
+  await wait(50);
+  expect(closed).toBe(true);
+  expect(Date.now() - start).toBeLessThan(1500);
+});
+test('outer deadline aborts concurrent network work, including a late callback', async () => {
+  let closed = 0;
+  const url = await fixture((_req, res) => {
+    res.on('close', () => closed++);
+    res.write('waiting');
+  }, true);
+  let detached!: Promise<unknown>;
+  await expect(
+    withCall(
+      async () => {
+        detached = wait(360)
+          .then(() => fetchUrl(url))
+          .catch(error => error);
+        await Promise.all([fetchUrl(url), fetchUrl(url)]);
+      },
+      undefined,
+      { callMs: 250 }
+    )
+  ).rejects.toThrow(TimeoutError);
+  expect(await detached).toBeInstanceOf(TimeoutError);
+  expect(closed).toBe(2);
+});
+test('operator bounds, memory and time combinations, caller reductions and snapshot', () => {
+  for (const entry of [
+    { CONCURRENCY: '3' },
+    { MAX_BUFFER_BYTES: '1000' },
+    { MAX_QUERIES: '1', MAX_PAGES: '1', CONCURRENCY: '2' },
+    { CALL_TIMEOUT_MS: '1000' },
+    { MAX_WIRE_BYTES: String(3 * MiB) },
+    { MAX_CHUNKS: '2.5' },
+  ]) {
+    configure(entry);
+    expect(getEnvironment).toThrow();
+  }
+  configure({ MAX_CHUNKS: '3' });
+  const b = new Budget({ chunks: 999, concurrency: 1 });
+  expect(b.limits).toMatchObject({ chunks: 3, concurrency: 1, pageMs: 20000, callMs: 45000 });
+  process.env.MAX_CHUNKS = '2000';
+  Object.assign(process.env, trusted);
+  expect(new Budget().limits.chunks).toBe(3);
+  expect(flows().embed).toBe(false);
+  expect(Object.isFrozen(getEnvironment())).toBe(true);
+  expect(() => b.queries(['a', 'b', 'c', 'd', 'e'])).toThrow('limit_exceeded');
+  expect(() => b.queries('π'.repeat(513))).toThrow('limit_exceeded');
+  for (const key of ['chunks', 'textBytes', 'embeddingInputs', 'images'] as const) {
+    b.charge(key, b.limits[key]);
+    expect(() => b.charge(key)).toThrow('limit_exceeded');
+  }
+  expect(() => b.image(1150001, 1)).toThrow();
+});
+test('a configured Ollama operation accepts only embeddings, never a page URL or proxy request', async () => {
+  const requests: string[] = [];
+  const url = await fixture(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    requests.push(req.method + ' ' + req.url + ' ' + raw);
+    res.end(JSON.stringify({ data: [{ index: 0, embedding: [0.5, 1] }] }));
+  });
+  configure({ ...trusted, EMBEDDING_SERVER_URL: url });
+  await authorizeEndpoints();
+  expect(await embedder(url).embed(['approved'])).toEqual([[0.5, 1]]);
+  expect(body(await handleReadFromPage({ url: url + '/v1/embeddings' }, logger)).error.code).toBe(
+    'blocked_address'
+  );
+  await withCall(async () => {
+    for (const [path, method, data] of [
+      ['/v1/embeddings', 'GET', {}],
+      ['/proxy', 'POST', { model: original.EMBEDDING_MODEL_NAME, input: ['x'] }],
+      [
+        '/v1/embeddings',
+        'POST',
+        { model: original.EMBEDDING_MODEL_NAME, input: ['x'], url: 'http://localhost/' },
+      ],
+    ] as const) {
+      await expect(
+        serviceRequest(url + path, { method, body: JSON.stringify(data) }, 'embedding')
+      ).rejects.toMatchObject({ reason: 'endpoint_denied' });
+    }
+    await expect(serviceRequest(url, { method: 'GET' }, 'google')).rejects.toThrow(
+      'disclosure_denied'
+    );
+  });
+  expect(requests).toEqual([
+    'POST /v1/embeddings ' +
+      JSON.stringify({ model: original.EMBEDDING_MODEL_NAME, input: ['approved'] }),
+  ]);
+});
+test('both service roles reject redirects, even to another authorized service', async () => {
+  let hits = 0;
+  const url = await fixture((_req, res) => {
+    hits++;
+    res.writeHead(307, { location: url + '/relay' }).end();
+  });
+  configure({
+    ...trusted,
+    EMBEDDING_SERVER_URL: url,
+    ALLOW_SEARCH_DISCLOSURE: 'true',
+    SEARCH_PROVIDER_URL: url + '/search',
+  });
+  await authorizeEndpoints();
+  await expect(embedder(url).embed(['a'])).rejects.toThrow('endpoint_denied');
+  expect(body(await handleWebSearch({ query: 'a' }, logger)).queries[0].error.code).toBe(
+    'endpoint_denied'
+  );
+  expect(hits).toBe(2);
+});
+test('socket DNS changes between startup, first request and retry fail closed', async () => {
+  let hits = 0;
+  const url = (
+    await fixture((_req, res) => {
+      hits++;
+      res.writeHead(503).end('{}');
+    })
+  ).replace('127.0.0.1', 'service.test');
+  let count = 0;
+  jest
+    .spyOn(dns as { lookup: LookupFunction }, 'lookup')
+    .mockImplementation((_host, _options, done) =>
+      done(null, [{ family: 4, address: ++count <= 2 ? '127.0.0.1' : '127.0.0.2' }])
+    );
+  configure({ ...trusted, EMBEDDING_SERVER_URL: url });
+  await authorizeEndpoints();
+  await expect(embedder(url).embed(['retry'])).rejects.toThrow('endpoint_denied');
+  expect(count).toBe(3);
+  expect(hits).toBe(1);
+});
+test('unknown search needs separate permission, shares page and work budgets across enrichment', async () => {
+  let calls = 0,
+    pages = 0;
+  const page = await fixture((_req, res) => {
+    pages++;
+    res.end('<main>needle fresh result</main>');
+  }, true);
+  const provider = await fixture((_req, res) => {
+    calls++;
+    res.end(
+      JSON.stringify({ items: [1, 2, 3].map(i => ({ link: page + '/' + i, title: 'title' })) })
+    );
+  });
+  const args = { query: 'needle', classification: 'public', ALLOW_SEARCH_DISCLOSURE: true };
+  expect(body(await handleWebSearch(args, logger)).error.code).toBe('disclosure_denied');
+  expect(calls).toBe(0);
+  configure({
+    ALLOW_SEARCH_DISCLOSURE: 'true',
+    SEARCH_PROVIDER_URL: provider + '/search',
+    MAX_PAGES: '1',
+  });
+  await authorizeEndpoints();
+  const result = body(await handleWebSearch(args, logger));
+  expect(
+    result.queries[0].result.items[0].inPageMatchingReferences.relevantChunks[0].text
+  ).toContain('needle');
+  expect(result.queries[0].result.items[1].error.code).toBe('limit_exceeded');
+  expect(pages).toBe(1);
+  expect(calls).toBe(1);
+  expect(getPageText(page + '/1')).toBeUndefined();
+});
+test('legacy directory and unknown classification never reuse or write records, including find and forced refresh', async () => {
+  const data = await mkdtemp(join(process.cwd(), '.legacy-'));
+  let hits = 0,
+    embeddings = 0;
+  const page = await fixture((req, res) => {
+    if (req.headers['if-none-match']) return res.writeHead(304).end();
+    res.end('<article>fresh needle ' + ++hits + '</article>');
+  }, true);
+  const endpoint = await fixture((_req, res) => {
+    embeddings++;
+    res.end('{}');
+  });
+  const url = page + '/doc';
+  try {
+    configure({ DATA_DIR: data, VECTOR_DB_MODE: 'inline', ...trusted, ALLOW_RETENTION: 'true' });
+    await replaceChunksForUrl(
+      url,
+      [{ id: 'legacy', text: 'old secret', embedding: [1, 1], tokens: 2 }],
+      {
+        document: { title: 'old secret', etag: 'legacy', content_hash: 'old' },
+        embeddingConfig: { modelName: 'legacy', dimension: 2 },
+      }
+    );
+    expect((await documents.getDocument(url))?.title).toBe('old secret');
+    await closeGlobalPool();
+    configure({
+      DATA_DIR: data,
+      VECTOR_DB_MODE: 'inline',
+      ALLOW_EMBEDDING_DISCLOSURE: 'true',
+      ALLOW_RETENTION: 'true',
+      EMBEDDING_SERVER_URL: endpoint,
+    });
+    const read = jest.spyOn(documents, 'getDocument');
+    await authorizeEndpoints();
+    for (const args of [
+      { query: 'needle' },
+      { find: { pattern: 'needle' } },
+      { find: { pattern: 'needle' }, forceRefresh: true },
+      {},
+    ]) {
+      const result = await handleReadFromPage({ url, ...args, classification: 'public' }, logger);
+      expect(result.content[0].text).toContain('needle');
+      expect(result.content[0].text).not.toContain('old secret');
+      expect(getPageText(url)).toBeUndefined();
+    }
+    expect((await fetchAndPersistDocument(url)).bodyText).toContain('fresh');
+    expect(read).not.toHaveBeenCalled();
+    expect(hits).toBe(5);
+    expect(embeddings).toBe(0);
+    read.mockRestore();
+    await expect(documents.getDocument(url)).rejects.toThrow('disclosure_denied');
+    configure({ DATA_DIR: data, VECTOR_DB_MODE: 'inline', ...trusted, ALLOW_RETENTION: 'true' });
+    expect((await documents.getDocument(url))?.title).toBe('old secret');
+  } finally {
+    await closeGlobalPool();
+    await rm(data, { recursive: true, force: true });
+  }
+});
+test('embedding outage keeps lexical retrieval and capability, with closed log fields', async () => {
+  const page = await fixture((_req, res) => res.end('<main>privateNeedle visible</main>'), true);
+  const endpoint = await fixture((_req, res) => res.writeHead(400).end('privateNeedle'));
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint });
+  await authorizeEndpoints();
+  const result = body(await handleReadFromPage({ url: page, query: 'privateNeedle' }, logger));
+  expect(result.queries[0].results[0].text).toContain('visible');
+  expect(result.warnings).toContain('embedding_unavailable');
+  expect(capabilityState().capabilities.semanticSearch).toBe(true);
+  logger
+    .child({ query: 'privateNeedle', url: page, correlationId: generateCorrelationId() })
+    .error({ error: new Error(page) }, 'privateNeedle');
+  expect(lines.length).toBeGreaterThan(0);
+  expect(lines.join('')).not.toMatch(/privateNeedle|http|127\.0/);
+  for (const line of lines)
+    expect(
+      Object.keys(JSON.parse(line)).every(key => ['level', 'reason', 'correlationId'].includes(key))
+    ).toBe(true);
+});
+test('startup checks the sandbox report, omits unavailable tools, rejects cached calls and needs no embedding credentials', async () => {
+  delete process.env.EMBEDDING_SERVER_URL;
+  delete process.env.EMBEDDING_SERVER_API_KEY;
+  delete process.env.EMBEDDING_MODEL_NAME;
+  const report = jest.fn().mockResolvedValue('Seccomp-BPF sandbox No\nPID namespaces Yes');
+  jest.mocked(chromium.launch).mockResolvedValueOnce(fakeBrowser(report));
+  await new InitializationService().initialize();
+  expect(report).toHaveBeenCalled();
+  const client = new Client({ name: 'security-test', version: '1' });
+  const [local, remote] = InMemoryTransport.createLinkedPair();
+  await mcpServer.connect(remote);
+  await client.connect(local);
+  try {
+    const expected = {
+      httpExtraction: true,
+      browserExtraction: false,
+      screenshots: false,
+      semanticSearch: false,
+    };
+    expect(client.getServerCapabilities()?.experimental?.['mcp-search']).toMatchObject({
+      capabilities: expected,
+    });
+    const list = await client.listTools();
+    expect(list.tools.map(t => t.name)).toEqual(['web.readFromPage']);
+    expect(list._meta).toMatchObject({
+      capabilities: expected,
+      reasons: { screenshots: 'sandbox_unverified' },
+    });
+    const call = await client.callTool({
+      name: 'web.screenshot',
+      arguments: { url: 'https://example.test/' },
+    });
+    expect(call).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: 'capability_unavailable' } },
+      _meta: { capabilities: expected },
+    });
+    expect(chromium.launch).toHaveBeenCalledTimes(1);
+  } finally {
+    await client.close();
+    await mcpServer.close();
+  }
+});
+function fakeBrowser(innerText: jest.Mock) {
+  return {
+    newPage: async () => ({
+      goto: async () => {},
+      url: () => 'chrome://sandbox/',
+      locator: () => ({ innerText }),
+      close: async () => {},
+    }),
+    close: async () => {},
+  } as unknown as import('playwright').Browser;
+}
+test('sandbox rechecked on use, transient launch failure leaves discovery intact', async () => {
+  jest
+    .mocked(chromium.launch)
+    .mockResolvedValueOnce(
+      fakeBrowser(
+        jest
+          .fn()
+          .mockResolvedValue(
+            'Seccomp-BPF sandbox Yes\nPID namespaces Yes\nYou are adequately sandboxed.'
+          )
+      )
+    )
+    .mockRejectedValueOnce(new Error('outage'))
+    .mockResolvedValueOnce(fakeBrowser(jest.fn().mockResolvedValue('No sandbox')));
+  await probeBrowser();
+  const work = jest.fn();
+  await expect(withPage(() => withBrowser(work))).rejects.toThrow('Browser runtime failed');
+  expect(capabilityState().capabilities.screenshots).toBe(true);
+  await expect(withPage(() => withBrowser(work))).rejects.toThrow('capability_unavailable');
+  expect(work).not.toHaveBeenCalled();
+});
+test('browser subrequests share counters, enforce destinations and stop at 40', async () => {
+  const url = await fixture((_req, res) => res.end('ok'), true);
+  let route!: (route: Route) => Promise<void>;
+  const context = {
+    on: jest.fn(),
+    routeWebSocket: async () => {},
+    route: async (_: string, handle: typeof route) => {
+      route = handle;
+    },
+  } as unknown as BrowserContext;
+  const fulfill = jest.fn().mockResolvedValue(undefined);
+  const request = (target: string) =>
+    route({
+      request: () => ({
+        method: () => 'GET',
+        isNavigationRequest: () => false,
+        url: () => target,
+        headers: () => ({}),
+      }),
+      abort: async () => {},
+      fulfill,
+    } as unknown as Route);
+  await withPage(async () => {
+    const check = await guardBrowserContext(context);
+    await request(url);
+    expect(scope().budget.used).toMatchObject({
+      pages: 1,
+      browserRequests: 1,
+      wireBytes: 2,
+      decodedBytes: 2,
+    });
+    for (let i = 1; i < 40; i++) browserRequest();
+    await request(url);
+    expect(check).toThrow('limit_exceeded');
+  });
+  await withPage(async () => {
+    const check = await guardBrowserContext(context);
+    await request('http://127.0.0.1/');
+    expect(check).toThrow(addresses.BlockedAddressError);
+  });
+  expect(fulfill).toHaveBeenCalledTimes(1);
+});
