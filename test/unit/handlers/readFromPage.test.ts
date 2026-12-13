@@ -1,3 +1,5 @@
+import {admitRecord} from '../../../src/core/security/policy';
+import '../../fixtures/publicDeployment';
 import { describe, test, expect, afterEach, beforeAll, beforeEach } from '@jest/globals';
 import { handleReadFromPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
@@ -334,7 +336,8 @@ describe('Read From Page Handler', () => {
     });
 
     test('ignores a trailing space when matching cached chunks', async () => {
-      await upsertDocument({ url, last_crawled: '2024-01-01T00:00:00Z' });
+      admitRecord('index:'+url,'fixture');
+      await upsertDocument({ url,content_hash:'fixture',etag:'e1', last_crawled: '2024-01-01T00:00:00Z' });
       jest
         .mocked(fetchUrl)
         .mockResolvedValueOnce({ statusCode: 304, bodyText: '', notModified: true });

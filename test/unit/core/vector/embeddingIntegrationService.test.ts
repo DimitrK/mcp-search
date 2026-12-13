@@ -1,3 +1,4 @@
+import '../../../fixtures/publicDeployment';
 import { describe, test, expect, jest, beforeEach, afterEach } from '@jest/globals';
 import { EmbeddingIntegrationService } from '../../../../src/core/vector/embeddingIntegrationService';
 import { EmbeddingProvider } from '../../../../src/core/vector/embeddingProvider';

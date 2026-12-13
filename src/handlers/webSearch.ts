@@ -1,3 +1,5 @@
+import { withCall, scope, checkDeadline } from '../core/security/budget';
+import { flows } from '../core/security/policy';
 import type pino from 'pino';
 import {
   SearchInput,
@@ -90,117 +92,118 @@ export async function handleWebSearch(
   context?: HandlerContext
 ): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
   const input = SearchInput.parse(args);
-  const queries = Array.isArray(input.query) ? input.query : [input.query];
-  const childLogger = logger.child({ correlationId: generateCorrelationId() });
-  let provider;
-  try {
-    provider = createSearchProviderFromEnvironment(getEnvironment(), childLogger);
-  } catch (cause) {
-    return toolErrorResult(cause);
-  }
-
-  await context?.sendProgress(0, 100, `Starting ${provider.displayName} search...`);
-  let providerQueries: SearchQueryResult[];
-  try {
-    const response = await provider.search(input.query, {
-      resultsPerQuery: input.resultsPerQuery,
-      topic: input.topic,
-      searchDepth: input.searchDepth,
-      timeRange: input.timeRange,
-    });
-    providerQueries = response.queries;
-  } catch (cause) {
-    providerQueries = queries.map(query => ({ query, error: toToolError(cause) }));
-  }
-
-  // Keep the caller's order even if a provider returns only its successful queries.
-  const remaining = [...providerQueries];
-  const ordered = queries.map(query => {
-    const index = remaining.findIndex(entry => entry.query === query);
-    if (index >= 0) return remaining.splice(index, 1)[0];
-    return { query, error: toToolError(undefined) };
-  });
-
-  const enhancedResults: SearchResultWithSimilarityType[] = [];
-  for (const entry of ordered) {
-    if (entry.error || !entry.result) {
-      enhancedResults.push({
-        query: entry.query,
-        error: minimalError(entry.error ?? toToolError(undefined), input.minimal),
-      });
-      continue;
+  return withCall(async () => {
+    scope().budget.queries(input.query);
+    if (!flows().search) return toolErrorResult(undefined, { code: 'disclosure_denied' });
+    const queries = Array.isArray(input.query) ? input.query : [input.query];
+    const childLogger = logger.child({ correlationId: generateCorrelationId() });
+    let provider;
+    try {
+      provider = createSearchProviderFromEnvironment(getEnvironment(), childLogger);
+    } catch (cause) {
+      return toolErrorResult(cause);
     }
 
-    const result: Record<string, unknown> = { ...entry.result };
-    const items = Array.isArray(entry.result.items)
-      ? entry.result.items.map(item => {
-          const { metadata: _metadata, ...providerItem } = item;
-          return providerItem;
-        })
-      : undefined;
+    await context?.sendProgress(0, 100, 'search_started');
+    let providerQueries: SearchQueryResult[];
+    try {
+      const response = await provider.search(input.query, {
+        resultsPerQuery: input.resultsPerQuery,
+        topic: input.topic,
+        searchDepth: input.searchDepth,
+        timeRange: input.timeRange,
+      });
+      providerQueries = response.queries;
+    } catch (cause) {
+      providerQueries = queries.map(query => ({ query, error: toToolError(cause) }));
+    }
 
-    if (items && input.enableSimilaritySearch !== false) {
-      const enhancedItems = [...items];
-      for (let index = 0; index < Math.min(items.length, 3); index++) {
-        const item = items[index];
-        const link = item.link;
-        if (typeof link !== 'string') continue;
-        let normalizedUrl: string;
-        try {
-          normalizedUrl = normalizeUrl(link);
-        } catch {
+    // Keep the caller's order even if a provider returns only its successful queries.
+    const remaining = [...providerQueries];
+    const ordered = queries.map(query => {
+      const index = remaining.findIndex(entry => entry.query === query);
+      if (index >= 0) return remaining.splice(index, 1)[0];
+      return { query, error: toToolError(undefined) };
+    });
+
+    const enhancedResults: SearchResultWithSimilarityType[] = [];
+    for (const entry of ordered) {
+      checkDeadline();
+      if (entry.error || !entry.result) {
+        enhancedResults.push({
+          query: entry.query,
+          error: minimalError(entry.error ?? toToolError(undefined), input.minimal),
+        });
+        continue;
+      }
+
+      const result: Record<string, unknown> = { ...entry.result };
+      const items = Array.isArray(entry.result.items)
+        ? entry.result.items.map(item => {
+            const { metadata: _metadata, ...providerItem } = item;
+            return providerItem;
+          })
+        : undefined;
+
+      if (items && input.enableSimilaritySearch !== false) {
+        const enhancedItems = [...items];
+        for (let index = 0; index < Math.min(items.length, 3); index++) {
+          const item = items[index];
+          const link = item.link;
+          if (typeof link !== 'string') continue;
+          let normalizedUrl: string;
+          try {
+            normalizedUrl = normalizeUrl(link);
+          } catch {
+            enhancedItems[index] = {
+              ...item,
+              error: minimalError(toToolError(inputUrlError(link)), input.minimal),
+            };
+            continue;
+          }
+          await context?.sendProgress(20 + Math.round((index / 3) * 70), 100, 'page_fetch');
+          const page = await fetchAndSearchUrl(
+            normalizedUrl,
+            entry.query,
+            childLogger,
+            input.includeMetadata && !input.minimal
+          );
+          if (page.error) {
+            enhancedItems[index] = { ...item, error: minimalError(page.error, input.minimal) };
+            continue;
+          }
+          const consolidatedChunks = page.chunks.map(chunk => ({
+            id: chunk.id,
+            text: chunk.text,
+            score: chunk.score,
+            section_path: chunk.sectionPath?.join('|'),
+          }));
           enhancedItems[index] = {
             ...item,
-            error: minimalError(toToolError(inputUrlError(link)), input.minimal),
+            ...(input.includeMetadata && !input.minimal && { metadata: page.metadata ?? null }),
+            ...(page.chunks.length > 0 && {
+              inPageMatchingReferences: InPageMatchingReferencesMapper.mapChunksToInPageMatching(
+                consolidatedChunks,
+                page.lastCrawled
+              ),
+            }),
           };
-          continue;
         }
-        await context?.sendProgress(
-          20 + Math.round((index / 3) * 70),
-          100,
-          `Crawling page ${index + 1}...`
-        );
-        const page = await fetchAndSearchUrl(
-          normalizedUrl,
-          entry.query,
-          childLogger,
-          input.includeMetadata && !input.minimal
-        );
-        if (page.error) {
-          enhancedItems[index] = { ...item, error: minimalError(page.error, input.minimal) };
-          continue;
-        }
-        const consolidatedChunks = page.chunks.map(chunk => ({
-          id: chunk.id,
-          text: chunk.text,
-          score: chunk.score,
-          section_path: chunk.sectionPath?.join('|'),
-        }));
-        enhancedItems[index] = {
-          ...item,
-          ...(input.includeMetadata && !input.minimal && { metadata: page.metadata ?? null }),
-          ...(page.chunks.length > 0 && {
-            inPageMatchingReferences: InPageMatchingReferencesMapper.mapChunksToInPageMatching(
-              consolidatedChunks,
-              page.lastCrawled
-            ),
-          }),
-        };
+        result.items = enhancedItems;
+      } else if (items) {
+        result.items = items;
       }
-      result.items = enhancedItems;
-    } else if (items) {
-      result.items = items;
+      enhancedResults.push({
+        query: entry.query,
+        result: (input.minimal ? minimizeProviderResult(result) : result) as SearchProviderResult,
+      });
     }
-    enhancedResults.push({
-      query: entry.query,
-      result: (input.minimal ? minimizeProviderResult(result) : result) as SearchProviderResult,
-    });
-  }
 
-  await context?.sendProgress(100, 100, 'All searches completed');
-  if (enhancedResults.length > 0 && enhancedResults.every(entry => entry.error)) {
-    return toolErrorResult(undefined, { code: 'all_queries_failed' }, enhancedResults);
-  }
-  const payload: SearchOutputType = { queries: enhancedResults };
-  return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
+    await context?.sendProgress(100, 100, 'completed');
+    if (enhancedResults.length > 0 && enhancedResults.every(entry => entry.error)) {
+      return toolErrorResult(undefined, { code: 'all_queries_failed' }, enhancedResults);
+    }
+    const payload: SearchOutputType = { queries: enhancedResults };
+    return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }] };
+  }).catch(cause => toolErrorResult(cause));
 }

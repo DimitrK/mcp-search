@@ -45,6 +45,7 @@ import {
  * ```
  */
 export class SimilaritySearchManager {
+  queryFailed = false;
   private embeddingService: EmbeddingIntegrationService;
   private logger: pino.Logger;
 
@@ -112,7 +113,6 @@ export class SimilaritySearchManager {
   ): Promise<void> {
     const childLogger = this.logger.child({
       correlationId: options.correlationId,
-      url,
       chunkCount: chunks.length,
     });
 
@@ -147,8 +147,6 @@ export class SimilaritySearchManager {
     const env = getEnvironment();
     const childLogger = this.logger.child({
       correlationId: options.correlationId,
-      url,
-      query,
       maxResults,
     });
 
@@ -188,7 +186,7 @@ export class SimilaritySearchManager {
         section_path: result.section_path,
       }));
     } catch (error) {
-      // Classify error for better handling upstream
+      this.queryFailed = true;
       const classifiedError = this.classifyError(error, url);
 
       childLogger.warn(
@@ -226,10 +224,9 @@ export class SimilaritySearchManager {
     options: SimilaritySearchOptions & { concurrency?: number } = {}
   ): Promise<Map<string, ConsolidatedChunk[]>> {
     const env = getEnvironment();
-    const concurrency = options.concurrency || env.CONCURRENCY;
+    const concurrency = Math.min(options.concurrency || env.CONCURRENCY, env.CONCURRENCY);
     const childLogger = this.logger.child({
       correlationId: options.correlationId,
-      url,
       queryCount: queries.length,
       concurrency,
     });
@@ -257,7 +254,7 @@ export class SimilaritySearchManager {
           if (result.status === 'fulfilled') {
             results.set(query, result.value);
           } else {
-            childLogger.warn({ error: result.reason, query }, 'Query search failed in batch');
+            childLogger.warn({ reason: 'query_failed' }, 'Query search failed in batch');
             results.set(query, []); // Empty results for failed queries
           }
         });

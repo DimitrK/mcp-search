@@ -1,3 +1,4 @@
+import '../../fixtures/publicDeployment';
 import { semanticChunker } from '../../../src/core/content/chunker';
 import { handleReadFromPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';

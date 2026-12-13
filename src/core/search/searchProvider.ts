@@ -1,4 +1,4 @@
-import { withCall, scope, delay } from '../security/budget';
+import { withCall, withRequest, scope, delay } from '../security/budget';
 import type pino from 'pino';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
 import { withTiming } from '../../utils/logger';
@@ -123,7 +123,7 @@ export abstract class BatchedSearchProvider implements SearchProvider {
     options?: SearchProviderOptions
   ): Promise<SearchQueryResult> {
     await this.acquireRateLimit();
-    return this.searchSingle(query, options);
+    return withRequest(() => this.searchSingle(query, options));
   }
 
   private async acquireRateLimit(): Promise<void> {

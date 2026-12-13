@@ -1,3 +1,6 @@
+import { admitRecord, eligibleRecord, hasDecision, flows } from '../security/policy';
+import { withPage, checkDeadline } from '../security/budget';
+import { ControlError } from '../errors';
 import { fetchUrl } from './httpContentFetcher';
 import { sha256Hex } from '../../utils/contentHash';
 import { normalizeUrl } from '../../utils/urlValidator';
@@ -17,63 +20,73 @@ export async function fetchAndPersistDocument(
   inputUrl: string,
   correlationId?: string
 ): Promise<PersistResult> {
-  const url = normalizeUrl(inputUrl);
-  const cid = correlationId ?? generateCorrelationId();
-  const existing = await getDocument(url, { correlationId: cid });
+  return withPage(async () => {
+    const url = normalizeUrl(inputUrl);
+    const cid = correlationId ?? generateCorrelationId();
+    const key = 'http:' + url;
+    const stored = hasDecision(key) ? await getDocument(url, { correlationId: cid }) : null;
+    const existing = eligibleRecord(key, stored?.content_hash) ? stored : null;
 
-  const res = await fetchUrl(url, {
-    etag: existing?.etag,
-    lastModified: existing?.last_modified,
-  });
+    const res = await fetchUrl(url, {
+      etag: existing?.etag,
+      lastModified: existing?.last_modified,
+    });
 
-  const nowIso = new Date().toISOString();
+    const nowIso = new Date().toISOString();
 
-  if (res.notModified) {
-    await upsertDocument(
-      {
+    checkDeadline();
+    if (res.notModified) {
+      if (!existing || !eligibleRecord(key, existing.content_hash))
+        throw new ControlError('disclosure_denied');
+      await upsertDocument(
+        {
+          url,
+          title: existing?.title,
+          etag: existing?.etag,
+          last_modified: existing?.last_modified,
+          last_crawled: nowIso,
+          content_hash: existing?.content_hash,
+          metadata: existing?.metadata ?? null,
+        },
+        { correlationId: cid }
+      );
+      return {
         url,
-        title: existing?.title,
+        statusCode: res.statusCode,
+        notModified: true,
         etag: existing?.etag,
-        last_modified: existing?.last_modified,
-        last_crawled: nowIso,
-        content_hash: existing?.content_hash,
-        metadata: existing?.metadata ?? null,
-      },
-      { correlationId: cid }
-    );
+        lastModified: existing?.last_modified ?? undefined,
+        contentHash: existing?.content_hash ?? undefined,
+      };
+    }
+
+    const bodyText = res.bodyText;
+    const contentHash = sha256Hex(bodyText);
+
+    if (flows().retain) {
+      await upsertDocument(
+        {
+          url,
+          title: existing?.title,
+          etag: res.etag ?? existing?.etag,
+          last_modified: res.lastModified ?? existing?.last_modified,
+          last_crawled: nowIso,
+          content_hash: contentHash,
+          metadata: null,
+        },
+        { correlationId: cid }
+      );
+      admitRecord(key, contentHash);
+    }
+
     return {
       url,
       statusCode: res.statusCode,
-      notModified: true,
-      etag: existing?.etag,
-      lastModified: existing?.last_modified ?? undefined,
-      contentHash: existing?.content_hash ?? undefined,
+      notModified: false,
+      etag: res.etag,
+      lastModified: res.lastModified,
+      bodyText,
+      contentHash,
     };
-  }
-
-  const bodyText = res.bodyText;
-  const contentHash = sha256Hex(bodyText);
-
-  await upsertDocument(
-    {
-      url,
-      title: existing?.title,
-      etag: res.etag ?? existing?.etag,
-      last_modified: res.lastModified ?? existing?.last_modified,
-      last_crawled: nowIso,
-      content_hash: contentHash,
-      metadata: null,
-    },
-    { correlationId: cid }
-  );
-
-  return {
-    url,
-    statusCode: res.statusCode,
-    notModified: false,
-    etag: res.etag,
-    lastModified: res.lastModified,
-    bodyText,
-    contentHash,
-  };
+  });
 }

@@ -26,9 +26,18 @@ export function flows(env = getEnvironment()) {
   };
 }
 
+export function requireRetention() {
+  checkDeadline();
+  if (!flows().retain) throw new ControlError('disclosure_denied');
+}
+
 // No durable evidence of eligibility yet. Only this deployment's successful replacements
 // can be revalidated. Eviction or restart forces fresh acquisition, including on upgrade.
 const decisions = new WeakMap<Environment, Map<string, string>>();
+export function hasDecision(key: string) {
+  checkDeadline();
+  return flows().retain && decisions.get(getEnvironment())?.has(key);
+}
 export function eligibleRecord(key: string, identity?: string | null) {
   checkDeadline();
   return flows().retain && !!identity && decisions.get(getEnvironment())?.get(key) === identity;
@@ -203,7 +212,7 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
       if (!parsed.success) deny();
       budget.queries(parsed.data.query);
     }
-    body = request.body;
+    body = JSON.stringify(data);
     headers.Authorization =
       'Bearer ' + (op === 'embedding' ? env.EMBEDDING_SERVER_API_KEY : env.SEARCH_ENGINE_API_KEY);
     headers['Content-Type'] = 'application/json';

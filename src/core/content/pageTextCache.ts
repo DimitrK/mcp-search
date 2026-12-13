@@ -1,3 +1,6 @@
+import { getEnvironment } from '../../config/environment';
+import { flows } from '../security/policy';
+import { checkDeadline } from '../security/budget';
 import type { ExtractionResult } from './types/extraction';
 import type { HeadingInfo } from './extractors/markdownConverter';
 import type { PageMetadata } from './metadata';
@@ -13,11 +16,23 @@ export interface PageText {
 }
 
 const pages = new Map<string, PageText>();
+let deployment: ReturnType<typeof getEnvironment> | undefined;
+function permitted() {
+  checkDeadline();
+  const env = getEnvironment();
+  if (deployment !== env) {
+    pages.clear();
+    cachedChars = 0;
+    deployment = env;
+  }
+  return flows(env).retain;
+}
 const maxPages = 64;
 const maxChars = 16 * 1024 * 1024;
 let cachedChars = 0;
 
 export function getPageText(url: string): PageText | undefined {
+  if (!permitted()) return;
   const page = pages.get(url);
   if (page) {
     pages.delete(url);
@@ -38,6 +53,7 @@ export function rememberPageText(
     raw: extraction.extractionMethod === 'raw',
     note: extraction.note,
   };
+  if (!permitted()) return page;
   cachedChars -= pages.get(url)?.text.length ?? 0;
   pages.delete(url);
   if (page.text.length > maxChars) return page;

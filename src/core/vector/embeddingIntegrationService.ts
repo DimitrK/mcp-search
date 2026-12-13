@@ -1,8 +1,16 @@
+import { flows } from '../security/policy';
+import { checkDeadline } from '../security/budget';
+import { ControlError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
 import { replaceChunksForUrl, similaritySearch, type DocumentRow } from './store';
 import type { ContentChunk } from '../content/chunker';
 import type { SimilarChunkRow } from './store/chunks';
 import { createChildLogger, withTiming, generateCorrelationId } from '../../utils/logger';
+
+function requireIndex() {
+  checkDeadline();
+  if (!flows().embed || !flows().retain) throw new ControlError('disclosure_denied');
+}
 
 export interface StoreWithEmbeddingsOptions {
   correlationId?: string;
@@ -30,6 +38,7 @@ export class EmbeddingIntegrationService {
     chunks: ContentChunk[],
     opts?: StoreWithEmbeddingsOptions
   ): Promise<void> {
+    requireIndex();
     if (chunks.length === 0) {
       this.log.debug({ url }, 'No chunks to process, skipping embedding generation');
       await replaceChunksForUrl(url, [], opts);
@@ -83,6 +92,7 @@ export class EmbeddingIntegrationService {
       }));
 
       try {
+        requireIndex();
         await replaceChunksForUrl(url, chunkRows, {
           ...opts,
           correlationId,
@@ -120,6 +130,7 @@ export class EmbeddingIntegrationService {
     const correlationId = opts?.correlationId || generateCorrelationId();
     const log = createChildLogger(correlationId);
 
+    requireIndex();
     return await withTiming(log, 'embedding-integration.searchSimilar', async () => {
       log.debug({ url, queryLength: queryText.length, limit }, 'Starting similarity search');
 
@@ -137,15 +148,13 @@ export class EmbeddingIntegrationService {
           'Generated query embedding'
         );
       } catch (error) {
-        log.error(
-          { error: (error as Error).message, queryText },
-          'Failed to generate query embedding'
-        );
+        log.error({ reason: 'query_embedding_failed' }, 'Failed to generate query embedding');
         throw error;
       }
 
       // Step 2: Perform similarity search in vector database
       try {
+        requireIndex();
         const results = await similaritySearch(url, queryEmbedding, limit, queryEmbedding.length);
 
         log.info(

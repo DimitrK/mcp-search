@@ -1,3 +1,4 @@
+import '../../../../fixtures/publicDeployment';
 import { describe, test, expect, jest } from '@jest/globals';
 import {
   ensureEmbeddingConfig,

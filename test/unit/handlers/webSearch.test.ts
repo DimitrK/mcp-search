@@ -15,6 +15,7 @@ jest.mock('../../../src/core/search/searchProviderFactory');
 jest.mock('../../../src/handlers/readFromPage');
 jest.mock('../../../src/config/environment', () => ({
   getEnvironment: jest.fn(() => ({
+    ...jest.requireActual<typeof import('../../../src/config/environment')>('../../../src/config/environment').getEnvironment(), ALLOW_SEARCH_DISCLOSURE:true,
     SEARCH_PROVIDER: 'google',
     SEARCH_ENGINE_API_KEY: 'test-key',
     GOOGLE_SEARCH_ENGINE_ID: 'test-engine',

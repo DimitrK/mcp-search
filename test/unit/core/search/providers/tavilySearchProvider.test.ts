@@ -190,7 +190,7 @@ describe('web.search with a Tavily HTTP response', () => {
   const logger = pino({ level: 'silent' });
 
   beforeEach(() => {
-    jest.replaceProperty(process.env, 'SEARCH_PROVIDER', 'tavily');
+    jest.replaceProperty(process, 'env', {...process.env, SEARCH_PROVIDER:'tavily', ALLOW_SEARCH_DISCLOSURE:'true'});
     clearEnvironmentCache();
   });
 

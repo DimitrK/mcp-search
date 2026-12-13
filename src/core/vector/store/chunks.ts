@@ -1,3 +1,4 @@
+import { requireRetention } from '../../security/policy';
 import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
@@ -25,6 +26,7 @@ export async function upsertChunks(
   chunks: ChunkRow[],
   opts?: { correlationId?: string }
 ): Promise<void> {
+  requireRetention();
   if (chunks.length === 0) return;
 
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
@@ -43,6 +45,7 @@ export async function replaceChunksForUrl(
     document?: Omit<DocumentRow, 'url' | 'last_crawled'>;
   }
 ): Promise<void> {
+  requireRetention();
   const rows = new Map<string, ChunkRow>();
   for (const chunk of chunks) {
     // Repeated text in the same section has the same ID. Keep its first position.
@@ -77,6 +80,7 @@ async function writeChunkBatches(
   chunks: ChunkRow[],
   ordered: boolean
 ): Promise<void> {
+  requireRetention();
   const batchSize = 100;
   const insert = ordered ? 'INSERT' : 'INSERT OR REPLACE';
   const columns = `id, url, section_path, text, tokens, embedding${ordered ? ', created_at' : ''}`;
@@ -113,6 +117,7 @@ export async function similaritySearch(
   limit: number,
   dimension = 1536
 ): Promise<SimilarChunkRow[]> {
+  requireRetention();
   const pool = await getPool();
   return await pool.withConnection(async conn => {
     // Embed array as literal to avoid DuckDB parameter issues with arrays
@@ -140,6 +145,7 @@ export async function getAllChunksByUrl(
   url: string,
   opts?: { correlationId?: string }
 ): Promise<Omit<SimilarChunkRow, 'score'>[]> {
+  requireRetention();
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
 

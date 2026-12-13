@@ -1,3 +1,4 @@
+import { requireRetention } from '../../security/policy';
 import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
@@ -29,6 +30,7 @@ export async function upsertDocument(
   doc: DocumentRow,
   opts?: { correlationId?: string }
 ): Promise<void> {
+  requireRetention();
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
   await withTiming(log ?? (console as unknown as pino.Logger), 'db.upsertDocument', async () =>
@@ -37,6 +39,7 @@ export async function upsertDocument(
 }
 
 export async function writeDocument(conn: DuckDbConnectionLike, doc: DocumentRow): Promise<void> {
+  requireRetention();
   await promisifyRunParams(
     conn,
     `INSERT OR REPLACE INTO documents(url, title, etag, last_modified, last_crawled, content_hash, metadata)
@@ -56,6 +59,7 @@ export async function getDocument(
   url: string,
   opts?: { correlationId?: string }
 ): Promise<DocumentRow | null> {
+  requireRetention();
   const pool = await getPool(opts);
   return await pool.withConnection(async conn => {
     const rows = await promisifyAll<unknown>(

@@ -60,6 +60,7 @@ describe('SimilaritySearchManager', () => {
     // Mock getEnvironment
     const mockGetEnvironment = jest.mocked(getEnvironment);
     mockGetEnvironment.mockReturnValue({
+      ...jest.requireActual<typeof import('../../../../src/config/environment')>('../../../../src/config/environment').getEnvironment(),
       EMBEDDING_SERVER_URL: 'https://test.embedding.server',
       EMBEDDING_SERVER_API_KEY: 'test-embedding-api-key',
       EMBEDDING_MODEL_NAME: 'text-embedding-ada-002',

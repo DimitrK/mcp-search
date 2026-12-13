@@ -1,3 +1,4 @@
+import '../../../../fixtures/publicDeployment';
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import { upsertChunks, type ChunkRow } from '../../../../../src/core/vector/store/chunks';
 import { promisifyRunParams } from '../../../../../src/core/vector/store/connection';
