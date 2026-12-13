@@ -64,3 +64,48 @@ The three-query submission group includes cases where zero or one embedding inpu
 | text1837 | 12 | 20261213 | 15, 35, 55, 75, 95, 115, 135, 155, 175, 195, 215, 255 |
 
 889 of 2,048 cases failed.
+
+## Round 10 results
+
+The generator uses a 32-bit linear congruential generator with seeds `56, 59, 60, 61, 62, 543, 6001, 20261213`. Each seed has 256 cases. The fixture runs the provider limiter, search handler, page handler and transient ranking under a virtual clock. It substitutes transport and a fixed-size extraction. The clock drives immediate, 2,700 ms and page-deadline (3,000 ms) crawl timeouts. Each case uses two to four queries and concurrency one or two. Zero capacity comes from prior charges, preserving the positive operator limits. Prior searches set the starting rate window.
+
+The comparison uses query identity, outcome or error, provider item, score, warnings and per-query usage counters. The embedding flip compares only unchanged siblings. Reversing the inputs preserves each query's provider response time. Reversing latency keeps input order fixed.
+
+| Baseline discrepancy | Failed cases at `6dd506a` | Failed after fixes |
+| --- | ---: | ---: |
+| Positional submission remainder | 328 | 0 |
+| Positional embedding-input remainder | 96 | 0 |
+| Provider rate wait | 96 | 0 |
+| Accepted response lost on timeout | 69 | 0 |
+| Shared pages | 104 | 0 |
+| Shared chunks | 104 | 0 |
+| Shared text at 1,837 bytes | 92 | 0 |
+| Total | 889 | 0 |
+
+## Mutation checks
+
+Each row changes one control during Jest transformation. The named checks ran against the affected module in isolation. All 19 mutations produced assertion failures. Test locations refer to `retrievalContract.test.ts` for #56 and `settlement.test.ts` for the other findings.
+
+| Control and source | Mutation | Failing test and line |
+| --- | --- | --- |
+| #56 `validateVector.ts:17` | Square the original values without scaling | Transient minimum DOUBLE, 605 |
+| #56 `store/chunks.ts:150` | Insert raw FLOAT components | Fresh FLOAT subnormal, 605 |
+| #56 `store/chunks.ts:178` | Pass the raw query to DuckDB | 304 maximum DOUBLE, 605 |
+| #56 `readFromPage.ts:175` | Keep raw transient documents | Transient maximum DOUBLE, 605 |
+| #56 `readFromPage.ts:184` | Keep the raw transient query | Transient oblique cosine, 630 |
+| #56 `validateVector.ts:27` | Return the unbounded quotient | Transient roundoff, 605, and threshold of one, 622 |
+| #56 `store/meta.ts:61` | Rebuild on width change alone | Same-width legacy index, 639 |
+| Allocation `budget.ts:452` | Assign remainders by input position | Odd query remainder, 285 |
+| Allocation `budget.ts:458` | Expose all remaining submissions | Odd query remainder, 285 |
+| Allocation `budget.ts:459` | Expose all remaining embedding inputs | Odd input remainder, 285 |
+| #59 `budget.ts:409` | Ignore the starting window | One remaining rate point, 300 |
+| #59 `budget.ts:470` | Acquire the point inside the timed query | Fast and slow siblings, 158 |
+| #59 `searchProvider.ts:145` | Skip limiter consumption | Fast and slow siblings, 158 |
+| #60 `webSearch.ts:220` | Discard the accepted entry on rejection | Later crawl timeout, 167 |
+| #60 `webSearch.ts:181` | Omit warning accumulation | Later crawl timeout, 167 |
+| #60 `budget.ts:403` | Give the entire call deadline to child work | Last crawl at the call boundary, 309 |
+| #61 `budget.ts:460` | Expose the page pool | One page token, 179 |
+| #61 `budget.ts:461` | Expose the chunk pool | One chunk token, 179 |
+| #62 `budget.ts:462` | Expose the text pool | Embedding success at 1,837 bytes, 193 |
+
+In `cc388f6`, provider results were available before enrichment began. In `6dd506a`, the provider response, item updates and warning set became local to a single timed callback. Rejecting that callback replaced the query with an error. The handler now records each accepted result by input occurrence before crawling. It commits page results and warnings as each crawl completes and places errors on unfinished items.
