@@ -1,5 +1,5 @@
 import { withCall, scope, checkDeadline, settleQueryBatch } from '../core/security/budget';
-import { flows } from '../core/security/policy';
+import { flows, snapshotAdmissions } from '../core/security/policy';
 import type pino from 'pino';
 import {
   SearchInput,
@@ -39,11 +39,15 @@ async function fetchAndSearchUrl(
   url: string,
   query: string,
   logger: pino.Logger,
-  includeMetadata: boolean
+  includeMetadata: boolean,
+  atStart?: (key: string) => boolean
 ): Promise<PageSearch> {
   try {
     const response = await handleReadFromPage(
-      { url, query, maxResults: 30, includeMetadata },
+      {
+        url, query, maxResults: 30, includeMetadata,
+        ...(atStart && !atStart('index:' + url) && { forceRefresh: true }),
+      },
       logger
     );
     // A read error is a normal MCP result, so check it before interpreting page data.
@@ -125,6 +129,8 @@ export async function handleWebSearch(
         next: number;
       }
     >();
+    const serial = flows().retain && input.enableSimilaritySearch !== false;
+    const atStart = serial && queries.length > 1 ? snapshotAdmissions() : undefined;
     const searchQuery = async (query: string, position: number) => {
       const response = await provider.search(query, {
         resultsPerQuery: input.resultsPerQuery,
@@ -173,7 +179,8 @@ export async function handleWebSearch(
             normalizedUrl,
             entry.query,
             childLogger,
-            input.includeMetadata && !input.minimal
+            input.includeMetadata && !input.minimal,
+            atStart
           );
           checkDeadline();
           if (page.error) {
@@ -208,7 +215,6 @@ export async function handleWebSearch(
 
     // Retained pages serialize by URL. Start each query's clock after the
     // preceding read releases its lock, even if both providers return one URL.
-    const serial = flows().retain && input.enableSimilaritySearch !== false;
     const settled = await settleQueryBatch(
       queries,
       searchQuery,

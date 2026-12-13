@@ -39,6 +39,15 @@ interface Admission {
   dimension?: number;
 }
 const decisions = new WeakMap<Environment, Map<string, Admission>>();
+// Freeze membership, never authorization. Eviction, replacement (even at
+// the same hash) and deployment changes still revoke the original record.
+export function snapshotAdmissions() {
+  const atStart = new WeakSet(decisions.get(getEnvironment())?.values() ?? []);
+  return (key: string) => {
+    const current = decisions.get(getEnvironment())?.get(key);
+    return !!current && atStart.has(current);
+  };
+}
 export function admittedIndexDimension(url: string) {
   requireRetention();
   return decisions.get(getEnvironment())?.get('index:' + url)?.dimension;
