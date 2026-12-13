@@ -12,6 +12,7 @@ const workerDirectory = dirname(fileURLToPath(import.meta.url));
 const CLOSE_GRACE_MS = 500;
 
 let worker: Worker | ChildProcess | null;
+const startupCancellation = new WeakMap<Worker, Int32Array>();
 let isInitialized = false;
 let initPromise: Promise<boolean> | null = null;
 let stoppingWorker: Promise<void> | undefined;
@@ -145,12 +146,14 @@ function getWorker() {
       allowRestart = restart;
     });
   } else {
+    const cancelled = new Int32Array(new SharedArrayBuffer(4));
     const wt = new Worker(workerPath, {
-      workerData: { dbPath },
+      workerData: { dbPath, cancelled },
       env: { ...process.env },
       stdout: true,
       stderr: true,
     });
+    startupCancellation.set(wt, cancelled);
     wt.stdout?.resume();
     wt.stderr?.resume();
     worker = wt;
@@ -187,7 +190,8 @@ async function ensureInitialized() {
   if (initPromise) return initPromise;
 
   initPromise = new Promise<boolean>((resolve, reject) => {
-    const w = getWorker() as unknown as MinimalMessenger;
+    const session = getWorker();
+    const w = session as unknown as MinimalMessenger;
 
     // Worker initialization can legitimately take time due to:
     // - DuckDB database file creation/opening
@@ -203,7 +207,16 @@ async function ensureInitialized() {
       );
     }, WORKER_INIT_TIMEOUT_MS);
 
+    const interrupted = () => {
+      clearTimeout(timeout);
+      w.off?.('message', onInit);
+      reject(new Error('database_interrupted'));
+    };
+    session.once('exit', interrupted);
     const onInit = (msg: { type: string; error?: string }) => {
+      if (worker !== session) return interrupted();
+      if (msg.type === 'init-success' || msg.type === 'init-error')
+        session.off('exit', interrupted);
       if (msg.type === 'init-success') {
         isInitialized = true;
         clearTimeout(timeout);
@@ -344,6 +357,15 @@ function withShutdownDeadline(
 
 function retireWorker(session: Worker | ChildProcess): Promise<void> {
   return stopWorker(session, true);
+}
+
+// The exclusive pool lease owns startup before connectToWorker can return a session.
+export async function retireOpeningWorker() {
+  if (worker instanceof Worker) {
+    const cancelled = startupCancellation.get(worker);
+    if (cancelled) Atomics.store(cancelled, 0, 1);
+  }
+  if (worker) await retireWorker(worker);
 }
 
 export async function closeDb(): Promise<void> {

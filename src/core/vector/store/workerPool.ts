@@ -4,6 +4,7 @@ import {
   dbRun as defaultDbRun,
   closeDb as defaultCloseDb,
   connectToWorker,
+  retireOpeningWorker,
 } from './worker/db-client';
 import { logger, createChildLogger } from '../../../utils/logger';
 
@@ -16,11 +17,13 @@ interface WorkerConnShape {
 
 type Callback = (err: Error | null, result?: unknown) => void;
 
+class StatementTimeout extends Error {}
+
 function withTimeout<T>(p: Promise<T>, timeoutMs: number, log: typeof logger = logger): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       log.warn({ reason: 'worker_timeout' });
-      reject(new Error('Worker operation timeout'));
+      reject(new StatementTimeout('Worker operation timeout'));
     }, timeoutMs);
     timer.unref();
     p.then(v => {
@@ -44,10 +47,17 @@ type QueryOps = Pick<DbOps, 'dbRun' | 'dbAll'>;
 function makeFakeConnection(
   ops: QueryOps,
   log: typeof logger,
-  timeoutMs?: number
+  timeoutMs?: number,
+  retireOnTimeout?: () => Promise<void>
 ): WorkerConnShape {
   const wait = <T>(operation: Promise<T>): Promise<T> =>
-    timeoutMs === undefined ? operation : withTimeout(operation, timeoutMs, log);
+    timeoutMs === undefined
+      ? operation
+      : withTimeout(operation, timeoutMs, log).catch(async error => {
+          // Transactions have their own acknowledged rollback / retirement path.
+          if (error instanceof StatementTimeout) await retireOnTimeout?.();
+          throw error;
+        });
   return {
     run(sql: string, ...args: unknown[]): void {
       checkDeadline();
@@ -101,7 +111,7 @@ export class WorkerDuckDbPool {
     this.log.info({ acquireTimeoutMs: this.acquireTimeoutMs }, 'WorkerDuckDbPool created');
   }
 
-  private async acquireSession(): ReturnType<typeof connectToWorker> {
+  private async acquireSession() {
     if (this.isClosed) throw new Error('Pool is closing');
     this.log.debug('WorkerDuckDbPool acquire');
     const available = this.connectionAvailable;
@@ -115,21 +125,43 @@ export class WorkerDuckDbPool {
       release();
       throw new Error('Pool is closing');
     }
-    this.activeLease = { released, release };
+    let session: Awaited<ReturnType<typeof connectToWorker>> | undefined;
+    let retired: Promise<void> | undefined;
+    const retire = () => (retired ??= session ? session.retire() : retireOpeningWorker());
+    let cancel!: () => void;
+    const cancelled = new Promise<void>(resolve => {
+      cancel = resolve;
+    });
     try {
       checkDeadline();
-      // Initialization has its own budget. Start statement timers only on a ready session.
-      const session = await this.connectToSession();
+      // Own cancellation before starting the worker, but never while queued
+      // behind a different caller's session.
+      const detach = onCancel(() => {
+        cancel();
+        return retire();
+      });
+      this.activeLease = {
+        released,
+        release: () => {
+          detach();
+          release();
+        },
+      };
+      session = await this.connectToSession();
+      checkDeadline();
       if (this.isClosed) throw new Error('Pool is closing');
-      return session;
+      return { ...session, retire, cancelled };
     } catch (error) {
-      this.release();
+      await retired?.catch(() => {});
+      if (this.activeLease) this.release();
+      else release();
       throw error;
     }
   }
 
   async acquire(): Promise<WorkerConnShape> {
-    return makeFakeConnection(await this.acquireSession(), this.log, this.acquireTimeoutMs);
+    const ops = await this.acquireSession();
+    return makeFakeConnection(ops, this.log, this.acquireTimeoutMs, ops.retire);
   }
 
   release(_conn?: WorkerConnShape): void {
@@ -143,20 +175,12 @@ export class WorkerDuckDbPool {
   ): Promise<T> {
     checkDeadline();
     const ops = await this.acquireSession();
-    let rejectCancelled!: (error: Error) => void;
-    const cancelled = new Promise<never>((_, reject) => {
-      rejectCancelled = reject;
-    });
-    let retired: Promise<void> | undefined;
-    const detach = onCancel(() => {
-      retired = ops.retire();
-      rejectCancelled(new Error('database_interrupted'));
-      return retired;
-    });
     try {
       // Install the race before invoking a callback that may abort synchronously.
       return await Promise.race([
-        cancelled,
+        ops.cancelled.then((): never => {
+          throw new Error('database_interrupted');
+        }),
         Promise.resolve().then(() => {
           checkDeadline();
           return work(ops);
@@ -167,18 +191,18 @@ export class WorkerDuckDbPool {
       try {
         checkDeadline();
       } catch {
-        retired ??= ops.retire();
+        await ops.retire().catch(() => {});
       }
       throw error;
     } finally {
-      detach();
-      await retired?.catch(() => {});
       this.release();
     }
   }
 
   async withConnection<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {
-    return this.withSession(ops => fn(makeFakeConnection(ops, this.log, this.acquireTimeoutMs)));
+    return this.withSession(ops =>
+      fn(makeFakeConnection(ops, this.log, this.acquireTimeoutMs, ops.retire))
+    );
   }
 
   async runInTransaction<T>(fn: (conn: WorkerConnShape) => Promise<T>): Promise<T> {

@@ -1,6 +1,5 @@
 /* global process */
 import { parentPort as threadParentPort, workerData, isMainThread } from 'worker_threads';
-import { DuckDBInstance } from '@duckdb/node-api';
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { setInterval, clearInterval } from 'node:timers';
@@ -36,12 +35,17 @@ if (!parentPort && typeof process.send !== 'function') {
 }
 
 const dbPath = (workerData && workerData.dbPath) || process.env.DB_PATH;
-mkdirSync(dirname(dbPath), { recursive: true });
+const cancelled = () => workerData?.cancelled && Atomics.load(workerData.cancelled, 0);
 
 let instance;
 let conn;
 const initialization = (async () => {
   try {
+    // A retirement message can be queued before this thread starts listening.
+    if (cancelled()) return;
+    const { DuckDBInstance } = await import('@duckdb/node-api');
+    if (cancelled()) return;
+    mkdirSync(dirname(dbPath), { recursive: true });
     instance = await DuckDBInstance.create(dbPath, {
       allow_unsigned_extensions: 'true',
     });

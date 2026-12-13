@@ -10,7 +10,12 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { clearEnvironmentCache, getEnvironment } from '../../src/config/environment';
+import { existsSync } from 'node:fs';
+import {
+  clearEnvironmentCache,
+  getEnvironment,
+  getDatabasePath,
+} from '../../src/config/environment';
 import { createLogger, generateCorrelationId } from '../../src/utils/logger';
 import {
   providers,
@@ -2279,4 +2284,111 @@ test('probe cannot publish browser capability when close rejects', async () => {
   jest.spyOn(b, 'close').mockRejectedValue(new Error('secretMarker'));
   await probeBrowser();
   expect(capabilityState().capabilities.browserExtraction).toBe(false);
+});
+
+test('rejected sibling waits for a newly starting database worker to exit', async () =>
+  withStore(async settings => {
+    configure({
+      ...settings,
+      VECTOR_DB_MODE: 'thread',
+      VECTOR_DB_WORKER_PATH: join(process.cwd(), 'src/core/vector/store/worker/db-worker.js'),
+    });
+    const pool = new WorkerDuckDbPool(1000);
+    const listeners = jest.spyOn(Worker.prototype, 'on');
+    const read = jest.fn(async () => 1);
+    try {
+      await expect(
+        withCall(() =>
+          Promise.all([pool.withConnection(read), Promise.reject(new Error('sibling'))])
+        )
+      ).rejects.toThrow('sibling');
+      const threads = new Set(
+        listeners.mock.contexts.filter((_, i) => listeners.mock.calls[i][0] === 'message')
+      );
+      expect([...threads].map(w => w.threadId)).toEqual([-1]);
+      expect(existsSync(getDatabasePath())).toBe(false);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      await pool.close();
+    }
+  }));
+
+test('inline cancellation rolls back before return without waiting for the callback', async () => {
+  const events: string[] = [];
+  const pool = new DuckDbPool(
+    {
+      connect: cb =>
+        cb(null, {
+          run: (sql, done) => {
+            events.push(sql);
+            done(null);
+          },
+          all: jest.fn(),
+          close: jest.fn(),
+        }),
+    },
+    { max: 2 }
+  );
+  let resume!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => {
+    entered = resolve;
+  });
+  const block = new Promise<void>(resolve => {
+    resume = resolve;
+  });
+  try {
+    await expect(
+      withCall(() =>
+        Promise.all([
+          pool.runInTransaction(async () => {
+            entered();
+            await block;
+          }),
+          started.then(() => {
+            throw new Error('sibling');
+          }),
+        ])
+      )
+    ).rejects.toThrow('sibling');
+    expect(events).toEqual(['BEGIN', 'ROLLBACK']);
+    expect(
+      await Promise.race([pool.runInTransaction(async () => 42), wait(300).then(() => 0)])
+    ).toBe(42);
+  } finally {
+    resume();
+    await pool.close();
+  }
+});
+
+test('timed out worker read holds the lease through retirement', async () => {
+  let finish!: () => void;
+  const closing = new Promise<void>(resolve => {
+    finish = resolve;
+  });
+  const events: string[] = [];
+  const pool = new WorkerDuckDbPool(30, {
+    dbAll: async () => new Promise(() => {}),
+    closeDb: async () => {
+      events.push('retiring');
+      await closing;
+      events.push('retired');
+    },
+  });
+  const first = expect(pool.withConnection(conn => promisifyAll(conn, 'SELECT 1'))).rejects.toThrow(
+    'Worker operation timeout'
+  );
+  const next = pool.withConnection(async () => {
+    events.push('leased');
+  });
+  try {
+    await wait(80);
+    expect(events).toEqual(['retiring']);
+    finish();
+    await Promise.all([first, next]);
+    expect(events).toEqual(['retiring', 'retired', 'leased']);
+  } finally {
+    finish();
+    await pool.close();
+  }
 });

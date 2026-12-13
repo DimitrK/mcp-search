@@ -1,4 +1,4 @@
-import { checkDeadline, currentSignal } from '../../security/budget';
+import { checkDeadline, currentSignal, onCancel } from '../../security/budget';
 import { getEnvironment } from '../../../config/environment';
 import { initDuckDb, DuckDbDatabaseLike, DuckDbConnectionLike } from './connection';
 
@@ -113,17 +113,29 @@ export class DuckDbPool {
 
   async runInTransaction<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
     // Write transactions may replace the same URL or reconfigure the shared chunks table.
-    const transaction = this.transactionTail.then(async () => {
+    const transaction: Promise<T> = this.transactionTail.then(async () => {
       const conn = await this.acquire();
       let reusable = true;
-      const signal = currentSignal();
-      const interrupt = () => conn.interrupt?.();
-      signal?.addEventListener('abort', interrupt, { once: true });
+      let cancel!: () => void;
+      const cancelled = new Promise<void>(resolve => {
+        cancel = resolve;
+      });
+      const detach = onCancel(() => {
+        conn.interrupt?.();
+        cancel();
+        // Wait for rollback and lease release, never for a detached callback.
+        return transaction.catch(() => {});
+      });
       try {
         checkDeadline();
         await this.run(conn, 'BEGIN');
         checkDeadline();
-        const result = await fn(conn);
+        const result = await Promise.race([
+          fn(conn),
+          cancelled.then((): never => {
+            throw new Error('database_interrupted');
+          }),
+        ]);
         checkDeadline();
         await this.run(conn, 'COMMIT');
         return result;
@@ -135,7 +147,7 @@ export class DuckDbPool {
         }
         throw error;
       } finally {
-        signal?.removeEventListener('abort', interrupt);
+        detach();
         if (reusable) this.release(conn);
         else this.discardConnection(conn);
       }
