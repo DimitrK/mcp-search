@@ -1164,6 +1164,67 @@ describe('I1b ordering and capacity', () => {
   });
 });
 
+describe('physical provider copies', () => {
+  const offer = (id: string, score = 0.99) => link('A', 24, [ref(id, score)], 0.995);
+
+  test('#53 a higher-scored reference keeps its own title and snippet', async () => {
+    const pair = await orders([[offer('a', 0.999), offer('b')]], {
+      sourceTokens: 13,
+      evidenceTokens: 13,
+    });
+    expect(pair.map(r => [items(r).length, evidence(r.structuredContent.payload).tokens])).toEqual([
+      [1, 8],
+      [1, 8],
+    ]);
+    for (const r of pair) {
+      expect(items(r)[0]).toMatchObject({ title: 'T', snippet: 'S' });
+      expect(winners(r)).toBe('a');
+    }
+    expect(pair[1]).toEqual(pair[0]);
+  });
+
+  test('#54 resolving a paid copy preserves its position before another source', async () => {
+    const group = [offer('b'), offer('a'), link('B', 24, [ref('c')], 0.995)];
+    const pair = await orders([group], { sourceTokens: 8, evidenceTokens: 16 });
+    expect(
+      pair.map(r =>
+        items(r)
+          .map(i => i.link[23])
+          .join('')
+      )
+    ).toEqual(['AB', 'AB']);
+    expect(pair.map(winners)).toEqual(['ac', 'ac']);
+    expect(pair[1]).toEqual(pair[0]);
+  });
+
+  test('#54 a failed four-byte opening forces a transfer after the next source opens', async () => {
+    const apple = link('A', 24, [ref('a', 0.99, '🍏')], 0.995);
+    const group = [apple, offer('b'), link('B', 24, [ref('c')], 0.995)];
+    for (const r of await orders([group], { sourceTokens: 7, evidenceTokens: 14 })) {
+      expect(items(r).map(i => i.link)).toEqual([apple.raw.link, group[2].raw.link]);
+      expect(winners(r)).toBe('bc');
+      expect(items(r).map(i => chunksOf(i)[0].text)).toEqual(['hi', 'hi']);
+    }
+  });
+
+  test.each([false, true])(
+    '#55 a single paid heading keeps its original display label, crossed titles %s',
+    async crossed => {
+      const group = ['zz', 'aa'].map(path => {
+        const entry = link('a', 24, [{ ...ref('a'), sectionPath: [path] }], 0.98);
+        entry.raw.displayLink = path === 'aa' ? 'Z' : 'A';
+        if (crossed) entry.raw.title = entry.raw.displayLink;
+        return entry;
+      });
+      const pair = await orders([group], { sourceTokens: 8, evidenceTokens: 8 }, { display: true });
+      expect(pair.map(r => items(r).map(i => [chunksOf(i)[0].sectionPath, i.displayLink]))).toEqual(
+        [[[['aa'], 'Z']], [[['aa'], 'Z']]]
+      );
+      expect(pair[1]).toEqual(pair[0]);
+    }
+  );
+});
+
 // Keep the full set deliverable so every field has an unconstrained oracle.
 // Compress the generator's long URLs and vary source sharing, scalar width,
 // provider ties and optional metadata independently of the swept pool.
@@ -1336,6 +1397,130 @@ test('seeded settlement order and maximal prefixes at every capacity', async () 
       })
     );
 }, 120000);
+
+function permutations<T>(values: T[]): T[][] {
+  if (!values.length) return [[]];
+  return values.flatMap((value, i) =>
+    permutations(values.filter((_, j) => i !== j)).map(rest => [value, ...rest])
+  );
+}
+
+function* settlementsWithCopies(seed: number) {
+  for (let i = 0; i < 64; i++) yield { ...settlement(seed, i), display: false };
+  // Cross provider and reference priority, ties with distinct headings,
+  // and a second source that can open between provider and reference.
+  for (const provider of [0.98, 0.995])
+    for (const score of [0.99, 0.999])
+      for (const display of [false, true])
+        for (const extra of [false, true])
+          for (const sourceTokens of [8, 13]) {
+            const group = [
+              link('A', 24, [ref('a', score)], provider),
+              link('A', 24, [ref(display ? 'a' : 'b')], provider),
+            ];
+            if (display) {
+              for (const [i, entry] of group.entries()) {
+                entry.refs[0].sectionPath = [i ? 'zz' : 'aa'];
+                entry.raw.displayLink = i ? 'A' : 'Z';
+              }
+            }
+            if (extra) group.push(link('B', 24, [ref('c')], provider));
+            yield { groups: [group], enrich: true, sourceTokens, resultTokens: 2000, display };
+          }
+}
+
+// Each delivered copy needs a distinct witness at the next capacity.
+function extendsDelivery(previous: Item[][], next: Item[][]) {
+  function match([item, ...rest]: Item[], available: Item[]): boolean {
+    return (
+      !item ||
+      available.some(
+        (other, i) =>
+          prefixOf([[item]], [[other]]) &&
+          match(
+            rest,
+            available.filter((_, j) => j !== i)
+          )
+      )
+    );
+  }
+  return previous.every((group, i) => match(group, next[i]));
+}
+
+test('settlement permutations preserve ownership and adjacent delivery prefixes', async () => {
+  const seed = 14056;
+  const trace = jest.spyOn(order, 'rankSearch');
+  const limits = budget.effectiveLimits;
+  const effective = jest.spyOn(budget, 'effectiveLimits');
+  const failures = new Map<string, Set<string>>();
+  let swept = 0;
+  let calls = 0;
+  try {
+    for (const [index, fixture] of [...settlementsWithCopies(seed)].entries()) {
+      const { groups, enrich, sourceTokens, resultTokens, display } = fixture;
+      const control = await searchFixture(groups, {}, { enrich, display });
+      expect(control.structuredContent.delivery.budgetTruncated).toBeFalsy();
+      const ceiling = evidence(control.structuredContent.payload).tokens;
+      const ranking = JSON.stringify(trace.mock.results.at(-1)?.value);
+      const indices = [...groups.keys()];
+      const providers = groups.length === 1 ? [indices] : [indices, [...indices].reverse()];
+      const variants = permutations(groups[0]).flatMap(first =>
+        providers.flatMap(queryOrder =>
+          (groups.length === 1 ? [false] : [false, true]).map(reverseCaller => ({
+            links: [first, ...groups.slice(1)],
+            options: { enrich, display, queryOrder, reverseCaller },
+          }))
+        )
+      );
+      const previous = new Map<(typeof variants)[number], Item[][]>();
+      const snippets = new Set<(typeof variants)[number]>();
+      for (let pool = 0; pool <= ceiling; pool++) {
+        const fail = (why: string, at = pool) => {
+          if (!failures.has(why)) failures.set(why, new Set());
+          failures.get(why)!.add(index + '/' + at);
+        };
+        let delivery: string | undefined;
+        if (!pool) effective.mockImplementation(() => ({ ...limits(), evidenceTokens: 0 }));
+        for (const variant of variants) {
+          jest.clearAllMocks();
+          const reply = await searchFixture(
+            variant.links,
+            { sourceTokens, resultTokens, evidenceTokens: pool || 1 },
+            variant.options
+          );
+          calls++;
+          if (JSON.stringify(trace.mock.results.at(-1)?.value) !== ranking) fail('rank');
+          const actual = byQuery(reply);
+          const visible = JSON.stringify([actual, reply.structuredContent.delivery]);
+          delivery ??= visible;
+          if (visible !== delivery) fail('permutation');
+          const prior = previous.get(variant);
+          if (prior && !extendsDelivery(prior, actual)) fail('prefix', pool - 1);
+          previous.set(variant, actual);
+          if (actual.flat().some(i => i.snippet)) snippets.add(variant);
+        }
+        effective.mockImplementation(limits);
+        if (pool === ceiling && snippets.size !== variants.length) fail('snippets');
+        swept++;
+      }
+    }
+  } finally {
+    effective.mockRestore();
+    trace.mockRestore();
+  }
+  if (failures.size)
+    throw new Error(
+      JSON.stringify({
+        seed,
+        swept,
+        calls,
+        failed: new Set([...failures.values()].flatMap(values => [...values])).size,
+        failures: Object.fromEntries(
+          [...failures].map(([reason, values]) => [reason, [...values]])
+        ),
+      })
+    );
+}, 180000);
 
 describe('fixed search field caps', () => {
   test.each([-1, 0, 1])('a whole path shares one 3200-byte cap, delta %i', async delta => {
