@@ -2,7 +2,7 @@ import '../fixtures/publicDeployment';
 import { clearEnvironmentCache } from '../../src/config/environment';
 import { BatchedSearchProvider } from '../../src/core/search/searchProvider';
 import { createSearchProviderFromEnvironment } from '../../src/core/search/searchProviderFactory';
-import { scope, withCall, type Budget } from '../../src/core/security/budget';
+import { onCancel, scope, withCall, type Budget } from '../../src/core/security/budget';
 import { ceilings } from '../../src/core/security/limits';
 import { fetchUrl } from '../../src/core/content/httpContentFetcher';
 import { serviceRequest } from '../../src/core/security/fetchGuard';
@@ -42,6 +42,8 @@ type Scenario = {
   timeout?: Record<string, number>;
   callMs?: number;
   freeSlots?: number;
+  cleanupMs?: number;
+  progressMs?: number;
 };
 
 beforeAll(() => {
@@ -70,6 +72,7 @@ async function run(order: string[], scenario: Scenario) {
   const tokens: Record<string, Budget['used']> = {};
   const starts: Record<string, number> = {};
   const slices: Record<string, number> = {};
+  const released: string[] = [];
   class Provider extends BatchedSearchProvider {
     readonly name = 'google' as const;
     readonly displayName = 'fixture';
@@ -103,6 +106,11 @@ async function run(order: string[], scenario: Scenario) {
   jest.mocked(fetchUrl).mockImplementation(async url => {
     const [, query, index] = new URL(url).pathname.split('/');
     if (index === '1') {
+      if (scenario.cleanupMs)
+        onCancel(async () => {
+          await wait(scenario.cleanupMs!);
+          released.push(query);
+        });
       if (timeout[query]) await wait(timeout[query]);
       throw new TimeoutError('timeout', timeout[query]);
     }
@@ -125,14 +133,20 @@ async function run(order: string[], scenario: Scenario) {
         const left = limits[unit] ?? ceilings[unit];
         budget.charge(unit, budget.remaining(unit) - left);
       }
-      const response = await handleWebSearch({ query: order }, log);
+      const response = await handleWebSearch({ query: order }, log, {
+        sendProgress: async progress => {
+          if (progress === 100 && scenario.progressMs) await wait(scenario.progressMs);
+        },
+      });
       return JSON.parse(response.content[0].text);
     },
     undefined,
     { concurrency, callMs, pageMs: Math.min(callMs, 3000) }
-  ).catch(error => ({ error: { code: error.message } }));
+  )
+    .catch(error => ({ error: { code: error.message } }))
+    .then(payload => ({ payload, drained: [...released].sort() }));
   await jest.runAllTimersAsync();
-  const payload = await result;
+  const { payload, drained } = await result;
   const entries = Object.fromEntries(
     (payload.queries ?? []).map((entry: { query: string }) => [entry.query, entry])
   );
@@ -144,14 +158,25 @@ async function run(order: string[], scenario: Scenario) {
       items: entry?.result?.items.map((item: any) => ({
         title: item.title,
         outcome: item.retrieval?.outcome ?? item.error?.code,
+        method: item.retrieval?.method,
         score: item.inPageMatchingReferences?.relevantChunks[0].score,
+        scores: item.inPageMatchingReferences?.relevantChunks.map(
+          (chunk: { score: number }) => chunk.score
+        ),
         warnings: item.warnings,
       })),
       tokens: tokens[query],
     };
   });
   jest.clearAllMocks();
-  return { outcomes, warnings: payload.warnings, starts, slices };
+  return {
+    outcomes,
+    warnings: payload.warnings,
+    starts,
+    slices,
+    drained,
+    settled: payload.queries?.length,
+  };
 }
 
 const pair = ['a', 'b'];
@@ -169,7 +194,14 @@ test('later crawl timeout keeps provider fields, earlier lexical match and warni
   const control = await run(pair, { ...settings, timeout: { a: 0 } });
   const stalled = await run(pair, { ...settings, timeout: { a: 2700 } });
   expect(control.outcomes[0].items).toEqual([
-    { title: 'a', outcome: 'lexical_match', score: 0.5, warnings: ['embedding_unavailable'] },
+    {
+      title: 'a',
+      outcome: 'lexical_match',
+      method: 'lexical',
+      score: 0.5,
+      scores: [0.5],
+      warnings: ['embedding_unavailable'],
+    },
     { title: 'a', outcome: 'timeout' },
   ]);
   expect(stalled.outcomes).toEqual(control.outcomes);
@@ -263,7 +295,16 @@ test('permutation invariance across 2048 generated settlements', async () => {
         JSON.stringify(r.outcomes.filter(o => o.query !== selected));
       const snapshot = (r: typeof base) => JSON.stringify([r.outcomes, r.warnings]);
       const lost = [base, permuted, raced].some(
-        r => (!unit || left === ceilings[unit]) && r.outcomes.some(o => !o.items)
+        r =>
+          r.settled !== count ||
+          ((!unit || left === ceilings[unit]) && r.outcomes.some(o => !o.items)) ||
+          (unit === 'queries' &&
+            left! <= 1 &&
+            r.outcomes.some((o, rank) =>
+              rank < left!
+                ? !o.items || o.tokens?.queries !== 1
+                : o.error !== 'limit_exceeded' || !!o.tokens
+            ))
       );
       if (
         lost ||
@@ -281,6 +322,31 @@ test('permutation invariance across 2048 generated settlements', async () => {
   }
   if (Object.keys(failures).length) throw new Error(JSON.stringify(failures));
 }, 120000);
+
+test.each(seeds)('asynchronous cancellation replay seed %i (#60, #67)', async seed => {
+  const scenario = {
+    concurrency: 2,
+    callMs: 3000,
+    timeout: { a: 3000, b: 3000 },
+    failed: seed % 2 ? ['a'] : ['b'],
+  };
+  const control = await run(pair, scenario);
+  const delayed = { ...scenario, cleanupMs: seed === 60 ? 400 : 350 + (seed % 250) };
+  for (const order of [pair, [...pair].reverse()]) {
+    const result = await run(order, delayed);
+    expect(result.drained).toEqual(pair);
+    expect(result.outcomes).toEqual(control.outcomes);
+    expect(result.warnings).toEqual(['embedding_unavailable']);
+  }
+});
+
+test('a stalled final progress notification cannot revoke accepted items (#60)', async () => {
+  const scenario = { concurrency: 2, callMs: 3000, failed: ['a'] };
+  const control = await run(pair, scenario);
+  const stalled = await run(pair, { ...scenario, progressMs: 4000 });
+  expect(stalled.outcomes).toEqual(control.outcomes);
+  expect(stalled.warnings).toEqual(['embedding_unavailable']);
+});
 
 test.each([
   { unit: 'queries', order: ['a', 'b', 'c'], capacity: 4 },

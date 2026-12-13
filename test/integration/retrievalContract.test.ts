@@ -7,7 +7,7 @@ import { clearEnvironmentCache } from '../../src/config/environment';
 import { TavilySearchProvider } from '../../src/core/search/providers/tavilySearchProvider';
 import { GoogleClient } from '../../src/core/search/googleClient';
 import { scope, withCall } from '../../src/core/security/budget';
-import { authorizeEndpoints } from '../../src/core/security/policy';
+import { authorizeEndpoints, invalidateRecord } from '../../src/core/security/policy';
 import * as addresses from '../../src/core/security/publicHttpUrl';
 import { replaceChunksForUrl, similaritySearch } from '../../src/core/vector/store/chunks';
 import { promisifyAll, promisifyRun } from '../../src/core/vector/store/connection';
@@ -533,6 +533,99 @@ test.each([true, false])(
     }
   }
 );
+
+const replaySeeds = [56, 59, 60, 61, 62, 543, 6001, 20261213];
+test.each(replaySeeds)('cold and warm retained permutations seed %i (#64, #67)', async seed => {
+  const { url, posts, responses } = await fixture('304', {
+    CONCURRENCY: String(1 + (seed % 2)),
+    MAX_EMBEDDING_INPUTS: '3',
+  });
+  const search = async (query: string[]) => {
+    posts.length = responses.length = 0;
+    const response = await handleWebSearch({ query, minimal: !!(seed & 2) }, logger);
+    const result = JSON.parse(response.content[0].text);
+    const items = orders[0].map(name => {
+      const item = result.queries[query.indexOf(name)].result.items[0];
+      return {
+        ...item.retrieval,
+        warnings: item.warnings,
+        results: item.inPageMatchingReferences.relevantChunks,
+      };
+    });
+    return { items, warnings: result.warnings, responses: [...responses], inputs: posts.length };
+  };
+  const warm = await search(orders[0]);
+  expect(warm).toMatchObject({ items: [hybrid, hybrid], responses: [304, 304], inputs: 2 });
+  expect(await search(orders[1])).toEqual(warm);
+  const cold = [];
+  for (const order of orders) {
+    invalidateRecord('index:' + url);
+    cold.push(await search(order));
+  }
+  expect(cold[0]).toEqual(cold[1]);
+  expect(cold[0]).toMatchObject({
+    items: [hybrid, fallback],
+    warnings: ['embedding_unavailable'],
+    responses: [200, 200],
+    inputs: 2,
+  });
+});
+
+test.each(replaySeeds)('direct 304 output shares seed %i (#65, #67)', async seed => {
+  const { url, read, replies } = await fixture('304', { CONCURRENCY: String(1 + (seed % 2)) });
+  const small = 'sibling'.padEnd(90 + (seed % 10), 'b');
+  await replaceChunksForUrl(
+    url,
+    [
+      { id: 'large', text: 'a'.repeat(420), tokens: 120, embedding: [1, 0] },
+      { id: 'small', text: small, tokens: 120, embedding: [0, 1] },
+    ],
+    { document: { etag: '"contract"', content_hash: 'contract' } }
+  );
+  const attempt = (order: string[], fail: boolean) =>
+    withCall(
+      async () => {
+        replies.set('other', [fail ? 400 : [1, 0]]);
+        replies.set('sibling', [[0, 1]]);
+        const result = await read(order);
+        const sibling = result.queries[order.indexOf('sibling')];
+        expect(sibling).toMatchObject(hybrid);
+        expect(sibling.warnings).toBeUndefined();
+        expect(scope().budget.used.textBytes).toBe(420 + 2 * small.length + (fail ? 7 : 14));
+        return {
+          sibling,
+          other: result.queries[order.indexOf('other')],
+          warnings: result.warnings,
+        };
+      },
+      undefined,
+      { textBytes: 1000 }
+    );
+  const order = ['other', 'sibling'];
+  const control = await attempt(order, true);
+  const success = await attempt(order, false);
+  expect(success.sibling).toEqual(control.sibling);
+  expect(success.other).toMatchObject({ note: 'limit_exceeded', results: [] });
+  expect(await attempt([...order].reverse(), false)).toEqual(success);
+  expect(await attempt([...order].reverse(), true)).toEqual(control);
+});
+
+test.each(replaySeeds)('duplicate occurrence permutations seed %i (#67)', async seed => {
+  const { read, posts } = await fixture('304', { CONCURRENCY: String(1 + (seed % 2)) });
+  const run = async (query: string[]) => {
+    posts.length = 0;
+    const page = await withCall(() => read(query), undefined, { embeddingInputs: 1 });
+    expect(page.queries.map(entry => entry.query)).toEqual(query);
+    expect(posts).toEqual(['needle']);
+    const entries = page.queries.sort((a, b) => a.query.localeCompare(b.query));
+    expect(entries).toMatchObject([hybrid, fallback, fallback]);
+    expect(page.warnings).toEqual(['embedding_unavailable']);
+    return entries;
+  };
+  const prior = await run(['needle', 'needle', 'sibling']);
+  expect(await run(['sibling', 'needle', 'needle'])).toEqual(prior);
+  expect(await run(['needle', 'sibling', 'needle'])).toEqual(prior);
+});
 
 test('a document retry stays within its web query’s embedding inputs (#54)', async () => {
   const { read, replies, posts } = await fixture('fresh', { MAX_EMBEDDING_INPUTS: '4' });
