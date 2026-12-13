@@ -225,16 +225,20 @@ async function runTimed<T>(
     extra?.removeEventListener('abort', cancel);
     parent?.removeEventListener('abort', cancel);
     controller.abort(completed);
-    // Detached application callbacks may never settle. Wait for their resources
-    // and nested scopes, including releases registered during cancellation.
-    if (current.pending?.size) {
-      await boundedCleanup(async () => {
-        while (current.pending?.size) await Promise.allSettled([...current.pending]);
-      });
-    }
-    if (current.cleanupFailed) throw new CleanupError();
+    if (current.pending?.size || current.cleanupFailed) await drain(current);
   }
 }
+async function drain(current: Scope) {
+  // Detached application callbacks may never settle. Wait for their resources
+  // and nested scopes, including releases registered during cancellation.
+  if (current.pending?.size) {
+    await boundedCleanup(async () => {
+      while (current.pending?.size) await Promise.allSettled([...current.pending]);
+    });
+  }
+  if (current.cleanupFailed) throw new CleanupError();
+}
+
 export async function withCall<T>(
   work: () => Promise<T>,
   signal?: AbortSignal,
