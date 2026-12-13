@@ -8,6 +8,7 @@ import type { ContentChunk } from '../../../../src/core/content/chunker';
 
 // Mock the vector store functions
 jest.mock('../../../../src/core/vector/store', () => ({
+  getDocument: async (url: string) => ({ url, content_hash: 'fixture' }),
   replaceChunksForUrl: jest.fn(),
   similaritySearch: jest.fn(),
 }));

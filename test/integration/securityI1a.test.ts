@@ -11,7 +11,13 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { clearEnvironmentCache, getEnvironment } from '../../src/config/environment';
 import { createLogger, generateCorrelationId } from '../../src/utils/logger';
-import { providers, authorizeEndpoints, flows, admitRecord } from '../../src/core/security/policy';
+import {
+  providers,
+  authorizeEndpoints,
+  flows,
+  admitRecord,
+  hasDecision,
+} from '../../src/core/security/policy';
 import { serviceRequest } from '../../src/core/security/fetchGuard';
 import { scope, withCall, withPage, Budget, browserRequest } from '../../src/core/security/budget';
 import { capabilityState, probeBrowser, withBrowser } from '../../src/core/security/capabilities';
@@ -594,6 +600,62 @@ test('embedding retries and successive batches cannot exceed the input ceiling',
   expect(hits).toBe(1);
 });
 
+test('direct embedding storage cannot cross an otherwise identical deployment reset', async () =>
+  withStore(async settings => {
+    const provider = embedder('https://example.test');
+    let finish!: (vectors: number[][]) => void;
+    jest.spyOn(provider, 'embed').mockImplementation(
+      () =>
+        new Promise(resolve => {
+          finish = resolve;
+        })
+    );
+    const service = new EmbeddingIntegrationService(provider);
+    const url = 'https://example.test/record';
+    const pending = service.storeWithEmbeddings(url, [
+      { id: 'one', text: 'former', tokens: 1, sectionPath: [], overlapTokens: 0 },
+    ]);
+    expect(finish).toBeDefined();
+    configure(settings);
+    finish([[1, 0]]);
+    await expect(pending).rejects.toThrow('disclosure_denied');
+    expect(await getAllChunksByUrl(url)).toEqual([]);
+  }));
+test.each(['change', 'delete'])('document %s revokes old index and HTTP identities', async action =>
+  withStore(async () => {
+    const url = 'https://example.test/record';
+    await replaceChunksForUrl(url, [], { document: { content_hash: 'old' } });
+    admitRecord('http:' + url, 'old');
+    await documents.upsertDocument({ url, content_hash: 'old', title: 'refresh' });
+    expect(hasDecision('index:' + url)).toBe(true);
+    expect(hasDecision('http:' + url)).toBe(true);
+    if (action === 'change') await documents.upsertDocument({ url, content_hash: 'new' });
+    else await documents.deleteDocument(url);
+    expect(hasDecision('index:' + url)).toBe(false);
+    expect(hasDecision('http:' + url)).toBe(false);
+  })
+);
+test.each(['missing', 'http-only'])(
+  'direct similarity checks the stored index hash before embedding a %s row',
+  async state =>
+    withStore(async () => {
+      const url = 'https://example.test/record';
+      const provider = embedder('https://example.test');
+      const embed = jest.spyOn(provider, 'embed').mockResolvedValue([[1, 0]]);
+      if (state === 'http-only') {
+        await documents.upsertDocument({ url, content_hash: 'other' });
+        admitRecord('http:' + url, 'other');
+      }
+      // Deliberately stale ledger independent of any writer's invalidation logic.
+      admitRecord('index:' + url, 'old');
+      expect(hasDecision('index:' + url)).toBe(true);
+      expect(
+        await new EmbeddingIntegrationService(provider).searchSimilar(url, 'private', 1)
+      ).toEqual([]);
+      expect(embed).not.toHaveBeenCalled();
+    })
+);
+
 async function withStore(testBody: (settings: NodeJS.ProcessEnv) => Promise<void>) {
   const data = await mkdtemp(join(process.cwd(), '.round-store-'));
   const settings = {
@@ -1037,6 +1099,7 @@ test('round direct similarity validates the whole batch and shares embedding inp
   });
   await authorizeEndpoints();
   admitRecord('index:' + url, 'fixture');
+  jest.spyOn(documents, 'getDocument').mockResolvedValue({ url, content_hash: 'fixture' });
   await manager.searchMultiple(['a', 'b'], url, 1);
   expect(hits).toBe(1);
   await manager.close();

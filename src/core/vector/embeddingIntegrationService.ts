@@ -1,8 +1,8 @@
-import { flows, hasDecision } from '../security/policy';
+import { flows, hasDecision, eligibleRecord } from '../security/policy';
 import { checkDeadline, withCall, scope } from '../security/budget';
 import { ControlError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
-import { replaceChunksForUrl, similaritySearch, type DocumentRow } from './store';
+import { getDocument, replaceChunksForUrl, similaritySearch, type DocumentRow } from './store';
 import type { ContentChunk } from '../content/chunker';
 import type { SimilarChunkRow } from './store/chunks';
 import { createChildLogger, withTiming, generateCorrelationId } from '../../utils/logger';
@@ -38,74 +38,76 @@ export class EmbeddingIntegrationService {
     chunks: ContentChunk[],
     opts?: StoreWithEmbeddingsOptions
   ): Promise<void> {
-    requireIndex();
-    if (chunks.length === 0) {
-      this.log.debug({}, 'No chunks to process, skipping embedding generation');
-      await replaceChunksForUrl(url, [], opts);
-      return;
-    }
-
-    const correlationId = opts?.correlationId || generateCorrelationId();
-    const log = createChildLogger(correlationId);
-
-    await withTiming(log, 'embedding-integration.storeWithEmbeddings', async () => {
-      log.info(
-        {
-          chunkCount: chunks.length,
-          totalTokens: chunks.reduce((sum, chunk) => sum + chunk.tokens, 0),
-        },
-        'Starting embedding generation and storage'
-      );
-
-      // Step 1: Generate embeddings for all chunk texts
-      const chunkTexts = chunks.map(chunk => chunk.text);
-      let embeddings: number[][];
-
-      try {
-        embeddings = await withTiming(
-          log,
-          'embedding-integration.embed',
-          () => this.embeddingProvider.embed(chunkTexts),
-          {
-            chunkCount: chunkTexts.length,
-            provider: this.embeddingProvider.getModelName(),
-          }
-        );
-      } catch (error) {
-        log.error({ reason: 'embedding_unavailable' }, 'Failed to generate embeddings');
-        throw error;
+    return withCall(async () => {
+      requireIndex();
+      if (chunks.length === 0) {
+        this.log.debug({}, 'No chunks to process, skipping embedding generation');
+        await replaceChunksForUrl(url, [], opts);
+        return;
       }
 
-      const modelName = this.embeddingProvider.getModelName();
-      const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
+      const correlationId = opts?.correlationId || generateCorrelationId();
+      const log = createChildLogger(correlationId);
 
-      const chunkRows = chunks.map((chunk, index) => ({
-        id: chunk.id,
-        section_path: chunk.sectionPath.length > 0 ? chunk.sectionPath.join(' > ') : undefined,
-        text: chunk.text,
-        tokens: chunk.tokens,
-        embedding: embeddings[index],
-      }));
-
-      try {
-        requireIndex();
-        await replaceChunksForUrl(url, chunkRows, {
-          ...opts,
-          correlationId,
-          embeddingConfig: { modelName, dimension },
-        });
+      await withTiming(log, 'embedding-integration.storeWithEmbeddings', async () => {
         log.info(
           {
-            storedChunks: chunkRows.length,
-            dimension,
-            modelName,
+            chunkCount: chunks.length,
+            totalTokens: chunks.reduce((sum, chunk) => sum + chunk.tokens, 0),
           },
-          'Successfully stored chunks with embeddings'
+          'Starting embedding generation and storage'
         );
-      } catch (error) {
-        log.error({ reason: 'failed' }, 'Failed to store chunks in database');
-        throw error;
-      }
+
+        // Step 1: Generate embeddings for all chunk texts
+        const chunkTexts = chunks.map(chunk => chunk.text);
+        let embeddings: number[][];
+
+        try {
+          embeddings = await withTiming(
+            log,
+            'embedding-integration.embed',
+            () => this.embeddingProvider.embed(chunkTexts),
+            {
+              chunkCount: chunkTexts.length,
+              provider: this.embeddingProvider.getModelName(),
+            }
+          );
+        } catch (error) {
+          log.error({ reason: 'embedding_unavailable' }, 'Failed to generate embeddings');
+          throw error;
+        }
+
+        const modelName = this.embeddingProvider.getModelName();
+        const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
+
+        const chunkRows = chunks.map((chunk, index) => ({
+          id: chunk.id,
+          section_path: chunk.sectionPath.length > 0 ? chunk.sectionPath.join(' > ') : undefined,
+          text: chunk.text,
+          tokens: chunk.tokens,
+          embedding: embeddings[index],
+        }));
+
+        try {
+          requireIndex();
+          await replaceChunksForUrl(url, chunkRows, {
+            ...opts,
+            correlationId,
+            embeddingConfig: { modelName, dimension },
+          });
+          log.info(
+            {
+              storedChunks: chunkRows.length,
+              dimension,
+              modelName,
+            },
+            'Successfully stored chunks with embeddings'
+          );
+        } catch (error) {
+          log.error({ reason: 'failed' }, 'Failed to store chunks in database');
+          throw error;
+        }
+      });
     });
   }
 
@@ -125,14 +127,19 @@ export class EmbeddingIntegrationService {
     return withCall(async () => {
       scope().budget.queries(queryText);
       requireIndex();
-      if (!hasDecision('index:' + url)) return [];
+      const key = 'index:' + url;
+      if (!hasDecision(key)) return [];
       return await withTiming(log, 'embedding-integration.searchSimilar', async () => {
         log.debug({ limit }, 'Starting similarity search');
 
         // Step 1: Generate embedding for query text
         let queryEmbedding: number[];
         try {
+          const document = await getDocument(url);
+          requireIndex();
+          if (!eligibleRecord(key, document?.content_hash)) return [];
           const queryEmbeddings = await this.embeddingProvider.embed([queryText]);
+          if (!eligibleRecord(key, document?.content_hash)) return [];
           queryEmbedding = queryEmbeddings[0];
 
           log.debug(

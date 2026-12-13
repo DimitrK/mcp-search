@@ -1,4 +1,9 @@
-import { requireRetention, eligibleRecord, hasDecision } from '../../security/policy';
+import {
+  requireRetention,
+  eligibleRecord,
+  hasDecision,
+  invalidateRecord,
+} from '../../security/policy';
 import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
@@ -38,6 +43,12 @@ export async function upsertDocument(
   );
 }
 
+function reconcileDocument(url: string, hash?: string) {
+  for (const key of ['index:' + url, 'http:' + url]) {
+    if (!eligibleRecord(key, hash)) invalidateRecord(key);
+  }
+}
+
 export async function writeDocument(conn: DuckDbConnectionLike, doc: DocumentRow): Promise<void> {
   requireRetention();
   await promisifyRunParams(
@@ -54,6 +65,7 @@ export async function writeDocument(conn: DuckDbConnectionLike, doc: DocumentRow
       doc.metadata ? JSON.stringify(doc.metadata) : null,
     ]
   );
+  reconcileDocument(doc.url, doc.content_hash);
 }
 export async function getDocument(
   url: string,
@@ -105,5 +117,6 @@ export async function deleteDocument(
   await pool.runInTransaction(async conn => {
     await promisifyRunParams(conn, `DELETE FROM documents WHERE url = ?`, [url]);
     await promisifyRunParams(conn, `DELETE FROM chunks WHERE url = ?`, [url]);
+    reconcileDocument(url);
   });
 }
