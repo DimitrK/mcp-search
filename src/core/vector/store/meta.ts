@@ -12,7 +12,30 @@ import { createChildLogger, withTiming } from '../../../utils/logger';
 import { getPool } from './pool';
 
 // v1 wrote unit directions through DuckDB's lossy DECIMAL -> FLOAT cast.
-export const embeddingFormat = 'unit-v2';
+const embeddingFormat = 'unit-v2';
+
+// Standalone configuration has only model and width in meta. Its schema
+// marker can certify an empty table, never previously stored rows.
+async function emptyTableFormat(conn: DuckDbConnectionLike) {
+  const [table] = await promisifyAll<{ format: string | null }>(
+    conn,
+    `SELECT comment AS format FROM duckdb_tables()
+     WHERE database_name = current_database() AND schema_name = current_schema()
+       AND table_name = 'chunks'
+       AND NOT EXISTS (SELECT 1 FROM meta WHERE key='embedding_format')
+       AND NOT EXISTS (SELECT 1 FROM chunks)`
+  );
+  return table?.format;
+}
+
+export async function markFirstEmbeddingWrite(conn: DuckDbConnectionLike) {
+  if ((await emptyTableFormat(conn)) === embeddingFormat) {
+    await promisifyRunParams(conn, 'INSERT INTO meta(key, value) VALUES (?, ?)', [
+      'embedding_format',
+      embeddingFormat,
+    ]);
+  }
+}
 
 export async function ensureEmbeddingConfig(
   modelName: string,
@@ -60,17 +83,7 @@ export async function ensureEmbeddingConfigOnConnection(
       // Raw FLOAT rows cannot be repaired by normalizing the stored values.
       // Replace the model cache and its validators in the indexing transaction.
       let format = dimRows[0]?.format;
-      if (existingDim === dimension && !format) {
-        // Standalone configuration has only model and width in meta. The
-        // schema marker is sufficient until the first index is populated.
-        const [table] = await promisifyAll<{ format: string }>(
-          conn,
-          `SELECT comment AS format FROM duckdb_tables()
-           WHERE database_name = current_database() AND schema_name = current_schema()
-             AND table_name = 'chunks' AND NOT EXISTS (SELECT 1 FROM chunks)`
-        );
-        format = table?.format;
-      }
+      if (existingDim === dimension && !format) format = await emptyTableFormat(conn);
       const needsChunksTable = existingDim !== dimension || format !== embeddingFormat;
       if (needsChunksTable) {
         if (existingDim !== undefined) {

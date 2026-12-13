@@ -16,7 +16,7 @@ import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './c
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
 import { getPool } from './pool';
-import { embeddingFormat, ensureEmbeddingConfigOnConnection } from './meta';
+import { ensureEmbeddingConfigOnConnection, markFirstEmbeddingWrite } from './meta';
 import { getDocument, writeDocument, type DocumentRow } from './documents';
 
 export interface ChunkRow {
@@ -131,16 +131,7 @@ async function writeChunkBatches(
   const insert = ordered ? 'INSERT' : 'INSERT OR REPLACE';
   const columns = `id, url, section_path, text, tokens, embedding${ordered ? ', created_at' : ''}`;
 
-  // Never label a legacy table just because one URL was replaced. Copy the
-  // installed schema version in the same transaction as the first rows.
-  await promisifyRunParams(
-    conn,
-    `INSERT OR IGNORE INTO meta(key, value)
-     SELECT 'embedding_format', comment FROM duckdb_tables()
-     WHERE database_name = current_database() AND schema_name = current_schema()
-       AND table_name = 'chunks' AND comment = ?`,
-    [embeddingFormat]
-  );
+  if (chunks.length) await markFirstEmbeddingWrite(conn);
 
   for (let start = 0; start < chunks.length; start += batchSize) {
     const batch = chunks.slice(start, start + batchSize);
@@ -155,11 +146,11 @@ async function writeChunkBatches(
           : '';
         // The unranked CRUD writer accepts an all-zero placeholder. It
         // invalidates admission, and stores no vector for that row.
+        // Direct DECIMAL -> FLOAT conversion can move a unit component by one ULP.
         const embedding =
           !ordered && chunk.embedding.every(n => n === 0)
             ? 'NULL'
-            : // Direct DECIMAL -> FLOAT conversion can move a unit component by one ULP.
-              `[${unitVector(chunk.embedding, embeddingDim).join(', ')}]::DOUBLE[${embeddingDim}]::FLOAT[${embeddingDim}]`;
+            : `[${unitVector(chunk.embedding, embeddingDim).join(', ')}]::DOUBLE[${embeddingDim}]::FLOAT[${embeddingDim}]`;
         return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, ${embedding}${timestamp})`;
       })
       .join(', ');
