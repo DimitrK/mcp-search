@@ -10,7 +10,9 @@ import { scope, withCall } from '../../src/core/security/budget';
 import { authorizeEndpoints } from '../../src/core/security/policy';
 import * as addresses from '../../src/core/security/publicHttpUrl';
 import { replaceChunksForUrl, similaritySearch } from '../../src/core/vector/store/chunks';
+import { promisifyRun } from '../../src/core/vector/store/connection';
 import { getDocument } from '../../src/core/vector/store/documents';
+import { ensureEmbeddingConfigOnConnection } from '../../src/core/vector/store/meta';
 import { closeGlobalPool, getPool } from '../../src/core/vector/store/pool';
 import { handleReadFromPage, handleWebSearch } from '../../src/handlers';
 import { EmbeddingError } from '../../src/mcp/errors';
@@ -48,7 +50,7 @@ afterEach(async () => {
   await rm(data, { recursive: true, force: true });
 });
 
-async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}) {
+async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}, vector = [1, 0]) {
   const posts: string[] = [];
   const searches: string[] = [];
   const responses: number[] = [];
@@ -81,7 +83,7 @@ async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}) {
     for await (const chunk of req) body += chunk;
     const input: string[] = JSON.parse(body).input;
     posts.push(...input);
-    const vectors = input.map(text => replies.get(text)?.shift() ?? [1, 0]);
+    const vectors = input.map(text => replies.get(text)?.shift() ?? vector);
     if (vectors.includes('stall')) return res.writeHead(200).write('[');
     const failure = vectors.find(v => typeof v === 'number');
     if (typeof failure === 'number') return res.writeHead(failure).end('{}');
@@ -151,6 +153,16 @@ const miss = { outcome: 'no_match', method: 'hybrid', results: [], note: 'no_mat
 
 // §8.7.1 outcomes, independence, warnings and absence through the serialized page tool.
 describe.each(routes)('%s', route => {
+  test.each([1e-30, 1e20])('identical vectors at %s retain cosine one (#56)', async magnitude => {
+    const { read } = await fixture(route, {}, [magnitude, 0]);
+    const result = await read(['synonym']);
+    expect(result.queries).toMatchObject([
+      { outcome: 'semantic_match', method: 'semantic', results: [{ score: 1 }] },
+    ]);
+    expect(result.note).toBeUndefined();
+    expect(result.warnings ?? []).toEqual([]);
+  });
+
   test('semantic_match, hybrid_match and completed no_match retain independent scores and notes', async () => {
     const { read, replies } = await fixture(route);
     replies.set('missing', [[0, 1]]);
@@ -329,12 +341,13 @@ test('304 hybrid merge counts both consolidated sources once and retains unique 
   });
 });
 
-test('304 reports the selected cosines and labels the merged maximum (#50)', async () => {
+test('304 ranks a merged maximum above a competing cosine (#50, #57)', async () => {
   const { read, index, responses } = await fixture('304');
   const overlap = 'Computers learn from examples and improve with experience.';
   await index([
     ['a', 'Start ' + overlap, [1, 0]],
     ['b', overlap + ' Final', [4, 3]],
+    ['c', 'Unrelated material', [3, 1]],
   ]);
   const expected = {
     score: 1,
@@ -344,11 +357,13 @@ test('304 reports the selected cosines and labels the merged maximum (#50)', asy
       { id: 'b', score: expect.closeTo(0.8, 6) },
     ],
   };
-  const result = await read(['synonym'], 2);
-  expect(result.queries[0].results).toMatchObject([expected]);
+  // The competing cosine falls between the merged average and its best source.
+  const ranked = [expected, { id: 'c', score: expect.closeTo(0.948683, 6) }];
+  const result = await read(['synonym'], 3);
+  expect(result.queries[0].results).toMatchObject(ranked);
   const search = JSON.parse((await handleWebSearch({ query: 'synonym' }, logger)).content[0].text);
   const item = search.queries[0].result.items[0];
-  expect(item.inPageMatchingReferences.relevantChunks).toMatchObject([expected]);
+  expect(item.inPageMatchingReferences.relevantChunks).toMatchObject(ranked);
   expect(responses).toEqual([200, 304, 304]);
 });
 
@@ -397,6 +412,26 @@ test.each([
   }
 });
 
+test('a stalled sibling cannot change the time available for a funded retry (#55)', async () => {
+  const { read, replies, posts } = await fixture('304', {
+    MAX_QUERIES: '4',
+    MAX_EMBEDDING_INPUTS: '4',
+    REQUEST_TIMEOUT_MS: '2600',
+  });
+  jest.spyOn(Math, 'random').mockReturnValue(0.9); // 1400 ms backoff
+  for (const [first, second] of [['needle', 'sibling'], ['sibling', 'needle']]) {
+    replies.set(second, [503, [1, 0]]);
+    const immediate = await read([first, second]);
+    replies.set(first, ['stall']);
+    replies.set(second, [503, [1, 0]]);
+    posts.length = 0;
+    const stalled = await read([first, second]);
+    expect(stalled.queries[1]).toEqual(immediate.queries[1]);
+    expect(stalled.queries).toMatchObject([fallback, fallback]);
+    expect(posts).toEqual([first, second]);
+  }
+});
+
 test('same-hash rebuild during admission never ranks a stale width (#44)', async () => {
   const { url, index } = await fixture('fresh');
   await index([['old', 'needle', [1, 0]]]);
@@ -429,6 +464,64 @@ test('same-hash rebuild during admission never ranks a stale width (#44)', async
   expect(statements.mock.calls.filter(([sql]) => sql.includes('<=>'))).toHaveLength(0);
   expect(await similaritySearch(url, [1, 0, 0], 1)).toMatchObject([{ id: 'new', score: 1 }]);
 });
+
+test('two leases keep the ranking snapshot across a rebuild after width validation (#58)', async () => {
+  const { url, index } = await fixture('fresh', { CONCURRENCY: '2' });
+  await index([['old', 'needle', [1, 0]]]);
+  const pool = await getPool();
+  const writer = await pool.acquire();
+  const reader = await pool.acquire();
+  const all = reader.all.bind(reader);
+  let rebuilt = false;
+  // Interpose at the SQL boundary after the width check. Use a second lease
+  // directly so the pool's transaction queue cannot serialize away the race.
+  jest.spyOn(reader, 'all').mockImplementation((...args) => {
+    if (!args[0].includes('<=>')) return all(...args);
+    const rebuild = async () => {
+      await promisifyRun(writer, 'BEGIN');
+      await ensureEmbeddingConfigOnConnection(writer, original.EMBEDDING_MODEL_NAME!, 3);
+      await promisifyRun(writer, 'COMMIT');
+      rebuilt = true;
+    };
+    const done = args.at(-1);
+    if (typeof done !== 'function') throw new Error('Missing ranking callback');
+    void rebuild().then(() => all(...args), done);
+  });
+  pool.release(reader);
+  try {
+    expect(await similaritySearch(url, [1, 0], 1)).toMatchObject([{ id: 'old', score: 1 }]);
+    expect(rebuilt).toBe(true);
+  } finally {
+    pool.release(writer);
+  }
+});
+
+test.each([true, false])(
+  'minimal=%s enrichment cannot spend a sibling query on a retry (#54)',
+  async minimal => {
+    const { replies, posts, searches } = await fixture('transient', {
+      MAX_QUERIES: '4',
+      CONCURRENCY: '2',
+    });
+    for (const [first, second] of [['needle', 'sibling'], ['sibling', 'needle']]) {
+      replies.set(first, [503, [1, 0]]);
+      posts.length = searches.length = 0;
+      const response = await handleWebSearch({ query: [first, second], minimal }, logger);
+      const result = JSON.parse(response.content[0].text);
+      expect(searches).toHaveLength(2);
+      const sibling = result.queries[1].result.items[0];
+      expect(sibling.retrieval).toEqual({ outcome: 'hybrid_match', method: 'hybrid' });
+      expect(sibling.inPageMatchingReferences.relevantChunks).toMatchObject([{ score: 1 }]);
+      expect(sibling.warnings).toBeUndefined();
+      const failed = result.queries[0].result.items[0];
+      expect(failed.retrieval).toEqual({ outcome: 'lexical_match', method: 'lexical' });
+      expect(failed.inPageMatchingReferences.relevantChunks).toMatchObject([{ score: 0.5 }]);
+      expect(failed.warnings).toEqual(['embedding_unavailable']);
+      expect(result.warnings).toEqual(['embedding_unavailable']);
+      expect(posts.filter(text => text === first || text === second)).toEqual([first, second]);
+    }
+  }
+);
 
 test.each([true, false])(
   'minimal=%s enrichment preserves degradation at item and request levels',
