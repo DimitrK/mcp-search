@@ -601,6 +601,27 @@ test('embedding retries and successive batches cannot exceed the input ceiling',
   expect(hits).toBe(1);
 });
 
+test.each([
+  [
+    'eligibility',
+    'Previous chunks require a fresh eligible replacement',
+    'All chunks coexist and are searchable together',
+  ],
+  ['metadata', 'deletes the document metadata and validators', 'documents table preserved'],
+  [
+    'logging',
+    'Logs contain bounded reason codes',
+    'Embedding dimension changed - recreating chunks table',
+  ],
+])('migration guidance covers %s', async (_name, expected, obsolete) => {
+  const readme = await (await import('node:fs/promises')).readFile('README.md', 'utf8');
+  const migration = readme
+    .split('### Configuration Changes & Migration')[1]
+    .split('### Data Isolation')[0];
+  expect(migration).toContain(expected);
+  expect(migration).not.toContain(obsolete);
+});
+
 test('MCP discovery announces search reauthorization and loss exactly once', async () => {
   const lookup = jest
     .spyOn(dns as { lookup: LookupFunction }, 'lookup')

@@ -123,7 +123,7 @@ Supply settings from an operator-controlled launcher. Keep the executable, confi
 
 The [example settings](.env.example) list maximum values. Each call allows four queries of 1,024 UTF-8 bytes each, eight pages, two concurrent requests, 32 MiB of processed text, 2,000 chunks and 32 embedding inputs including retries. Each response permits 2 MiB on the wire and 6 MiB after decompression, including errors. Each page gets 20 seconds and 40 browser requests within a 45-second call. Limit violations stop work.
 
-Settings must be positive integers within these ceilings. The page timeout must fit the call timeout. Concurrency cannot exceed both the query and page limits. Wire capacity cannot exceed decoded capacity. Reserve the larger of the text budget and the query count times the decoded capacity. Add concurrency times the sum of wire and twice the decoded capacity. The total must fit `MAX_BUFFER_BYTES` (64 MiB by default). Completed search results and extracted page representations share the text budget. Caller reductions undergo the same checks. This accounts for payload buffers only. Synchronous parsing is limited to fragments of at most 256 UTF-8 bytes with at most eight `<` characters, over 250 ms remaining and no verified browser. This bounds inline parser work while avoiding worker startup for tiny responses. Larger documents, short deadlines and browser rendering use disposable workers for parsing and Markdown conversion. Provide additional memory for Node, DOM workers, DuckDB and Chromium.
+Settings must be positive integers within these ceilings. The page timeout must fit the call timeout. Concurrency cannot exceed both the query and page limits. Wire capacity cannot exceed decoded capacity. Reserve the larger of the text budget and the query count times the decoded capacity. Add concurrency times the sum of wire and twice the decoded capacity. The total must fit `MAX_BUFFER_BYTES` (64 MiB by default). Completed search results, serialized vectors, extracted page representations and returned find fields share the text budget. Caller reductions undergo the same checks. This accounts for payload buffers only. Synchronous parsing is limited to fragments of at most 256 UTF-8 bytes with at most eight `<` characters, over 250 ms remaining and no verified browser. This bounds inline parser work while avoiding worker startup for tiny responses. Larger documents, short deadlines and browser rendering use disposable workers for parsing and Markdown conversion. Provide additional memory for Node, DOM workers, DuckDB and Chromium.
 
 ### Environment Variables Reference
 
@@ -273,57 +273,16 @@ mcp-search cleanup --dry-run
 
 ### Configuration Changes & Migration
 
-**Important**: Changing certain configuration options has significant impacts on your cached data:
+A restart or deployment change clears the process-local eligibility ledger. Previous chunks require a fresh eligible replacement before they can be searched again. Files on disk alone provide no evidence that a document may be reused. With unknown classification the server can still fetch pages and match text locally.
 
-#### ✅ Safe Changes (No Data Loss)
+| Setting changed | Effect on stored data |
+| --- | --- |
+| `EMBEDDING_TOKENS_SIZE` | New indexing uses the new chunk size. Changing the setting leaves existing rows on disk. |
+| `SIMILARITY_THRESHOLD` | Changes which matches are returned. Leaves stored data unchanged. |
+| `EMBEDDING_MODEL_NAME` | A distinct sanitized model name selects a separate database file. The previous file stays on disk. A model mismatch inside a file rejects the index update. |
+| Vector dimension for the same model | The next index update recreates the chunks table and deletes the document metadata and validators for that model in the same transaction. Pages need to be fetched and embedded again. |
 
-**`EMBEDDING_TOKENS_SIZE` (Chunk Size)**
-- Changing from 512 → 1024 tokens is **safe**
-- Existing chunks remain with original size
-- New content uses new chunk size
-- All chunks coexist and are searchable together
-
-**`SIMILARITY_THRESHOLD`**
-- Safe to change anytime
-- Only affects which results are returned
-- No impact on stored data
-
-#### ⚠️ Destructive Changes (Data Loss)
-
-**Embedding Provider or Model Change** (e.g., OpenAI -> Cohere)
-- **Automatic isolation**: changing `EMBEDDING_MODEL_NAME` selects a different model-specific DB file.
-- **Impact**: cached data for the previous model is preserved, but the new model starts with an empty cache.
-- **Corruption guard**: if a model-specific DB somehow contains a different `embedding_model` value, startup fails with a model mismatch error rather than mixing embeddings.
-
-**Embedding Dimension Change** (Different model with different dimension)
-- **Automatic**: Chunks table is **dropped and recreated**
-- **Impact**: All cached embeddings are **deleted** (documents table preserved)
-- **What's Lost**: Vector embeddings only (must re-fetch and re-embed pages)
-- **What's Kept**: Document metadata (URLs, titles, ETags, timestamps)
-- **Log Message**: `Embedding dimension changed - recreating chunks table`
-
-**Example Scenario**:
-```bash
-# Start with text-embedding-3-small (1536 dimensions)
-EMBEDDING_MODEL_NAME=text-embedding-3-small
-
-# Switch to text-embedding-3-large (3072 dimensions)
-EMBEDDING_MODEL_NAME=text-embedding-3-large
-# → Automatic: Drops chunks table, keeps documents
-# → Next page fetch: Re-embeds content with new model
-```
-
-#### 📊 Migration Impact Summary
-
-| Change | Model Check | Dimension Check | Data Impact |
-|--------|-------------|-----------------|-------------|
-| Chunk size (512→1024) | ✅ N/A | ✅ N/A | ✅ None - coexist |
-| Same model, same dimension | ✅ Pass | ✅ Pass | ✅ None |
-| Different model name | ✅ Uses another DB file | - | ✅ Previous model cache preserved |
-| Same model, different dimension | ✅ Pass | ⚠️ **Auto-drop** | ⚠️ Embeddings deleted |
-| Different model + dimension | ✅ Uses another DB file | - | ✅ Previous model cache preserved |
-
-**Best Practice**: The server automatically creates separate database files for each embedding model (e.g., `mcp-text-embedding-3-small.duckdb`, `mcp-embed-english-v3-0.duckdb`). You can safely switch between models in the same `DATA_DIR`.
+Logs contain bounded reason codes and opaque correlation IDs. Do not rely on a verbose migration message to detect a dimension change.
 
 ### Data Isolation & Multi-Tenancy
 
