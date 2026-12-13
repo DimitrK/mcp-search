@@ -1,4 +1,5 @@
 import { validateVector } from '../validateVector';
+import { EmbeddingError } from '../../../mcp/errors';
 import { chargeStoredChunks } from '../../content/chunkBudget';
 import { randomUUID } from 'node:crypto';
 import { getEnvironment } from '../../../config/environment';
@@ -170,12 +171,25 @@ export async function similaritySearch(
   const dimension = admittedIndexDimension(url);
   if (!dimension) return [];
   validateVector(embedding, dimension);
-  const identity = await eligibleIndex(url);
-  if (!identity) return [];
+  const embeddingLiteral = `[${embedding.join(', ')}]::FLOAT[${dimension}]`;
   const pool = await getPool();
-  return await pool.withConnection(async conn => {
-    // Embed array as literal to avoid DuckDB parameter issues with arrays
-    const embeddingLiteral = `[${embedding.join(', ')}]::FLOAT[${dimension}]`;
+  // Rebuilds use the same transaction queue. Read the hash and width in the
+  // ranking snapshot, since a queued replacement can preserve the hash.
+  return pool.runInTransaction(async conn => {
+    if (!hasDecision('index:' + url)) return [];
+    const [document] = await promisifyAll<{ content_hash: string; embedding_dim?: string }>(
+      conn,
+      `SELECT content_hash, (SELECT value FROM meta WHERE key='embedding_dim') AS embedding_dim ` +
+        'FROM documents WHERE url = ?',
+      [url]
+    );
+    const identity = document?.content_hash;
+    if (!eligibleRecord('index:' + url, identity)) return [];
+    if (
+      admittedIndexDimension(url) !== dimension ||
+      (document.embedding_dim != null && Number(document.embedding_dim) !== dimension)
+    )
+      throw new EmbeddingError('Index dimension changed during ranking');
     const sql = `SELECT id, text, section_path,
        1 - (embedding <=> ${embeddingLiteral}) AS score
      FROM chunks
