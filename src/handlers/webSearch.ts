@@ -1,5 +1,6 @@
 import { withCall, scope, checkDeadline, settleQueryBatch } from '../core/security/budget';
 import { flows, snapshotAdmissions } from '../core/security/policy';
+import { textBytes } from '../core/content/textBytes';
 import { deliverEvidence } from '../core/similarity/evidence';
 import type pino from 'pino';
 import {
@@ -89,12 +90,12 @@ function minimalError(error: ToolError, minimal?: boolean): ToolError | Omit<Too
   return minimal ? minimalToolError(error) : error;
 }
 
-function minimizeProviderResult(result: Record<string, unknown>): Record<string, unknown> {
+function minimizeProviderResult(result: NonNullable<SearchResultWithSimilarityType['result']>) {
   const { raw: _raw, items, ...rest } = result;
   return {
     ...rest,
     ...(Array.isArray(items) && {
-      items: items.map((item: Record<string, unknown>) => {
+      items: items.map(item => {
         const { raw: _itemRaw, metadata: _metadata, ...minimal } = item;
         return minimal;
       }),
@@ -187,7 +188,7 @@ export async function handleWebSearch(
             };
             continue;
           }
-          await context?.sendProgress(20 + Math.round((index / 3) * 70), 100, 'page_fetch');
+          await context?.sendProgress(20 + Math.round((state.next / 3) * 70), 100, 'page_fetch');
           checkDeadline();
           const page = await fetchAndSearchUrl(
             normalizedUrl,
@@ -229,7 +230,7 @@ export async function handleWebSearch(
 
     // Retained pages serialize by URL. Start each query's clock after the
     // preceding read releases its lock, even if both providers return one URL.
-    const { settled } = await settleQueryBatch(
+    const { settled, budgets } = await settleQueryBatch(
       queries,
       searchQuery,
       serial ? 1 : undefined,
@@ -252,7 +253,7 @@ export async function handleWebSearch(
       for (const warning of state.warnings) warnings.add(warning);
       return {
         query,
-        result: input.minimal ? (minimizeProviderResult(result) as SearchProviderResult) : result,
+        result: input.minimal ? minimizeProviderResult(result) : result,
       };
     });
 
@@ -264,6 +265,10 @@ export async function handleWebSearch(
     if (enhancedResults.length > 0 && enhancedResults.every(entry => entry.error)) {
       return toolErrorResult(undefined, { code: 'all_queries_failed' }, enhancedResults);
     }
+    const payload: SearchOutputType = {
+      queries: enhancedResults,
+      ...(warnings.size && { warnings: [...warnings].sort() }),
+    };
     deliverEvidence(
       enhancedResults.flatMap(({ query, result }, occurrence) =>
         (result?.items ?? []).flatMap(item => {
@@ -281,12 +286,34 @@ export async function handleWebSearch(
             },
           ];
         })
-      )
+      ),
+      payload,
+      budgets,
+      (occurrence, omitEvidence) => {
+        const entry = enhancedResults[occurrence];
+        if (!entry.result) return entry;
+        const result = omitEvidence
+          ? { provider: entry.result.provider, items: [] }
+          : minimizeProviderResult(entry.result);
+        return { ...entry, result: { ...result, truncated: true } };
+      }
     );
-    const payload: SearchOutputType = {
-      queries: enhancedResults,
-      ...(warnings.size && { warnings: [...warnings].sort() }),
-    };
+    enhancedResults.forEach(({ result }, occurrence) => {
+      const owner = budgets[occurrence];
+      if (!owner) return;
+      for (const item of result?.items ?? []) {
+        const refs = item.inPageMatchingReferences;
+        if (!refs) continue;
+        const bytes = refs.relevantChunks.reduce(
+          (sum, c) => sum + textBytes(c.text) + textBytes(c.sectionPath),
+          0
+        );
+        if (bytes > owner.remaining('textBytes')) {
+          refs.relevantChunks = [];
+          item.truncated = true;
+        } else owner.charge('textBytes', bytes);
+      }
+    });
     return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }] };
   }).catch(cause => toolErrorResult(cause));
 }

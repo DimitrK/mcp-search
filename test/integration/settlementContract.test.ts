@@ -4,9 +4,17 @@ import { join } from 'node:path';
 import { clearEnvironmentCache } from '../../src/config/environment';
 import { BatchedSearchProvider } from '../../src/core/search/searchProvider';
 import { createSearchProviderFromEnvironment } from '../../src/core/search/searchProviderFactory';
-import { withCall, scope, onCancel, settleQueryBatch } from '../../src/core/security/budget';
+import {
+  withCall,
+  withPage,
+  withRequest,
+  scope,
+  onCancel,
+  settleQueryBatch,
+} from '../../src/core/security/budget';
 import { fetchUrl } from '../../src/core/content/httpContentFetcher';
 import { serviceRequest } from '../../src/core/security/fetchGuard';
+import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
 import * as retrieval from '../../src/core/similarity/retrieval';
 import {
   replaceChunksForUrl,
@@ -68,6 +76,7 @@ beforeEach(async () => {
         ? { statusCode: 304, notModified: true, bodyText: '' }
         : { statusCode: 200, bodyText: pair.join(' '), etag: 'v1' }
     );
+  jest.clearAllMocks();
   embeddings();
 });
 afterEach(async () => {
@@ -95,8 +104,8 @@ function embeddings(vector: (input: string) => number[] = () => [1, 0], stall = 
   });
 }
 
-async function read(query: string[]) {
-  return JSON.parse((await handleReadFromPage({ url, query }, log)).content[0].text);
+async function read(query: string[], forceRefresh = false) {
+  return JSON.parse((await handleReadFromPage({ url, query, forceRefresh }, log)).content[0].text);
 }
 
 async function timed<T>(run: () => Promise<T>) {
@@ -278,6 +287,481 @@ test('C5 provider fields and fallback warnings survive later expiry', async () =
     { error: { code: 'timeout' } },
   ]);
   expect(warnings).toEqual(['embedding_unavailable']);
+});
+
+test.each(['inline', 'thread', 'process'])(
+  'C6 %s unconfigured 304 has no semantic verdict (#74)',
+  async mode => {
+    Object.assign(process.env, {
+      VECTOR_DB_MODE: mode,
+      VECTOR_DB_WORKER_PATH: join(process.cwd(), 'src/core/vector/store/worker/db-worker.js'),
+    });
+    await cached('needle');
+    await replaceChunksForUrl(url, [{ id: 'one', text: 'needle', tokens: 1, embedding: [1, 0] }], {
+      document: { content_hash: 'contract', etag: 'v1' },
+    });
+    for (const order of [['needle', 'absent'], ['absent', 'needle'], ['absent']]) {
+      const page = await read(order);
+      expect(page.warnings).toContain('embedding_unavailable');
+      expect(page.note).not.toContain('no_relevant_content');
+      for (const entry of page.queries) {
+        expect(entry).toMatchObject({ method: 'lexical', warnings: ['embedding_unavailable'] });
+        if (entry.query === 'needle')
+          expect(entry).toMatchObject({ outcome: 'lexical_match', results: [{ score: 0.5 }] });
+        else {
+          expect(entry.results).toEqual([]);
+          expect(entry.outcome).not.toBe('no_match');
+        }
+      }
+    }
+    expect(serviceRequest).not.toHaveBeenCalled();
+  }
+);
+
+test.each([1, 2])(
+  'C2 concurrent direct searches respect %i transport slots (#75)',
+  async concurrency => {
+    process.env.CONCURRENCY = String(concurrency);
+    clearEnvironmentCache();
+    let active = 0,
+      peak = 0;
+    await withCall(async () => {
+      const attempts = await Promise.all(
+        ['a', 'b', 'c'].map(q =>
+          retrieval.settleQueries([q], async query => {
+            const { budget } = scope();
+            return budget.slot(async () => {
+              budget.queries(query);
+              peak = Math.max(peak, ++active);
+              await wait(15);
+              active--;
+              return query;
+            });
+          })
+        )
+      );
+      expect(peak).toBe(concurrency);
+      expect(attempts.flatMap(batch => batch.attempts).filter(Boolean)).toHaveLength(concurrency);
+      expect(scope().budget.used.queries).toBe(concurrency);
+    });
+  }
+);
+
+test.each([false, true])(
+  'C2 expired same-URL owner releases before cleanup, retained=%s (#76)',
+  async retain => {
+    process.env.ALLOW_RETENTION = String(retain);
+    clearEnvironmentCache();
+    for (const order of [pair, [...pair].reverse()]) {
+      const starts: number[] = [];
+      jest.mocked(fetchUrl).mockImplementation(async () => {
+        starts.push(performance.now());
+        if (starts.length === 1) {
+          onCancel(() => wait(400));
+          await scope().budget.slot(() => wait(5000));
+        } else {
+          await scope().budget.slot(() => wait(10));
+        }
+        throw new Error('fixture complete');
+      });
+      const output = await timed(() =>
+        withCall(
+          async () => {
+            const { settled } = await settleQueryBatch(order, async q => read([q]));
+            return { settled };
+          },
+          undefined,
+          { callMs: 1000, concurrency: 1 }
+        )
+      );
+      expect(starts).toEqual([0, 450]);
+      if ('error' in output) throw new Error(output.error);
+      expect(output.settled[1]).toMatchObject({
+        status: 'fulfilled',
+        value: { error: { code: expect.not.stringMatching(/timeout|limit_exceeded/) } },
+      });
+    }
+  }
+);
+
+test('C2 page-scoped settlement owns its page slot independently', async () => {
+  await withCall(
+    () =>
+      withPage(async () => {
+        const result = await settleQueryBatch(pair, async q => withPage(async () => q));
+        expect(result.settled).toMatchObject([{ value: 'needle' }, { value: 'sibling' }]);
+      }),
+    undefined,
+    { concurrency: 1 }
+  );
+});
+
+test('C2 shared document expiry preserves lexical time and charges the submitted input (#77)', async () => {
+  for (const order of [pair, [...pair].reverse()]) {
+    const submitted: number[] = [];
+    jest.mocked(serviceRequest).mockImplementation(async (_, req, _op, timeout) =>
+      withRequest(async () => {
+        const input = JSON.parse(req.body!).input;
+        scope().budget.submitEmbedding(input.length, []);
+        submitted.push(scope().budget.used.embeddingInputs);
+        onCancel(() => wait(400));
+        await wait(5000);
+        throw new Error('expired');
+      }, timeout)
+    );
+    const page = await timed(() =>
+      withCall(
+        async () => {
+          const response = await read(order);
+          return {
+            ...response,
+            elapsed: performance.now(),
+            inputs: scope().budget.used.embeddingInputs,
+          };
+        },
+        undefined,
+        { callMs: 1000 }
+      )
+    );
+    expect(submitted).toEqual([1]);
+    expect(page.queries).toMatchObject(
+      order.map(query => ({ query, method: 'lexical', warnings: ['embedding_unavailable'] }))
+    );
+    expect(page.inputs).toBe(1);
+    expect(page.elapsed).toBeLessThan(1000);
+    expect(page.returnedAt).toBeLessThanOrEqual(1000);
+  }
+});
+
+class FixtureProvider extends BatchedSearchProvider {
+  readonly name = 'google' as const;
+  readonly displayName = 'fixture';
+  constructor(private links: string[] = []) {
+    super(4, log);
+  }
+  protected async searchSingle(query: string) {
+    scope().budget.queries(query);
+    const items = this.links.map(link => ({
+      title: query,
+      link,
+      displayLink: '',
+      formattedUrl: '',
+      snippet: '',
+    }));
+    return { query, result: { provider: this.name, items } };
+  }
+}
+
+test.each(['web', 'provider', 'manager'])(
+  'C9 %s settles two occurrences with one submission (#78)',
+  async route => {
+    if (route === 'manager') await cached(pair.join(' '));
+    for (const order of [pair, [...pair].reverse()]) {
+      const provider = new FixtureProvider();
+      jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(provider);
+      await withCall(
+        async () => {
+          if (route === 'manager') {
+            const manager = (await SimilaritySearchManager.create(log))!;
+            try {
+              const result = await manager.searchMultiple(order, url, 1);
+              expect(result.attempts[order.indexOf('needle')]).toMatchObject([{ score: 1 }]);
+              expect(result.attempts[order.indexOf('sibling')]).toBeUndefined();
+            } finally {
+              await manager.close();
+            }
+          } else {
+            const response =
+              route === 'web'
+                ? JSON.parse((await handleWebSearch({ query: order }, log)).content[0].text)
+                : await provider.search(order);
+            expect(response.queries).toMatchObject(
+              order.map(query =>
+                query === 'needle'
+                  ? { query, result: { provider: 'google' } }
+                  : { query, error: { code: 'limit_exceeded' } }
+              )
+            );
+          }
+          expect(scope().budget.used.queries).toBe(1);
+        },
+        undefined,
+        { queries: 1 }
+      );
+    }
+  }
+);
+
+test.each([1, 2])(
+  'C7 failed transient embedding charges each of %i lexical queries once (#79)',
+  async count => {
+    for (const order of [pair, [...pair].reverse()]) {
+      const queries = order.slice(0, count);
+      embeddings(() => [0, 0]);
+      await withCall(async () => {
+        const page = await read(queries);
+        expect(page.queries).toMatchObject(
+          queries.map(query => ({ query, method: 'lexical', warnings: ['embedding_unavailable'] }))
+        );
+        expect(scope().budget.used.queries).toBe(count);
+        expect(scope().budget.used.embeddingInputs).toBe(count === 1 ? 2 : 1);
+      });
+    }
+  }
+);
+
+test.each(['\u0001', '"', '漢'])(
+  '§9 web serialized evidence includes framing and escapes %j (#80)',
+  async point => {
+    const links = [url + '/a', url + '/b', url + '/c'];
+    jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new FixtureProvider(links));
+    jest
+      .mocked(fetchUrl)
+      .mockResolvedValue({ statusCode: 200, bodyText: 'needle' + point.repeat(5000) });
+    const serialized = (await handleWebSearch({ query: 'needle' }, log)).content[0].text;
+    const items = JSON.parse(serialized).queries[0].result.items;
+    expect(items).toHaveLength(3);
+    expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(24576);
+    expect(Math.ceil(serialized.length / 4)).toBeLessThanOrEqual(2000);
+    expect(items.every((item: any) => item.truncated)).toBe(true);
+    for (const item of items) {
+      const text = item.inPageMatchingReferences.relevantChunks[0].text;
+      expect(text.startsWith('needle')).toBe(true);
+      expect(text.length).toBeLessThanOrEqual(3200);
+    }
+  }
+);
+
+test('C7 direct owner positions include unfunded occurrences (#86)', async () => {
+  for (const order of [pair, [...pair].reverse()]) {
+    await withCall(
+      async () => {
+        const batch = await retrieval.settleQueries(order, async query => {
+          scope().budget.queries(query);
+          return query;
+        });
+        expect(batch.budgets).toHaveLength(2);
+        expect(batch.budgets[order.indexOf('sibling')]).toBeUndefined();
+        expect(batch.budgets[order.indexOf('needle')]?.used.queries).toBe(1);
+      },
+      undefined,
+      { queries: 1 }
+    );
+  }
+});
+
+test('C7 direct output charges only admitted UTF-8 bytes to the ranking owners (#81)', async () => {
+  const text = 'needle sibling '.repeat(300);
+  await cached(text);
+  for (const order of [pair, [...pair].reverse()]) {
+    await withCall(async () => {
+      const page = await read(order);
+      expect(page.queries[order.indexOf('needle')].results[0].text).toHaveLength(2800);
+      expect(page.queries[order.indexOf('sibling')].results[0].text).toHaveLength(400);
+      expect(scope().budget.used.textBytes).toBe(4500 + 14 + 3200);
+    });
+  }
+});
+test('C7 web charges delivered evidence once after truncation (#81)', async () => {
+  const provider = new FixtureProvider([url]);
+  jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(provider);
+  jest.mocked(fetchUrl).mockResolvedValue({ statusCode: 200, bodyText: 'needle'.repeat(800) });
+  const entry = await provider.search('needle');
+  const cost = Buffer.byteLength(JSON.stringify(entry.queries[0]));
+  await withCall(async () => {
+    const page = JSON.parse((await handleWebSearch({ query: 'needle' }, log)).content[0].text);
+    expect(
+      page.queries[0].result.items[0].inPageMatchingReferences.relevantChunks[0].text
+    ).toHaveLength(3200);
+    expect(scope().budget.used.textBytes).toBe(cost + 13 + 3200);
+  });
+});
+
+test.each(['needle', 'sibling'])(
+  'C1 delivered text stays with its owner when %s fails (#82)',
+  async failed => {
+    await cached('x'.repeat(4500));
+    const other = pair.find(q => q !== failed)!;
+    for (const order of [pair, [...pair].reverse()]) {
+      embeddings();
+      const control = await read(order);
+      embeddings(q => (q === failed ? [0, 0] : [1, 0]));
+      const degraded = await read(order);
+      expect(degraded.queries[order.indexOf(failed)].warnings).toContain('embedding_unavailable');
+      const before = control.queries[order.indexOf(other)];
+      expect(before.results[0].text).toHaveLength(other === 'needle' ? 2800 : 400);
+      expect(degraded.queries[order.indexOf(other)]).toEqual(before);
+    }
+  }
+);
+
+test('C1 web delivered escaped text is independent of sibling failure (#82)', async () => {
+  for (const order of [pair, [...pair].reverse()]) {
+    const get = async (fail: boolean) => {
+      jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new FixtureProvider([url]));
+      jest.mocked(fetchUrl).mockResolvedValue({ statusCode: 200, bodyText: '"'.repeat(6000) });
+      embeddings(q => (fail && q === 'needle' ? [0, 0] : [1, 0]));
+      const page = JSON.parse((await handleWebSearch({ query: order }, log)).content[0].text);
+      return page.queries[order.indexOf('sibling')].result.items[0].inPageMatchingReferences
+        .relevantChunks[0].text;
+    };
+    const control = await get(false);
+    expect(control.length).toBeGreaterThan(0);
+    expect((await get(true)).length).toBe(control.length);
+  }
+});
+
+test.each([
+  ['é', 'e\u0301'],
+  ['z', 'a'],
+])('C4 evidence ties use code units for %s and %s (#83)', async (last, first) => {
+  for (const order of [
+    [first, last],
+    [last, first],
+  ]) {
+    const rows = order.map(query => ({ query, source: url, text: 'x'.repeat(4000), score: 1 }));
+    const portions = await withCall(async () =>
+      settleEvidence(rows, { bytes: 24576, tokens: 2000 })
+    );
+    expect(portions[order.indexOf(first)].text).toHaveLength(2800);
+    expect(portions[order.indexOf(last)].text).toHaveLength(400);
+  }
+});
+
+test('C3 semantic work cannot spend admitted lexical output at 1069/1070 ms (#84)', async () => {
+  jest.mocked(fetchUrl).mockImplementation(async () => {
+    await wait(800);
+    return { statusCode: 200, bodyText: pair.join(' ') };
+  });
+  for (const order of [pair, [...pair].reverse()]) {
+    for (const callMs of [1069, 1070, 1500]) {
+      const page = await timed(() =>
+        withCall(
+          async () => {
+            const result = await read(order);
+            return { ...result, used: scope().budget.used };
+          },
+          undefined,
+          { callMs, textBytes: 35, concurrency: 1 }
+        )
+      );
+      expect(page.queries).toMatchObject(
+        order.map(query => ({ query, results: [{ text: 'needle sibling' }] }))
+      );
+      expect(page.used.textBytes).toBe(35);
+      expect(page.used.queries).toBe(2);
+    }
+  }
+});
+test('C3 later partial windows preserve every millisecond across 100 ms', async () => {
+  for (const order of [pair, [...pair].reverse()]) {
+    const later = [];
+    for (const callMs of [1222, 1223, 1230, 1300]) {
+      const { slices } = await web(order, callMs, 700);
+      later.push(slices.sibling);
+    }
+    expect(later).toEqual([99, 100, 107, 170]);
+  }
+});
+
+test('C5 sorted crawl progress uses visit position (#85)', async () => {
+  const links = ['z', 'y', 'x', 'w', 'v', 'a'].map(s => url + '/' + s);
+  jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new FixtureProvider(links));
+  const progress: number[] = [];
+  await handleWebSearch({ query: 'needle', resultsPerQuery: 6 }, log, {
+    sendProgress: async (n, total) => {
+      expect(total).toBe(100);
+      progress.push(n);
+    },
+  });
+  expect(progress).toEqual([0, 20, 43, 67, 100]);
+});
+
+test('C7 output retains the original owners after both submissions are spent', async () => {
+  await cached('needle sibling'.padEnd(420, 'x'));
+  for (const order of [pair, [...pair].reverse()]) {
+    const page = await withCall(() => read(order), undefined, { queries: 2, textBytes: 1000 });
+    expect(page.queries).toMatchObject(
+      order.map(query => ({ query, ...hybrid, results: [], note: 'limit_exceeded' }))
+    );
+  }
+});
+
+test('C1 continuation cannot inherit an empty sibling source share (#82)', async () => {
+  for (const order of [pair, [...pair].reverse()]) {
+    const run = (empty: boolean) =>
+      withCall(async () =>
+        settleEvidence(
+          order.map(query => ({
+            query,
+            source: url,
+            score: query === 'sibling' ? 0.96 : 0.64,
+            text: empty && query === 'sibling' ? '' : 'x'.repeat(4000),
+          })),
+          { bytes: 24576, tokens: 2000 }
+        )
+      );
+    const full = await run(false);
+    expect(full[order.indexOf('sibling')].text).toHaveLength(2800);
+    expect(full[order.indexOf('needle')].text).toHaveLength(400);
+    const empty = await run(true);
+    expect(empty[order.indexOf('needle')].text.length).toBe(400);
+  }
+});
+
+test('§9 rank reserves a preference across distinct sources before spending the pool', async () => {
+  const portions = await withCall(async () =>
+    settleEvidence(
+      [
+        { query: 'a', source: url, text: 'a'.repeat(4000), score: 0.64 },
+        { query: 'z', source: url + '/second', text: 'b'.repeat(4000), score: 0.96 },
+      ],
+      { bytes: 24576, tokens: 800 }
+    )
+  );
+  expect(portions.map(row => row.text.length)).toEqual([400, 2800]);
+});
+
+test('§9 optional provider data cannot displace admitted evidence (#80)', async () => {
+  class FullProvider extends FixtureProvider {
+    protected async searchSingle(query: string) {
+      const row = await super.searchSingle(query);
+      return {
+        ...row,
+        result: { ...row.result, raw: query === 'needle' ? 'x'.repeat(25000) : 'ok' },
+      };
+    }
+  }
+  jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new FullProvider([url]));
+  const serialized = (await handleWebSearch({ query: pair, minimal: false }, log)).content[0].text;
+  expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(24576);
+  expect(Math.ceil(serialized.length / 4)).toBeLessThanOrEqual(2000);
+  expect(JSON.parse(serialized).queries).toMatchObject(
+    pair.map(query => ({
+      query,
+      result: { items: [{ inPageMatchingReferences: { relevantChunks: [{ score: 1 }] } }] },
+    }))
+  );
+});
+
+test('C9 mandatory framing exhaustion is local to the oversized provider entry (#80)', async () => {
+  class LongProvider extends FixtureProvider {
+    protected async searchSingle(query: string) {
+      const row = await super.searchSingle(query);
+      if (query === 'needle') row.result.items[0].snippet = 'x'.repeat(25000);
+      return row;
+    }
+  }
+  for (const order of [pair, [...pair].reverse()]) {
+    jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new LongProvider([url]));
+    const serialized = (await handleWebSearch({ query: order }, log)).content[0].text;
+    expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(24576);
+    expect(Math.ceil(serialized.length / 4)).toBeLessThanOrEqual(2000);
+    const entries = JSON.parse(serialized).queries;
+    expect(entries).toHaveLength(2);
+    expect(entries[order.indexOf('needle')].result.truncated).toBe(true);
+    expect(entries[order.indexOf('sibling')].result.items[0].retrieval.method).toBe('hybrid');
+  }
 });
 
 const vectors = [
@@ -493,7 +977,10 @@ test.each(['fresh', '304', 'transient'])(
     for (const order of [pair, [...pair].reverse()]) {
       const result = await withCall(async () => {
         scope().budget.charge('queries', 3);
-        const page = await read(order);
+        const page = await read(order, route === 'fresh');
+        const fetch = jest.mocked(fetchUrl).mock;
+        expect(fetch.calls.at(-1)?.[1]?.etag).toBe(route === '304' ? 'v1' : undefined);
+        expect((await fetch.results.at(-1)?.value).statusCode).toBe(route === '304' ? 304 : 200);
         expect(scope().budget.used.queries).toBe(4);
         return page;
       });

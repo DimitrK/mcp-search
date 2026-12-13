@@ -55,7 +55,7 @@ class SearchBatch extends Map<string, ConsolidatedChunk[]> {
   constructor(
     queries: string[],
     readonly attempts: (ConsolidatedChunk[] | undefined)[],
-    readonly budgets: Budget[]
+    readonly budgets: (Budget | undefined)[]
   ) {
     super();
     queries.forEach((query, i) => this.set(query, attempts[i] ?? []));

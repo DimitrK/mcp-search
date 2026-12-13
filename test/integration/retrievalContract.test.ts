@@ -580,7 +580,10 @@ test.each(replaySeeds)('direct 304 output shares seed %i (#65, #67)', async seed
       { id: 'large', text: 'a'.repeat(420), tokens: 120, embedding: [1, 0] },
       { id: 'small', text: small, tokens: 120, embedding: [0, 1] },
     ],
-    { document: { etag: '"contract"', content_hash: 'contract' } }
+    {
+      document: { etag: '"contract"', content_hash: 'contract' },
+      embeddingConfig: { modelName: original.EMBEDDING_MODEL_NAME!, dimension: 2 },
+    }
   );
   const attempt = (order: string[], fail: boolean) =>
     withCall(

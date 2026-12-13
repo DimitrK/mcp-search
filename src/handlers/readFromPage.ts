@@ -14,7 +14,13 @@ import {
   scope,
   checkDeadline,
 } from '../core/security/budget';
-import { flows, admitRecord, eligibleRecord, hasDecision } from '../core/security/policy';
+import {
+  flows,
+  admitRecord,
+  eligibleRecord,
+  hasDecision,
+  admittedIndexDimension,
+} from '../core/security/policy';
 import { createEmbeddingProvider } from '../core/vector/embeddingProvider';
 import { assertPublicHttpUrl } from '../core/security/publicHttpUrl';
 import type pino from 'pino';
@@ -53,10 +59,15 @@ async function acquirePageRead(url: string, log: pino.Logger): Promise<() => voi
   pendingReadsByUrl.set(url, pending);
   if (previous) log.debug({ reason: 'page_wait' });
   await previous;
-  return () => {
+  const { signal } = scope();
+  const finish = () => {
+    signal.removeEventListener('abort', finish);
     if (pendingReadsByUrl.get(url) === pending) pendingReadsByUrl.delete(url);
     release();
   };
+  if (signal.aborted) finish();
+  else signal.addEventListener('abort', finish, { once: true });
+  return finish;
 }
 
 function findResponse(
@@ -142,6 +153,13 @@ export async function handleReadFromPage(
 
 type Matches = ReadFromPageOutputType['queries'];
 
+function outputBytes(chunks: RelevantChunkType[]) {
+  return chunks.reduce(
+    (sum, chunk) => sum + textBytes(chunk.text) + textBytes(chunk.sectionPath),
+    0
+  );
+}
+
 // Share document vectors, never query failures. Preserve the single-query
 // mixed POST (and its retry accounting) when no sibling can be affected.
 async function rankTransient(chunks: RelevantChunkType[], settlement: Settlement, max: number) {
@@ -162,7 +180,10 @@ async function rankTransient(chunks: RelevantChunkType[], settlement: Settlement
       const units = docs.map(v => unitVector(v, dimension));
       return { docs: units, dimension, squaredNorms: units.map(v => dot(v, v)) };
     };
-    const shared = queries.length > 1 ? prepare(await provider.embed(texts)) : undefined;
+    const shared =
+      queries.length > 1
+        ? prepare(await settlement.embedDocuments(() => provider.embed(texts)))
+        : undefined;
     return await settleQueries(settlement, async query => {
       const [queryVector, ...mixed] = shared
         ? await provider.embed([query], 1, shared.dimension)
@@ -197,6 +218,14 @@ async function retrieve(
   const { budget } = scope();
   const policy = flows(env);
   const { queries, requested } = settlement;
+  // Protect an already eligible lexical response while vector batches run.
+  // Reserve only within the fixed share, and release before actual billing.
+  const reserveLexical = (chunks: RelevantChunkType[]) =>
+    settlement.reserveLexical(
+      queries.map(query =>
+        outputBytes(resolveQuery(query, undefined, chunks, input.maxResults).results)
+      )
+    );
   const warnings: WarningCode[] = [];
   let note: string | undefined;
   const degraded = () => {
@@ -234,6 +263,7 @@ async function retrieve(
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let eligible: RelevantChunkType[] | undefined;
   let semantic: SemanticAttempts = [];
+  let unconfigured = false;
   let manager: SimilaritySearchManager | null = null;
   try {
     if (response.notModified) {
@@ -245,7 +275,11 @@ async function retrieve(
       budget.charge('chunks', cachedChunks.length);
       for (const chunk of cachedChunks)
         budget.charge('textBytes', textBytes(chunk.text) + textBytes(chunk.section_path));
-      if (queries.length) {
+      reserveLexical(
+        cachedChunks.map(c => ({ id: c.id, text: c.text, sectionPath: c.section_path?.split('|') }))
+      );
+      unconfigured = admittedIndexDimension(url) === 0;
+      if (queries.length && !unconfigured) {
         manager = await SimilaritySearchManager.create(log, { correlationId });
       }
     } else {
@@ -280,6 +314,7 @@ async function retrieve(
         text,
         sectionPath: sectionPath.length ? [sectionPath.join(' > ')] : undefined,
       }));
+      reserveLexical(local);
       const canEmbed =
         policy.embed &&
         chunks.length + Number(queries.length > 0) <= budget.remaining('embeddingInputs');
@@ -289,12 +324,14 @@ async function retrieve(
           checkDeadline();
           manager = await SimilaritySearchManager.create(log, { correlationId });
           if (!manager) throw new EmbeddingError('unavailable');
-          await manager.storeWithEmbeddings(url, chunks, { correlationId, document: fields });
+          const store = () =>
+            manager!.storeWithEmbeddings(url, chunks, { correlationId, document: fields });
+          if (queries.length) await settlement.embedDocuments(store);
+          else await store();
           admitRecord(key, fields.content_hash);
         } catch {
           checkDeadline();
           if (!queries.length) degraded();
-          settlement.chargeLexical();
           eligible = local;
         }
       } else {
@@ -306,7 +343,7 @@ async function retrieve(
           } catch {
             checkDeadline();
           }
-        } else settlement.chargeLexical();
+        }
       }
     }
     if (!eligible) {
@@ -329,7 +366,7 @@ async function retrieve(
         } catch {
           checkDeadline();
         }
-      } else settlement.chargeLexical();
+      }
       if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
       const all = cachedChunks ?? (await getAllChunksByUrl(url, { correlationId }));
       eligible = all.map(c => ({
@@ -346,28 +383,29 @@ async function retrieve(
         throw new DatabaseError('index_invalidated');
     }
 
+    settlement.chargeLexical();
     const results: Matches = requested.length
       ? requested.map(({ query, index }) =>
-          resolveQuery(query, semantic[index], index < 0 ? undefined : eligible, input.maxResults)
+          resolveQuery(
+            query,
+            semantic[index],
+            index < 0 ? undefined : eligible,
+            input.maxResults,
+            unconfigured
+          )
         )
       : [{ query: '', results: eligible }];
     if (results.some(entry => entry.warnings?.includes('embedding_unavailable'))) degraded();
     if (allPathsMissed(results)) note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
-    // Shared page work is already paid for. Debit returned text against
-    // the same occurrence that paid for its query vector, including retries.
-    const owners = settlement.slots;
-    results.forEach((entry, i) => {
-      const bytes = entry.results.reduce(
-        (sum, chunk) => sum + textBytes(chunk.text) + textBytes(chunk.sectionPath),
-        0
-      );
-      const owner = owners[requested[i]?.index]?.child ?? budget;
-      if (requested.length > 1 && bytes > owner.remaining('textBytes')) {
-        // Ranking completed. Preserve its method, outcome and warnings.
-        entry.results = [];
-        entry.note = 'limit_exceeded';
-      } else owner.charge('textBytes', bytes);
-    });
+    const payload: ReadFromPageOutputType = {
+      url: input.url,
+      title: document.metadata ? document.metadata.title : document.title ?? null,
+      ...(input.includeMetadata && { metadata: document.metadata ?? null }),
+      lastCrawled: document.last_crawled ?? new Date().toISOString(),
+      queries: results,
+      note,
+      ...(warnings.length && { warnings }),
+    };
     if (requested.length && !budget.allowance)
       deliverEvidence(
         results.map((entry, occurrence) => ({
@@ -378,17 +416,27 @@ async function retrieve(
           truncate: () => {
             entry.note = 'truncated';
           },
-        }))
+        })),
+        payload,
+        settlement.owners,
+        (occurrence, omitEvidence) => {
+          const entry = results[occurrence];
+          return omitEvidence ? { ...entry, results: [], note: 'limit_exceeded' } : entry;
+        }
       );
-    const payload: ReadFromPageOutputType = {
-      url: input.url,
-      title: document.metadata ? document.metadata.title : document.title ?? null,
-      ...(input.includeMetadata && { metadata: document.metadata ?? null }),
-      lastCrawled: document.last_crawled ?? new Date().toISOString(),
-      queries: results,
-      note,
-      ...(warnings.length && { warnings }),
-    };
+    // Web enrichment is intermediate. Its final allocation and debit happen
+    // together after the provider's other links have settled.
+    if (!budget.allowance) {
+      const owners = settlement.owners;
+      results.forEach((entry, i) => {
+        const bytes = outputBytes(entry.results);
+        const owner = owners[i] ?? budget;
+        if (requested.length > 1 && bytes > owner.remaining('textBytes')) {
+          entry.results = [];
+          entry.note = 'limit_exceeded';
+        } else owner.charge('textBytes', bytes);
+      });
+    }
     const notify = async () => context?.sendProgress(100, 100, 'completed');
     void notify().catch(() => {});
     return {

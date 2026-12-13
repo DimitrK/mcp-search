@@ -13,13 +13,16 @@ export async function settleQueries<T>(
 ) {
   // The page resolver already owns the mapping back to requested positions.
   // Direct callers need that mapping here, including unfunded occurrences.
-  const { settled, slots } =
+  const { settled, budgets } =
     input instanceof Settlement
-      ? { settled: await input.run(rank, concurrency), slots: input.slots }
+      ? {
+          settled: await input.run(rank, concurrency),
+          budgets: input.slots.map(slot => slot.child),
+        }
       : await settleQueryBatch(input, rank, concurrency);
   return {
     attempts: settled.map(result => (result.status === 'fulfilled' ? result.value : undefined)),
-    budgets: slots.map(slot => slot.child),
+    budgets,
   };
 }
 
@@ -45,7 +48,8 @@ export function resolveQuery(
   query: string,
   semantic: SemanticChunk[] | undefined,
   eligible: RelevantChunkType[] | undefined,
-  max: number
+  max: number,
+  unconfigured = false
 ): Entry {
   if (!eligible) return { query, ...outcomes.stopped, results: [] };
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -54,6 +58,16 @@ export function resolveQuery(
     const text = chunk.text.toLowerCase();
     return terms.some(term => text.includes(term));
   });
+  // An unconfigured index cannot establish absence, even on a 304.
+  if (unconfigured && !lexical.length)
+    return {
+      query,
+      outcome: 'not_attempted',
+      method: 'lexical',
+      note: 'embedding_unavailable',
+      warnings: ['embedding_unavailable'],
+      results: [],
+    };
   const state = semantic === undefined ? 'unavailable' : semantic.length ? 'hit' : 'miss';
   const row = outcomes[state][lexical.length ? 'hit' : 'miss'];
   // Semantic rank and scores take precedence, even for an overlapping hit.

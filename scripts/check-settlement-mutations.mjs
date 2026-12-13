@@ -12,14 +12,20 @@ const mutations = [
     'C2 #69',
     budget,
     'expired crawl',
-    ['this.parent && !this.allowance', 'this.parent'],
-    ['budget.allowance && current.parent', 'budget.allowance && current.parent && !current.page'],
+    ['this.parent && (!pages || !this.allowance)', 'this.parent'],
+    [
+      '(budget.allowance || current.documentEmbedding) && current.parent',
+      'budget.allowance && current.parent && !current.page',
+    ],
   ],
   [
     'C2 #70',
     budget,
     'direct ranking publishes',
-    ['budget.allowance && current.parent', 'budget.allowance && current.parent && !current.page'],
+    [
+      '(budget.allowance || current.documentEmbedding) && current.parent',
+      'budget.allowance && current.parent && !current.page',
+    ],
   ],
   ['C3 #72', budget, 'C3 a new rate', ["this.rate && unit === 'textBytes' && base < 400", 'false']],
   [
@@ -46,6 +52,133 @@ const mutations = [
   ['C8', evidence, 'C8 continuation', ['cursor: offset + delivered', 'cursor: offset']],
   ['C9 #65', read, 'C9 one funded', ['requested.length > 1', 'queries.length > 1']],
   ['§9', evidence, '§9 rank', ['[preference, Infinity]', '[Infinity]']],
+  [
+    'C2 page slot alone',
+    budget,
+    'page-scoped settlement',
+    ['this.parent && (!pages || !this.allowance)', 'this.parent'],
+  ],
+  [
+    'C3 later partial',
+    budget,
+    'later partial windows',
+    [
+      'Math.floor(Math.min(width, available - offset) / batches[i])',
+      'Math.floor(Math.min(width, available - offset) / batches[i]) % (i ? 100 : Infinity)',
+    ],
+  ],
+  ['C4 query tie', evidence, 'C4 evidence ties', ['compare(a.query, b.query) ||', '']],
+  [
+    'C7 reconstructed',
+    read,
+    'C7 output retains',
+    ['const owners = settlement.owners;', 'const owners = new Settlement(queries).owners;'],
+  ],
+  [
+    '§9 web bypass',
+    web,
+    'web serialized evidence',
+    ['    deliverEvidence(', '    if (false) deliverEvidence('],
+  ],
+  [
+    'C6 #74',
+    read,
+    'unconfigured 304',
+    ['unconfigured = admittedIndexDimension(url) === 0;', 'unconfigured = false;'],
+  ],
+  [
+    'C2 #75',
+    budget,
+    'concurrent direct searches',
+    ['this.parent && (!pages || !this.allowance)', 'this.parent && !this.allowance'],
+  ],
+  [
+    'C2 #76 lock',
+    read,
+    'same-URL owner releases',
+    ["else signal.addEventListener('abort', finish, { once: true });", ''],
+  ],
+  [
+    'C2 #76 transport',
+    budget,
+    'same-URL owner releases',
+    ["signal?.addEventListener('abort', release, { once: true });", ''],
+  ],
+  [
+    'C2 #77',
+    budget,
+    'shared document expiry',
+    [
+      '(budget.allowance || current.documentEmbedding) && current.parent',
+      'budget.allowance && current.parent',
+    ],
+  ],
+  [
+    'C9 #78',
+    budget,
+    'C9 web settles',
+    ['list.length <= ceilings.queries &&', 'list.length <= this.limits.queries &&'],
+  ],
+  [
+    'C7 #79',
+    budget,
+    'failed transient embedding',
+    ['if (!child.used.queries) child.queries(this.queries[index]);', ''],
+  ],
+  [
+    '§9 #80',
+    evidence,
+    'web serialized evidence',
+    [
+      'allocate(selected, capacity, sourceLimit)',
+      'allocate(selected, {bytes:responseBytes,tokens:responseTokens}, sourceLimit)',
+    ],
+  ],
+  [
+    'C7 #81',
+    read,
+    'direct output charges',
+    [
+      'if (requested.length && !budget.allowance)',
+      'const requestedBytes = results.map(e=>outputBytes(e.results)); if (requested.length && !budget.allowance)',
+    ],
+    ['const bytes = outputBytes(entry.results);', 'const bytes = requestedBytes[i];'],
+  ],
+  [
+    'C1 #82',
+    evidence,
+    'delivered text stays|web delivered escaped',
+    ['allocate(selected, capacity, sourceLimit)', 'allocate(selected, capacity)'],
+  ],
+  [
+    'C1 continuation #82',
+    evidence,
+    'C1 continuation',
+    ['Math.min(grant, Math.floor(floor / sources.size))', 'Math.floor(floor / sources.size)'],
+  ],
+  [
+    'C4 #83',
+    evidence,
+    'C4 evidence ties',
+    ['compare(a.query, b.query)', 'a.query.localeCompare(b.query)'],
+  ],
+  [
+    'C1 transfer #82',
+    evidence,
+    'delivered text stays|web delivered escaped',
+    [
+      'allocate(selected, capacity, sourceLimit)',
+      'allocate(selected, capacity, new Set(rows.map(r=>r.occurrence)).size === 1 ? sourceTokens : sourceLimit)',
+    ],
+  ],
+  ['C3 #84', budget, '1069/1070', ['child.reserveOutput(this.output[index] ?? 0);', '']],
+  ['C5 #85', web, 'sorted crawl progress', ['state.next / 3', 'index / 3']],
+  [
+    'C7 #86',
+    budget,
+    'direct owner positions',
+    ['budgets: settlement.owners', 'budgets: settlement.slots.map(slot=>slot.child)'],
+  ],
 ];
 
 function replay(id, paths, pattern, edits, baseline) {
@@ -95,7 +228,22 @@ function replay(id, paths, pattern, edits, baseline) {
       failures.map(a => a.fullName).join(' | ')
     );
 }
-if (process.argv.includes('--baseline')) {
+if (process.argv.includes('--round13-baseline')) {
+  replay(
+    'Round 13 controls',
+    [
+      budget,
+      read,
+      web,
+      evidence,
+      'core/similarity/retrieval',
+      'core/similarity/similaritySearchManager',
+    ],
+    '#(7[4-9]|8[0-6])\\b',
+    [],
+    '0002ad6'
+  );
+} else if (process.argv.includes('--baseline')) {
   replay(
     'Supplemental baseline',
     [

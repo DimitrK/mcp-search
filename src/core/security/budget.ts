@@ -14,6 +14,8 @@ export interface QueryRate {
 }
 interface QueryAllowance extends Readonly<Record<Unit, number>> {
   readonly lexicalTimeReserved: boolean;
+  readonly rank: number;
+  readonly count: number;
 }
 export function requireLimit(ok: boolean): asserts ok {
   if (!ok) throw new ControlError('limit_exceeded');
@@ -34,6 +36,11 @@ export class Budget {
     browserRequests: 0,
     imageBytes: 0,
   };
+  private reservedText = 0;
+  reserveOutput(bytes: number) {
+    // An entry that already exceeds its share was never deliverable.
+    this.reservedText = bytes <= this.remaining('textBytes') + this.reservedText ? bytes : 0;
+  }
   private active = 0;
   private activePages = 0;
   constructor(
@@ -55,8 +62,9 @@ export class Budget {
   }
   remaining(unit: Unit): number {
     // A partition may be empty even though configured limits are positive.
-    if (this.allowance) return this.allowance[unit] - this.used[unit];
-    const capacity = this.limits[unit];
+    const reserved = unit === 'textBytes' ? this.reservedText : 0;
+    if (this.allowance) return this.allowance[unit] - this.used[unit] - reserved;
+    const capacity = this.limits[unit] - reserved;
     return Math.min(capacity - this.used[unit], this.parent?.remaining(unit) ?? Infinity);
   }
   charge(unit: Unit, count = 1) {
@@ -85,7 +93,7 @@ export class Budget {
   validateQueryShape(input?: string | string[]) {
     const list = Array.isArray(input) ? input : input === undefined ? [] : [input];
     requireLimit(
-      list.length <= this.limits.queries &&
+      list.length <= ceilings.queries &&
         list.every(q => Buffer.byteLength(q) <= this.limits.queryBytes)
     );
     return list.length;
@@ -106,10 +114,22 @@ export class Budget {
     checkDeadline();
     requireLimit(this[key] < this.limits.concurrency);
     this[key]++;
+    // Cancellation ends active transport. Its asynchronous release is tracked
+    // separately and must not occupy the next scheduled wave's slot.
+    const signal = !pages ? currentSignal() : undefined;
+    let active = true;
+    const release = () => {
+      if (active) this[key]--;
+      active = false;
+    };
+    signal?.addEventListener('abort', release, { once: true });
     try {
-      return await (this.parent && !this.allowance ? this.parent.slot(work, pages) : work());
+      return await (this.parent && (!pages || !this.allowance)
+        ? this.parent.slot(work, pages)
+        : work());
     } finally {
-      this[key]--;
+      signal?.removeEventListener('abort', release);
+      release();
     }
   }
 }
@@ -121,6 +141,7 @@ interface Scope {
   startup?: Set<Promise<unknown>>;
   pending?: Set<Promise<unknown>>;
   cleanupFailed?: boolean;
+  documentEmbedding?: boolean;
   releases?: Set<Promise<void>>;
   page?: { requests: number };
 }
@@ -266,7 +287,7 @@ async function runTimed<T>(
     extra?.removeEventListener('abort', cancel);
     parent?.removeEventListener('abort', cancel);
     controller.abort(completed);
-    if (budget.allowance && current.parent) {
+    if ((budget.allowance || current.documentEmbedding) && current.parent) {
       // Query clocks only cover work. Collect outstanding releases at the
       // outermost call, outside page slots, ranking and result publication.
       if (current.pending?.size || current.cleanupFailed) {
@@ -429,7 +450,7 @@ export function claimNavigation(url: string) {
 }
 export function lexicalReserveMs() {
   const { page, budget } = scope();
-  if (!page || budget.allowance?.lexicalTimeReserved) return 0;
+  if (!page || scope().documentEmbedding || budget.allowance?.lexicalTimeReserved) return 0;
   return Math.min(500, Math.ceil(budget.limits.pageMs / 4));
 }
 
@@ -447,6 +468,11 @@ export class Settlement {
   readonly queries: string[] = [];
   private readonly ranks: number[] = [];
   private issued?: Slot[];
+  private output: number[] = [];
+
+  reserveLexical(bytes: number[]) {
+    this.output = bytes;
+  }
 
   static forPage(input?: string | string[]) {
     const list = Array.isArray(input) ? input : input === undefined ? [] : [input];
@@ -454,8 +480,38 @@ export class Settlement {
     return new Settlement(list.filter(q => q.trim()));
   }
 
+  // Common document work belongs to the page. Keep its actual POST debits
+  // there, but expire it before the time reserved for lexical publication.
+  async embedDocuments<T>(work: () => Promise<T>) {
+    const { end, budget, signal, page } = this.parent;
+    const ms = Math.floor(end - performance.now()) - lexicalReserveMs();
+    if (ms <= 0) throw new TimeoutError('timeout', 0);
+    budget.reserveOutput(this.output.reduce((sum, n) => sum + n, 0));
+    try {
+      return await timed(
+        budget,
+        ms,
+        () => {
+          scope().documentEmbedding = true;
+          return work();
+        },
+        signal,
+        page
+      );
+    } finally {
+      budget.reserveOutput(0);
+    }
+  }
+
   chargeLexical() {
-    for (const { index, child } of this.slots) child.queries(this.queries[index]);
+    for (const { index, child } of this.slots) {
+      child.reserveOutput(0);
+      // A web provider has already submitted this occurrence. Only a
+      // further POST can debit it again during enrichment.
+      if (this.parent.budget.allowance && this.parent.budget.used.queries) continue;
+      // A mixed POST already debited its query, even if validation failed.
+      if (!child.used.queries) child.queries(this.queries[index]);
+    }
   }
 
   constructor(
@@ -508,6 +564,8 @@ export class Settlement {
       images = split('images');
     this.issued = this.ranks.map((rank, index) => {
       const allowance = Object.freeze({
+        rank,
+        count,
         queries: queries(rank),
         embeddingInputs: embeddingInputs(rank),
         pages: pages(rank),
@@ -516,9 +574,21 @@ export class Settlement {
         images: images(rank),
         lexicalTimeReserved: !!page,
       });
-      return { index, rank, child: new Budget({ concurrency: 1 }, budget, allowance) };
+      const child = new Budget({ concurrency: 1 }, budget, allowance);
+      child.reserveOutput(this.output[index] ?? 0);
+      return { index, rank, child };
     });
     return this.issued;
+  }
+
+  get owners() {
+    // Unfunded positions have no owner. Keep them empty so traversal visits
+    // only issued budgets and indexing stays aligned with attempts.
+    const owners = new Array<Budget>(this.requested.length);
+    this.requested.forEach(({ index }, position) => {
+      if (index >= 0) owners[position] = this.slots[index].child;
+    });
+    return owners;
   }
 
   private async schedule(concurrency: number) {
@@ -619,7 +689,7 @@ export async function settleQueryBatch<T>(
         reason: new ControlError('limit_exceeded'),
       }
   );
-  return { settled, slots: settlement.slots };
+  return { settled, slots: settlement.slots, budgets: settlement.owners };
 }
 
 export function withRequest<T>(work: () => Promise<T>, timeoutMs?: number) {
