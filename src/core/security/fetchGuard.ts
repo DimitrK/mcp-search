@@ -9,6 +9,7 @@ import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
 import { ControlError, HttpStatusError, UrlInputError } from '../errors';
 import {
   browserRequest,
+  claimNavigation,
   onCancel,
   track,
   withAcquisition,
@@ -186,6 +187,8 @@ export async function guardBrowserRoutes(context: BrowserContext, userAgent: str
   const { budget } = scope();
   let failure: unknown;
   let redirect: URL | undefined;
+  let expected: string | undefined;
+  const requestUrl = (target: string) => new URL(target).href.split('#')[0];
   context.on('page', page => {
     // One untrusted tab per operation. The image decoder runs in a separate context.
     if (context.pages().length > 1) {
@@ -225,8 +228,15 @@ export async function guardBrowserRoutes(context: BrowserContext, userAgent: str
             browserRequest();
             const request = route.request();
             if (request.method() !== 'GET') return await route.abort();
+            // Only the matching main request can spend goto's claim. Frames
+            // and script-initiated navigations must acquire their own page.
+            const planned =
+              request.isNavigationRequest() &&
+              expected === requestUrl(request.url()) &&
+              request.frame().parentFrame() === null;
+            if (planned) expected = undefined;
             const lane = next++ % lanes.length;
-            const task = lanes[lane].then(async () => {
+            const perform = async () => {
               check();
               const response = await followRedirects(
                 new URL(request.url()),
@@ -241,7 +251,7 @@ export async function guardBrowserRoutes(context: BrowserContext, userAgent: str
               if (request.isNavigationRequest() && request.url() !== response.url.href) {
                 // Never install redirected content under the starting origin. Chromium
                 // may bypass routing on a native redirect, so initiate a new navigation.
-                if (request.frame().parentFrame() === null) redirect = response.url;
+                if (planned) redirect = response.url;
                 return route.abort();
               }
               const headers: Record<string, string> = {};
@@ -256,7 +266,12 @@ export async function guardBrowserRoutes(context: BrowserContext, userAgent: str
                 if (typeof value === 'string') headers[key] = value;
               }
               await route.fulfill({ status: response.statusCode, headers, body: response.bytes });
-            });
+            };
+            const task = lanes[lane].then(() =>
+              request.isNavigationRequest() && !planned
+                ? withAcquisition('render', request.url(), undefined, perform)
+                : perform()
+            );
             lanes[lane] = task.catch(() => {});
             await task;
           } catch (error) {
@@ -274,7 +289,16 @@ export async function guardBrowserRoutes(context: BrowserContext, userAgent: str
   );
   return Object.assign(check, {
     async navigate(page: Page, url: string, timeout: number) {
-      const go = (target: string) => page.goto(target, { waitUntil: 'domcontentloaded', timeout });
+      check();
+      claimNavigation(new URL(url).href);
+      const go = async (target: string) => {
+        expected = requestUrl(target);
+        try {
+          return await page.goto(target, { waitUntil: 'domcontentloaded', timeout });
+        } finally {
+          expected = undefined;
+        }
+      };
       redirect = undefined;
       try {
         return await go(url);

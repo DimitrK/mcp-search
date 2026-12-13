@@ -1924,3 +1924,119 @@ test('pool rejects an identical deployment reset during asynchronous creation', 
     configure(settings);
     await expect(opening).rejects.toThrow('deployment_changed');
   }));
+
+async function navigationContext() {
+  let route!: (route: Route) => Promise<void>;
+  const guard = await guardBrowserContext({
+    on: jest.fn(),
+    routeWebSocket: async () => {},
+    route: async (_: string, handler: typeof route) => {
+      route = handler;
+    },
+  } as unknown as BrowserContext);
+  const request = async (target: string) => {
+    let aborted = false;
+    await route({
+      request: () => ({
+        method: () => 'GET',
+        isNavigationRequest: () => true,
+        url: () => target,
+        headers: () => ({}),
+        frame: () => ({ parentFrame: () => null }),
+      }),
+      abort: async () => {
+        aborted = true;
+      },
+      fulfill: async () => {},
+    } as unknown as Route);
+    guard();
+    if (aborted) throw new Error('aborted');
+  };
+  const goto = jest.fn(request);
+  return {
+    request,
+    goto,
+    navigate: (url: string) =>
+      guard.navigate({ goto } as unknown as import('playwright').Page, url, 1000),
+  };
+}
+
+test('independent browser navigations cannot reuse the HTTP page for another URL', async () => {
+  const hits: string[] = [];
+  const base = await fixture((req, res) => {
+    hits.push(req.url!);
+    res.end('ok');
+  }, true);
+  await withCall(
+    () =>
+      withPage(async token => {
+        await fetchUrl(base + '/initial', {}, token);
+        for (const path of ['/pageA', '/pageB']) {
+          const browser = await navigationContext();
+          await expect(browser.navigate(base + path)).rejects.toThrow('limit_exceeded');
+          expect(browser.goto).not.toHaveBeenCalled();
+        }
+        await (await navigationContext()).navigate(base + '/initial');
+        expect(scope().budget.used.pages).toBe(1);
+      }),
+    undefined,
+    { pages: 1 }
+  );
+  expect(hits).toEqual(['/initial', '/initial']);
+});
+
+test('browser-initiated navigation cannot replay the fulfilled main request', async () => {
+  let hits = 0;
+  const url =
+    (await fixture((_req, res) => {
+      hits++;
+      res.end('ok');
+    }, true)) + '/';
+  await withCall(
+    () =>
+      withPage(async () => {
+        const browser = await navigationContext();
+        await browser.navigate(url);
+        await expect(browser.request(url)).rejects.toThrow('limit_exceeded');
+      }),
+    undefined,
+    { pages: 1 }
+  );
+  expect(hits).toBe(1);
+});
+
+test('browser redirect continues the single claimed navigation only at the resolved URL', async () => {
+  const hits: string[] = [];
+  const base = await fixture((req, res) => {
+    hits.push(req.url!);
+    if (req.url === '/start') return res.writeHead(302, { location: '/end' }).end();
+    res.end('ok');
+  }, true);
+  await withCall(
+    () =>
+      withPage(async () => {
+        const browser = await navigationContext();
+        await browser.navigate(base + '/start');
+        expect(scope().budget.used).toMatchObject({ pages: 1, browserRequests: 3 });
+        await expect(browser.navigate(base + '/start')).rejects.toThrow('limit_exceeded');
+      }),
+    undefined,
+    { pages: 1 }
+  );
+  expect(hits).toEqual(['/start', '/end', '/end']);
+});
+
+test('browser-initiated navigation spends a spare page before transport', async () => {
+  const hits: string[] = [];
+  const base = await fixture((req, res) => {
+    hits.push(req.url!);
+    res.end('ok');
+  }, true);
+  await withPage(async () => {
+    const browser = await navigationContext();
+    await browser.navigate(base + '/first');
+    await browser.request(base + '/second');
+    expect(scope().budget.used.pages).toBe(2);
+  });
+  expect(hits).toEqual(['/first', '/second']);
+});

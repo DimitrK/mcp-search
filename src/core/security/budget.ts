@@ -226,6 +226,7 @@ const units = new WeakMap<
     url?: string;
     http?: boolean;
     render?: boolean;
+    navigated?: boolean;
   }
 >();
 
@@ -250,13 +251,24 @@ export function withAcquisition<T>(
   token: PageToken | undefined,
   work: () => Promise<T>
 ) {
-  if (token === undefined) return withPage(work);
+  if (token === undefined) return withPage(issued => withAcquisition(stage, url, issued, work));
   const { page } = scope();
   const unit = page && units.get(page);
   requireLimit(!!unit && unit.token === token && !unit[stage] && (!unit.url || unit.url === url));
   unit.url = url;
   unit[stage] = true;
   return work();
+}
+// SPA rendering may already own the render stage for setContent. Allow
+// exactly one navigation within it, shared across every context on the page.
+export function claimNavigation(url: string) {
+  checkDeadline();
+  const { page } = scope();
+  const unit = page && units.get(page);
+  requireLimit(!!unit && !unit.navigated && (!unit.url || unit.url === url));
+  unit.url = url;
+  unit.render = true;
+  unit.navigated = true;
 }
 export function withRequest<T>(work: () => Promise<T>, timeoutMs?: number) {
   const { budget, signal, page } = scope();
