@@ -623,3 +623,115 @@ Jest exited 1 with the single #26 failure above. The full log is in `tmp/r13-ful
 Before editing production code at `757a9da`, seed 14056 swept 64 settlements and 2,734 fixture/pool pairs, each in both caller orders. A temporary Jest transform observed the existing sorted array immediately after sorting and replaced group indices with query strings in the observation only. The property failed on 1,754 distinct pairs. Overlapping counts were 1,746 inconsistent rank traces under caller reversal, 712 changed deliveries, 666 missed first openings, 37 missed affordable reference openings on identical provider copies and eight incomplete deliveries where all evidence fit. The parent log is `tmp/r14-legacy.log`.
 
 The separate finding run had 10 failed and one passed. The crossed-title #52 test passed on the parent and failed with the candidate path comparison removed. The #48 control with the explicit 0.99 score used 4,000 bytes before adding the heading. The logs are `tmp/r14-red.log` and `tmp/r14-crossed.log`.
+
+### Ordering and admission
+
+The [ranker](../../src/mcp/results/searchOrder.ts) has no imports. Its signature is
+
+```ts
+export function rankSearch(candidates: readonly SearchKey[]): SearchKey[]
+```
+
+All keys contain only scalar values. A provider key excludes the page, its reference list, headings, display strings and budget. A reference adds its own ID, text, score and crawl identity. The key carries the query string. The occurrence number distinguishes otherwise identical copies locally and keeps each provider's title and snippet together. The returned array index is the priority used by [partition](../../src/mcp/results/allocation.ts) when consumed preference bytes tie. Page allocation also uses query identity for score ties.
+
+[Admission](../../src/mcp/results/search.ts) prices a URL, source, item and reference container on the first successful debit. When every query has one fixed destination and real provider text can open on every one, §9's preference protects the minimum serialized frame for those queries. This requires room for a four-byte opening per destination in the pool and on each source. It holds wire space only. The first successful scalar uses its own frame credit. A failed opening spends nothing. This preserves #44 without buying bare URLs ahead of evidence at #46. The separate complete-frame check includes mandatory records and excludes headings. If truncation is required, the truncated frame includes the full withheld count before any individual denial record is added.
+
+### Property and parent comparisons
+
+[The property](../unit/handlers/searchAllocation.test.ts#L1270) uses the existing generator and seed stream with compact URLs, shared sources, scalar openings, tied scores and exact wire boundaries. There are 4 single-query, 21 two-query, 19 three-query and 20 four-query settlements. It sweeps every integer evidence-token pool from zero through the full evidence cost plus one token per optional short path. The upper endpoints range from 15 to 246 tokens. The sweep has 5,468 bounded handler calls across both caller orders. A scoped mock supplies zero to the allocator because external request settings must be positive. The source and result limits stay fixed during each sweep. Separate unrestricted controls provide the full delivery and the mandatory evidence cost.
+
+The serialized array records every comparison key and priority in order. The prefix check applies to each delivered field, since §9.2 permits skipping a failed opening and continuing to another candidate. The test also checks the first affordable scalar, unused space on equivalent provider copies and full evidence at an exact wire fit. A prefix check alone would accept empty evidence. The final test replay at `757a9da` reproduced the same 1,754 failures after adding an explicit unrestricted trace comparison. Isolated mutations below distinguish the four failures caught by the property itself.
+
+Parent runs loaded production files from Git objects through a temporary transform. Columns P1, P2 and P3 are `7535b36`, `20098e8` and `69da2a0` respectively. The individual logs are `tmp/r14-cmp<revision>.log`.
+
+| Finding | At 757a9da | P1 | P2 | P3 | At b127a5b |
+| --- | --- | --- | --- | --- | --- |
+| #46 | Pool 13 returned two empty items | Pass | Pass | Pass | `a/` at 12, 13 and 14 |
+| #47 | Changing the unserved apple's ID changed `/` to `b/` | Pass | Pass | Pass | `b/` in both link orders for both IDs at 14/14 |
+| #48 | Adding z reduced 951 to 876 snippet bytes | Fail | Fail | Fail | Both give 951 at 4,000 bytes, 245 tokens |
+| #49 | Lost the hit at 1,024 and 1,187 envelope bytes. Returned a tool error at 1,087 and 1,137 | Fail | Fail | Fail | All four retain the independent hit and report three withheld sources and one returned |
+| #50 | Caller reversal changed both winners and allocation | Fail | Fail | Fail | Both caller orders agree by query identity |
+| #51 | Empty path serialized as an extra array | Fail | Fail | Fail | Same 2,072-byte response as absent |
+| #52 | Pass, missing mutation coverage | Fail | Pass | Fail | Crossed titles return aa in both link orders |
+
+Two additional checks failed during implementation (`tmp/r14-counts.log`). With both duplicate providers fully paid, reversing them reversed their reference order. Their visible copies now sort by delivered content. At #49 the response initially counted only the one or two denial records that fit. The three older parents also delivered the hit at 1,087 and 1,137 but reported only two withheld sources. The final envelope costs 818 bytes at 1,024 and 1,072 bytes at each larger limit.
+
+### Caller reversal and measured costs
+
+The [#44 measurement](../unit/handlers/webSearch.test.ts#L1049) keys the page mock and the observations by the actual query. The [#50 provider test](../unit/handlers/searchAllocation.test.ts#L1128) reverses the caller's array independently from provider response order. The measured wire length and the publisher's counter agreed in `tmp/r14-meter.log`.
+
+| Revision and caller order | Snippet bytes for 1, 2, 3, 4 | Reference ID lengths | Wire bytes | Evidence tokens | Peak | Equal .995 winner at 10/7 |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| 757a9da forward | 13/12/15/12 | 207/64/none/142 | 7,444 | 316 | 79 | q1 |
+| 757a9da reverse | 8/5/8/5 | none/467/none/142 | 7,444 | 308 | 77 | q2 |
+| b127a5b forward | 13/12/15/12 | 207/64/none/142 | 7,444 | 316 | 79 | q1 |
+| b127a5b reverse | 13/12/15/12 | 207/64/none/142 | 7,444 | 316 | 79 | q1 |
+
+### Mutation results
+
+Each mutation ran separately through a temporary Jest transform. The property was selected independently of the finding assertions. The numbers below count Jest tests, except for the property column which counts distinct fixture/pool pairs. Logs are in `tmp/r14-mut*.log`. No compilation or setup failure counted as a detection.
+
+| Finding | Substitution | Failed | Passed | Property |
+| --- | --- | ---: | ---: | --- |
+| Signature | Accept a second optional capacity parameter without reading it | 1 | 0 | Failed the arity assertion before the sweep |
+| #46 | Open jointly affordable bare URLs first | 2 | 0 | 7 missed first openings |
+| #47 | Refuse an equivalent paid copy whenever its source is shared | 2 | 1 | 37 missed openings, starting at fixture 43, pool 14 |
+| #47 full | Leave paid duplicates in input order | 1 | 0 | Separate reversal test |
+| #48 | Include paths in the complete-frame projection | 2 | 0 | 8 shortened snippets at pools 245 and 246 |
+| #49 | Admit denial records before setting truncation | 4 | 0 | Separate envelope tests |
+| #49 totals | Count only the denial records that fit | 4 | 0 | Separate envelope tests |
+| #50 | Replace query identity with the array index | 3 | 0 | 1,746 inconsistent ranks, including 720 changed deliveries |
+| #51 | Preserve empty path arrays | 1 | 0 | Separate wire test |
+| #52 | Remove ordering from the candidate paths of identical references | 1 | 0 | Separate crossed-title test |
+
+The #47 survivor is the fully funded duplicate control. It never needs a transfer. In #52 only the post-admission path comparator changed. Both titles would otherwise sort in the opposite direction to the paths. The original duplicate fixture also failed under the parent comparator mutation once the titles were crossed.
+
+| Earlier gate | Substitution | Failed | Passed |
+| --- | --- | ---: | ---: |
+| #24 | Commit provider ties to the first offered reference and disable equivalent-copy resolution | 8 | 0 |
+| #29 | Discard any source shared across queries | 7 | 0 |
+| #30 | Serialize an explicit neutral provider score | 2 | 1 |
+| #31 | Emit conditions in insertion order | 1 | 1 |
+| #32 | Leave multibyte growth out of consumed bytes | 2 | 0 |
+| #33 | Charge another query's unopened item against a reference | 10 | 0 |
+| #34 | Bind providers by URL alone, disabling equivalent copies | 2 | 7 |
+| #35 | Refuse four-byte openings | 32 | 92 |
+| #35 replay | Issue the initial position again | 49 | 75 |
+| #36 | Ignore scalar width at the preference boundary | 19 | 30 |
+| #37 | Prefer the narrower next scalar at equal consumption | 25 | 8 |
+| #38 | Compare display metadata before provider identity | 19 | 1 |
+| #39 | Drop paths from the reference comparator | 16 | 0 |
+| #39 labels | Drop paths from duplicate identity | 1 | 15 |
+| #39 combined | Drop both path comparisons | 15 | 1 |
+| #40 | Use the top reference score for tied providers | 1 | 0 |
+| #41 | Charge two phantom bytes to a query offering distinct sources | 1 | 0 |
+| #42 | Measure completeness with a truncated frame | 1 | 0 |
+| #43 | Require another cursor on a terminal successor | 1 | 0 |
+| #43 title | Retain the optional title during the terminal check | 1 | 0 |
+| #44 | Remove the minimum wire preference | 2 | 0 |
+| #45 | Stop at the first empty chunk | 1 | 0 |
+| #45 sparse | Dereference holes during replay storage | 1 | 0 |
+| Caps | Double the fixed field maxima | 7 | 12 |
+| Strict admission | Require whole fields and stop after failure | 176 | 1 |
+
+The #24 and #29 winner comparisons lost 1,806 and 480 respectively, and each lost 96 one-token steps. The combined #39 mutation leaves the label-only check passing because the two changes compensate. The individual mutations still fail their respective checks.
+
+### Verification
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` exited 0. Prettier also checked both edited tests. No offline latency run was performed. No existing test expectation changed.
+
+[The existing #26 assertion](../unit/handlers/webSearch.test.ts#L1236) still expects truncation with two matches and 7,872 bytes. The separately instrumented publisher and `Buffer.byteLength(JSON.stringify(output))` both measured 7,968 bytes for all three matches at the 8,000-byte limit. The envelope used 361 bytes, evidence used 615 tokens and the peak was 308. The complete response fits. This is the same discrepancy documented in round 13.
+
+A preliminary run during development also failed the delayed-503 integration check with zero submissions instead of one. Its log is `tmp/r14-full.log`. The unmodified check passed in the final run in 312 ms.
+
+The final command was `REV=final npm test -- --runInBand --setupFilesAfterEnv '<rootDir>/test/setup.ts' '<rootDir>/tmp/r14.cjs'`. The second setup set only `DATA_DIR` to a separate directory under `tmp`. The full log is `tmp/r14-final.log`.
+
+```text
+Test Suites: 1 failed, 1 skipped, 63 passed, 64 of 65 total
+Tests:       1 failed, 37 skipped, 1172 passed, 1210 total
+Snapshots:   0 total
+Time:        482.452 s
+Ran all test suites.
+```
+
+Jest exited 1 for #26 alone. All 3,072 permutation comparisons, 2,370 winner comparisons, 648 one-token steps, 277 earlier fixtures and 2,734 generated fixture/pool pairs passed.
