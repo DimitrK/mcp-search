@@ -1,5 +1,14 @@
 import type pino from 'pino';
-import { ReadFromPageInput, ReadFromPageOutputType, RelevantChunkType } from '../mcp/schemas';
+import { getPageText, rememberPageText, type PageText } from '../core/content/pageTextCache';
+import { findOnPage } from '../core/content/findOnPage';
+import {
+  ReadFromPageInput,
+  type FindInputType,
+  type FindPageOutputType,
+  type ReadFromPageInputType,
+  type ReadFromPageOutputType,
+  type RelevantChunkType,
+} from '../mcp/schemas';
 import { FetchOptions, FetchResult, fetchUrl } from '../core/content/httpContentFetcher';
 import { extractContent } from '../core/content/htmlContentExtractor';
 import { extractMetadata } from '../core/content/metadata';
@@ -73,6 +82,24 @@ async function acquirePageRead(url: string, log: pino.Logger): Promise<() => voi
   };
 }
 
+async function findResponse(
+  input: Pick<ReadFromPageInputType, 'url' | 'includeMetadata'>,
+  find: FindInputType,
+  page: PageText,
+  context?: HandlerContext
+) {
+  const result = findOnPage(page, find);
+  const response: FindPageOutputType = {
+    url: input.url,
+    title: page.metadata.title,
+    ...(input.includeMetadata && { metadata: page.metadata }),
+    ...(page.raw && { warnings: ['raw_fallback'], note: page.note }),
+    ...result,
+  };
+  await context?.sendProgress(100, 100, 'Completed');
+  return { content: [{ type: 'text' as const, text: JSON.stringify(response, null, 2) }] };
+}
+
 export async function handleReadFromPage(
   args: unknown,
   logger: pino.Logger,
@@ -121,10 +148,15 @@ export async function handleReadFromPage(
   try {
     // Phase 1: Content Fetching & Caching Logic
     await context?.sendProgress(0, 100, 'Checking cache...');
+    if (input.find && !input.forceRefresh) {
+      const cached = getPageText(normalizedUrl);
+      if (cached) return await findResponse(input, input.find, cached, context);
+    }
     const { shouldProcess, existingDoc } = await withTiming(
       childLogger,
       'cache.check',
       async () => {
+        if (input.find) return { shouldProcess: true, existingDoc: null };
         if (input.forceRefresh) {
           childLogger.debug({}, 'Force refresh requested - bypassing cache');
           return { shouldProcess: true, existingDoc: null };
@@ -188,6 +220,9 @@ export async function handleReadFromPage(
           url: normalizedUrl,
           extraction: extractionResult,
         });
+
+        const page = rememberPageText(normalizedUrl, extractionResult, metadata);
+        if (input.find) return await findResponse(input, input.find, page, context);
 
         await context?.sendProgress(40, 100, 'Chunking content...');
         const chunks = await withTiming(childLogger, 'content.chunk', async () => {

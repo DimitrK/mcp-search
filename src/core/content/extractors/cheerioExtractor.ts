@@ -1,3 +1,4 @@
+import { textHeadings } from './textHeadings';
 import * as cheerio from 'cheerio';
 import type { AnyNode } from 'domhandler';
 import type { ExtractionResult, ExtractorOptions } from '../types/extraction';
@@ -108,6 +109,7 @@ export async function extractWithCheerio(
       excerpt,
       sectionPaths,
       semanticInfo,
+      textHeadings: textHeadings(contentElement[0], textContent, semanticInfo),
       byline: undefined, // Cheerio doesn't have sophisticated byline detection
       lang,
       extractionMethod: 'cheerio' as const,

@@ -200,7 +200,15 @@ export const ScreenshotInput = z.object({
 
 export type ScreenshotInputType = z.infer<typeof ScreenshotInput>;
 
-export const ReadFromPageInput = z.object({
+const FindInput = z.object({
+  pattern: z.string().max(1024).regex(/\S/).describe('Literal text, up to 1024 UTF-16 code units'),
+  caseSensitive: z.boolean().default(false),
+  wholeWord: z.boolean().default(false),
+  contextChars: z.number().int().min(0).max(400).default(120).describe('Context on each side'),
+  maxResults: z.number().int().min(1).max(100).default(20),
+});
+
+const PageInput = z.object({
   url: z.string().describe('The HTTP(S) URL of the web page to extract and search content from'),
   query: z
     .union([z.string(), z.array(z.string())])
@@ -225,7 +233,16 @@ export const ReadFromPageInput = z.object({
     .describe(
       'Include structured page metadata and per-field sources (default: true). Set false to omit metadata.'
     ),
+  find: FindInput.optional().describe('Find literal matches in page order. Omit query.'),
 });
+
+export const ReadFromPageInput = PageInput.refine(
+  input => !input.find || input.query === undefined,
+  {
+    path: ['query'],
+    message: 'Omit query when using find',
+  }
+);
 
 export const ReadFromPageOutput = z.object({
   url: urlString().describe('The URL that was processed'),
@@ -261,6 +278,32 @@ export const ReadFromPageOutput = z.object({
     .optional()
     .describe('Optional note about any issues or limitations encountered during processing'),
 });
+
+export const FindPageOutput = ReadFromPageOutput.pick({
+  url: true,
+  title: true,
+  metadata: true,
+  warnings: true,
+  note: true,
+}).extend({
+  matches: z.array(
+    z.object({
+      text: z.string(),
+      offset: z
+        .number()
+        .int()
+        .nonnegative()
+        .describe('Zero-based offset in extracted page text, in UTF-16 code units'),
+      context: z.string(),
+      sectionPath: z.array(z.string()),
+    })
+  ),
+  totalMatches: z.number().int().nonnegative().describe('Number of merged matches before limiting'),
+  truncated: z.boolean(),
+});
+
+export type FindInputType = z.infer<typeof FindInput>;
+export type FindPageOutputType = z.infer<typeof FindPageOutput>;
 
 // Type exports
 export type SearchInputType = z.infer<typeof SearchInput>;

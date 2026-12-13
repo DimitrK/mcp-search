@@ -1,3 +1,4 @@
+import { textHeadings } from './textHeadings';
 import { Readability } from '@mozilla/readability';
 import { JSDOM } from 'jsdom';
 import type { ExtractionResult, ExtractorOptions } from '../types/extraction';
@@ -89,6 +90,7 @@ export async function extractWithReadability(
         excerpt: article.excerpt || undefined,
         sectionPaths,
         semanticInfo,
+        textHeadings: textHeadings(article.content || '', article.textContent.trim(), semanticInfo),
         byline: article.byline || undefined,
         lang,
         extractionMethod: 'readability' as const,

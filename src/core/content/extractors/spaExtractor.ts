@@ -1,3 +1,4 @@
+import { textHeadings } from './textHeadings';
 import * as cheerio from 'cheerio';
 import { BrowserFailureError } from '../../errors';
 import type { ExtractionResult, ExtractorOptions } from '../types/extraction';
@@ -493,6 +494,7 @@ export async function extractWithSpa(
           textContent: finalTextContent,
           markdownContent,
           semanticInfo,
+          textHeadings: textHeadings(extractedData.cleanedHtml, finalTextContent, semanticInfo),
           extractionMethod: 'browser' as const,
           browserSettled,
           note: 'Content extracted using browser rendering for JavaScript-heavy page',

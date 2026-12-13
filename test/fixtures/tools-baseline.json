@@ -88,7 +88,7 @@
     },
     {
       "name": "web.readFromPage",
-      "description": "Extract and retrieve web page content. Two modes: (1) With query - semantic search returns relevant chunks with similarity scores. Use specific terms (e.g., \"ZK rollup advantages\"), combine 2-4 related queries for best results. Avoid single words. (2) Without query (omit/empty) - returns ALL chunks in document order, no scoring. Supports caching and forceRefresh. Structured metadata is included by default, with title, siteName, byline, publishedAt, modifiedAt, lang, canonicalUrl, wordCount, truncated, and per-field sources for the seven declared fields. Set includeMetadata: false to omit it. Old stored documents return metadata: null. Tool failures return isError: true with the same {error} JSON object in text content and structuredContent. Error codes: invalid_url, unsupported_scheme, blocked_address, invalid_input, auth_required, forbidden, not_found, rate_limited, http_error, timeout, network_error, extraction_failed, browser_failed, all_queries_failed, internal_error. status and retryAfterMs appear only when supplied. Degraded successes retain note and add warnings: embedding_unavailable or raw_fallback.",
+      "description": "Extract and retrieve web page content. Use query for semantic search with similarity scores. Use find instead for literal matches in document order with UTF-16 offsets, context, section paths and total count. Omit both or supply only an empty query for all chunks in document order. Supports caching and forceRefresh. Structured metadata is included by default, with title, siteName, byline, publishedAt, modifiedAt, lang, canonicalUrl, wordCount, truncated, and per-field sources for the seven declared fields. Set includeMetadata: false to omit it. Old stored documents return metadata: null. Tool failures return isError: true with the same {error} JSON object in text content and structuredContent. Error codes: invalid_url, unsupported_scheme, blocked_address, invalid_input, auth_required, forbidden, not_found, rate_limited, http_error, timeout, network_error, extraction_failed, browser_failed, all_queries_failed, internal_error. status and retryAfterMs appear only when supplied. Degraded successes retain note and add warnings: embedding_unavailable or raw_fallback.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -126,6 +126,42 @@
             "type": "boolean",
             "default": true,
             "description": "Include structured page metadata and per-field sources (default: true). Set false to omit metadata."
+          },
+          "find": {
+            "type": "object",
+            "properties": {
+              "pattern": {
+                "type": "string",
+                "maxLength": 1024,
+                "pattern": "\\S",
+                "description": "Literal text, up to 1024 UTF-16 code units"
+              },
+              "caseSensitive": {
+                "type": "boolean",
+                "default": false
+              },
+              "wholeWord": {
+                "type": "boolean",
+                "default": false
+              },
+              "contextChars": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 400,
+                "default": 120,
+                "description": "Context on each side"
+              },
+              "maxResults": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "default": 20
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "description": "Find literal matches in page order. Omit query."
           }
         },
         "required": [

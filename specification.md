@@ -5,7 +5,7 @@
 - **Purpose**: Provide three MCP tools for web search, page reading with local semantic caching, and rendered screenshots.
 - **Tools**:
   - `web.search`: Configured search provider adapter, batched queries, normalized responses.
-  - `web.readFromPage`: Fetch/extract/chunk/embed/store content for a URL with two modes: (1) With query - return semantically matched chunks, (2) Without query - return all content chunks in document order.
+  - `web.readFromPage`: Search a page semantically with `query`, locate literal text with `find`, or omit both to read all chunks in document order.
   - `web.screenshot`: Navigate a real page in Chromium and return a bounded JPEG with text metadata, without indexing.
 - **Key decisions**:
   - Embedded store: DuckDB + VSS extension.
@@ -103,10 +103,17 @@ export const SearchOutput = z.object({
 export const ReadFromPageInput = z.object({
   url: z.string(), // syntactically valid string; URL validation returns a tool error
   query: z.union([z.string(), z.array(z.string())]).optional(),
+  find: z.object({
+    pattern: z.string().max(1024).regex(/\S/),
+    caseSensitive: z.boolean().default(false),
+    wholeWord: z.boolean().default(false),
+    contextChars: z.number().int().min(0).max(400).default(120),
+    maxResults: z.number().int().min(1).max(100).default(20),
+  }).optional(),
   forceRefresh: z.boolean().default(false),
   maxResults: z.number().int().min(1).max(50).default(8),
   includeMetadata: z.boolean().default(true),
-});
+}).refine(input => !input.find || input.query === undefined);
 
 export const RelevantChunk = z.object({
   id: z.string(),
@@ -128,6 +135,19 @@ export const ReadFromPageOutput = z.object({
   ),
   warnings: z.array(z.enum(['embedding_unavailable', 'raw_fallback'])).optional(),
   note: z.string().optional(),
+});
+
+export const FindPageOutput = ReadFromPageOutput.pick({
+  url: true, title: true, metadata: true, warnings: true, note: true,
+}).extend({
+  matches: z.array(z.object({
+    text: z.string(),
+    offset: z.number().int().nonnegative().describe('Zero-based offset in extracted page text, in UTF-16 code units'),
+    context: z.string(),
+    sectionPath: z.array(z.string()),
+  })),
+  totalMatches: z.number().int().nonnegative(),
+  truncated: z.boolean(),
 });
 ```
 
@@ -231,7 +251,7 @@ The browser uses reduced motion, disabled screenshot animations, hidden caret, f
 
 ### `web.readFromPage` Behavior
 
-**Two operational modes:**
+**Three operational modes**
 
 1. **With Query** (similarity search mode):
 
@@ -240,26 +260,37 @@ The browser uses reduced motion, disabled screenshot animations, hidden caret, f
    - Returns chunks with similarity scores (0-1 range) ordered by relevance
    - Processes multiple queries in parallel batches up to `CONCURRENCY` limit
 
-2. **Without Query** (full content retrieval mode):
+2. **Without query or find** (full content retrieval mode)
    - Triggered when `query` is: undefined (omitted), empty string `""`, empty array `[]`, or array of whitespace strings
    - Retrieves ALL chunks for the URL ordered by `created_at` (document flow order)
    - Ignores `maxResults` parameter - returns complete page content
    - Returns chunks WITHOUT `score` field (score is omitted, not 0 or null)
    - Single result entry with empty string `query: ""`
 
-**Common behavior:**
+3. **Literal search with `find`**
 
-- Both modes respect caching; `forceRefresh` bypasses cache
-- Output includes `lastCrawled` timestamp
+   ```json
+   { "url": "https://example.com/guide", "find": { "pattern": "C++", "caseSensitive": true } }
+   ```
+
+   - Supply a literal pattern of 1–1024 UTF-16 code units with at least one non-whitespace character. Leading and trailing spaces are significant. Invalid values, out-of-range options and any simultaneous `query` (even an empty one) produce MCP `InvalidParams` before retrieval.
+   - Search the entire extracted `textContent` in document order. Compare code points using lowercase by default, preserving original spelling in the result. With `wholeWord`, neither neighbor may be a Unicode letter, mark, number or underscore.
+   - Merge overlapping occurrences into their union. Adjacent occurrences remain separate. `totalMatches` counts merged ranges before applying `find.maxResults`. The top-level `maxResults` still applies only to semantic queries. `truncated` indicates that the returned list was shortened.
+   - Each match has `text`, zero-based `offset` in UTF-16 code units, `context` including the match, and the `sectionPath` at its start (empty array before any heading). Thus `textContent.slice(offset, offset + text.length) === text`. Context extends at most `contextChars` code units per side, clipping inward at surrogate pairs and word boundaries where possible.
+   - A miss succeeds with `matches: []`, `totalMatches: 0`, `truncated: false` and a note. Find responses omit `queries` and the variable crawl timestamp. Literal search bypasses chunking, embeddings, similarity search and the vector store.
+
+**Common behavior**
+
+- All modes honor `forceRefresh`. Ordinary reads include `lastCrawled`.
 - `includeMetadata` defaults to `true`; `false` omits the metadata object. Old document rows return `metadata: null`.
 - `metadata` has nullable `title`, `siteName`, `byline`, `publishedAt`, `modifiedAt`, `lang`, `canonicalUrl`, `wordCount`, and `truncated`. `sources` records `json-ld`, `meta`, `inferred`, or `null` for the seven declared fields only. The top-level title equals `metadata.title` when metadata is present. Dates are UTC ISO-8601 strings.
 
 ### Caching & Invalidation
 
 - Persistent: `documents` row stores `etag`, `last_modified`, `content_hash`, `last_crawled`. `chunks` store stable `id`, `embedding`.
-- In-memory: throttle repeated refetches in-session.
-- Invalidation: `forceRefresh` triggers re-fetch; if unchanged, reuse cached chunks/embeddings; if changed, re-embed only changed chunks.
-- Output includes `lastCrawled` to inform agent decisions.
+- Each fresh page extraction, including an ordinary read, populates a process-local cache of full text, headings and metadata keyed by normalized URL. It retains up to 64 pages and 16 Mi UTF-16 code units of text, evicting least recently used pages first. Larger pages are searched without being retained.
+- A `find` cache hit skips HTTP entirely. On a miss, including after restart or eviction when only persistent chunks remain, fetch and extract once. Rendered chunks contain overlap, heading prefixes and changed whitespace, so they cannot reproduce exact source offsets. A forced find refreshes the text cache only.
+- Ordinary reads retain their conditional HTTP and indexing behavior.
 
 ### Concurrency & Rate Limits
 

@@ -1,0 +1,198 @@
+import { semanticChunker } from '../../../src/core/content/chunker';
+import { handleReadFromPage } from '../../../src/handlers/readFromPage';
+import { createChildLogger } from '../../../src/utils/logger';
+import { fetchUrl } from '../../../src/core/content/httpContentFetcher';
+import { extractContent } from '../../../src/core/content/htmlContentExtractor';
+import { getDocument } from '../../../src/core/vector/store/documents';
+import { getAllChunksByUrl } from '../../../src/core/vector/store/chunks';
+import { SimilaritySearchManager } from '../../../src/core/similarity/similaritySearchManager';
+
+jest.mock('../../../src/core/content/httpContentFetcher', () => ({ fetchUrl: jest.fn() }));
+jest.mock('../../../src/core/content/htmlContentExtractor', () => ({ extractContent: jest.fn() }));
+jest.mock('../../../src/core/vector/store/documents', () => ({ getDocument: jest.fn() }));
+jest.mock('../../../src/core/vector/store/chunks', () => ({ getAllChunksByUrl: jest.fn() }));
+jest.mock('../../../src/core/similarity/similaritySearchManager', () => ({
+  SimilaritySearchManager: { create: jest.fn() },
+}));
+
+const { extractContent: extract } = jest.requireActual<
+  typeof import('../../../src/core/content/htmlContentExtractor')
+>('../../../src/core/content/htmlContentExtractor');
+const logger = createChildLogger('find');
+let url: string;
+let pageNumber = 0;
+
+function page(text: string) {
+  jest.mocked(extractContent).mockResolvedValue({
+    textContent: text,
+    markdownContent: text,
+    sectionPaths: [],
+    extractionMethod: 'cheerio',
+  });
+}
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  url = 'https://example.com/page-' + ++pageNumber;
+  jest.mocked(fetchUrl).mockResolvedValue({ statusCode: 200, bodyText: '<title>Page</title>' });
+});
+
+async function read(args: Record<string, unknown>) {
+  return (await handleReadFromPage({ url, ...args }, logger)).content[0].text;
+}
+
+async function find(pattern: string, options = {}) {
+  return JSON.parse(await read({ find: { pattern, ...options } }));
+}
+
+test('finds literal text in document order without indexing or embedding warnings', async () => {
+  page('A.b axb a.b');
+  const result = await find('a.b');
+  expect(result.matches).toEqual([
+    { text: 'A.b', offset: 0, context: 'A.b axb a.b', sectionPath: [] },
+    { text: 'a.b', offset: 8, context: 'A.b axb a.b', sectionPath: [] },
+  ]);
+  expect(result).not.toHaveProperty('warnings');
+  expect(result).not.toHaveProperty('note');
+  expect(SimilaritySearchManager.create).not.toHaveBeenCalled();
+  expect(getDocument).not.toHaveBeenCalled();
+  expect(getAllChunksByUrl).not.toHaveBeenCalled();
+});
+
+test('case sensitivity preserves spelling, accents and original UTF-16 offsets', async () => {
+  page('İ😀CAFÉ café');
+  expect((await find('café')).matches).toMatchObject([
+    { text: 'CAFÉ', offset: 3 },
+    { text: 'café', offset: 8 },
+  ]);
+  expect((await find('café', { caseSensitive: true })).matches).toMatchObject([
+    { text: 'café', offset: 8 },
+  ]);
+  expect((await find('😀')).matches).toMatchObject([{ text: '😀', offset: 1 }]);
+});
+
+test('whole words exclude Unicode letters, marks, digits and underscores on either side', async () => {
+  page('égo goé _go go2 go\u0301 (Go) go');
+  expect((await find('go', { wholeWord: true })).matches).toMatchObject([
+    { text: 'Go', offset: 21 },
+    { text: 'go', offset: 25 },
+  ]);
+});
+
+test('merges chains of overlaps but counts adjacent matches separately', async () => {
+  page('abababa abaaba');
+  const result = await find('aba');
+  expect(result.matches).toMatchObject([
+    { text: 'abababa', offset: 0 },
+    { text: 'aba', offset: 8 },
+    { text: 'aba', offset: 11 },
+  ]);
+  expect(result.totalMatches).toBe(3);
+  expect(result.truncated).toBe(false);
+});
+
+test('trims partial words inside the window and clips both page edges', async () => {
+  page('hit one lengthy two hit');
+  expect((await find('hit', { contextChars: 6 })).matches).toMatchObject([
+    { offset: 0, context: 'hit one' },
+    { offset: 20, context: 'two hit' },
+  ]);
+});
+
+test('clips surrogate pairs inward at both context edges', async () => {
+  page('z😀hit🐝z');
+  expect((await find('hit', { contextChars: 1 })).matches[0].context).toBe('hit');
+  expect((await find('hit', { contextChars: 2 })).matches[0].context).toBe('😀hit🐝');
+});
+
+test('a miss succeeds with a note and no results', async () => {
+  page('plain text');
+  expect(await find('absent')).toMatchObject({
+    matches: [],
+    totalMatches: 0,
+    truncated: false,
+    note: expect.stringMatching(/no matches/i),
+  });
+});
+
+test('limits only returned windows, counting all merged matches in document order', async () => {
+  page('aaaa aa aaa aa');
+  expect(await find('aa', { maxResults: 2, contextChars: 0 })).toMatchObject({
+    matches: [
+      { text: 'aaaa', offset: 0, context: 'aaaa' },
+      { text: 'aa', offset: 5, context: 'aa' },
+    ],
+    truncated: true,
+    totalMatches: 4,
+  });
+});
+
+test('counts dense hits and handles long near-misses on two MiB without unbounded results', async () => {
+  page('a'.repeat(2 ** 21));
+  const result = await find('a');
+  expect(result.totalMatches).toBe(2 ** 21);
+  expect(result.truncated).toBe(true);
+  expect(result.matches).toHaveLength(20);
+  expect(result.matches[0].context.length).toBeLessThanOrEqual(121);
+  expect((await find('a'.repeat(1023) + 'b')).matches).toEqual([]);
+});
+
+test('reuses full text without HTTP and emits identical bytes even on fresh extraction', async () => {
+  page('cache this');
+  const args = { find: { pattern: 'cache' } };
+  const first = await read(args);
+  expect(await read(args)).toBe(first);
+  expect(fetchUrl).toHaveBeenCalledTimes(1);
+  expect(await read({ ...args, forceRefresh: true })).toBe(first);
+  expect(fetchUrl).toHaveBeenCalledTimes(2);
+  expect(getDocument).not.toHaveBeenCalled();
+  expect(getAllChunksByUrl).not.toHaveBeenCalled();
+  expect(SimilaritySearchManager.create).not.toHaveBeenCalled();
+});
+
+test('ordinary reads populate the cache and forced finds replace it', async () => {
+  page('first snapshot');
+  await read({});
+  jest.clearAllMocks();
+  const cached = JSON.parse(await read({ find: { pattern: 'snapshot' }, includeMetadata: false }));
+  expect(fetchUrl).not.toHaveBeenCalled();
+  expect(cached).not.toHaveProperty('metadata');
+  expect(cached.matches[0].offset).toBe(6);
+  page('new snapshot');
+  await read({ find: { pattern: 'new' }, forceRefresh: true });
+  expect((await find('snapshot')).matches[0].offset).toBe(4);
+  expect(fetchUrl).toHaveBeenCalledTimes(1);
+  expect(getDocument).not.toHaveBeenCalled();
+  expect(SimilaritySearchManager.create).not.toHaveBeenCalled();
+});
+
+test('uses the starting section for cross-chunk matches and distinguishes repeated heading text', async () => {
+  const html = `<main><h1>Guide</h1>
+    <p>Later is a heading below. needle in the first paragraph. More text to ensure static extraction. across</p>
+    <h2>Later</h2> <p>needle in the next section.</p></main>`;
+  const extraction = await extract(html, url);
+  const chunks = semanticChunker.chunk(extraction);
+  expect(chunks).toHaveLength(2);
+  expect(chunks.every(chunk => !chunk.text.includes('across Later'))).toBe(true);
+  jest.mocked(extractContent).mockResolvedValue(extraction);
+  const result = await find('across Later');
+  expect(result.matches).toMatchObject([{ text: 'across Later', sectionPath: ['Guide'] }]);
+  const { offset, text } = result.matches[0];
+  expect(extraction.textContent.slice(offset, offset + text.length)).toBe(text);
+  expect((await find('needle')).matches).toMatchObject([
+    { sectionPath: ['Guide'] },
+    { sectionPath: ['Guide', 'Later'] },
+  ]);
+  expect(fetchUrl).toHaveBeenCalledTimes(1);
+});
+
+test('heading-like code does not change the path of a later real section', async () => {
+  const html = `<main><h1>Manual</h1>
+    <pre><code>## Example comment
+    echo "sample"</code></pre>
+    <h2>Results</h2>
+    <p>Inspect the output printed by the command above to confirm that the sample succeeds.</p>
+    </main>`;
+  jest.mocked(extractContent).mockResolvedValue(await extract(html, url));
+  expect((await find('Inspect')).matches).toMatchObject([{ sectionPath: ['Manual', 'Results'] }]);
+});
