@@ -2722,7 +2722,9 @@ test.each(['inline', 'thread', 'process'])(
       const document = await documents.getDocument(url);
       expect(document).toBeTruthy();
       const ranked = await similaritySearch(url, [5, 7], 1);
-      expect(ranked).toMatchObject([{ id: 'keep', score: 1 }]);
+      // Astra #63 ruling: the table marker certifies storage format only.
+      // An unconfigured replacement has no verified model for ranking.
+      expect(ranked).toEqual([]);
       await ensureEmbeddingConfig('model', 2);
       expect(await documents.getDocument(url)).toEqual(document);
       expect(await similaritySearch(url, [5, 7], 1)).toEqual(ranked);
