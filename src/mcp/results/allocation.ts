@@ -38,16 +38,23 @@ export function reserve(plan: Plan, groups: Offer[][]) {
     for (const offer of [...lengths.keys()].reverse()) offer.set('');
     lengths.clear();
     for (const [i, group] of candidates.entries()) {
-      let left = Math.min(bytes, caps[i]);
+      const target = Math.min(bytes, caps[i]);
+      let left = target;
       for (const offer of group) {
-        if (!left || !allowed.has(offer.sourceId)) break;
+        if (left <= 0 || !allowed.has(offer.sourceId)) break;
         const text = offer.text;
         const end = maximum(
           0,
           Math.min(left, text.length),
           n => Buffer.byteLength(prefix(text, n)) <= left
         );
-        const value = prefix(text, end);
+        let value = prefix(text, end);
+        // Price opening a reference at its first complete code point. Waiting
+        // for a multibyte character would let a lower score open first.
+        if (!value && text && offer.searchField === 'chunk') {
+          const first = String.fromCodePoint(text.codePointAt(0)!);
+          if (target - left + Buffer.byteLength(first) <= preference) value = first;
+        }
         if (value) {
           offer.set(value);
           lengths.set(offer, value.length);
@@ -60,45 +67,32 @@ export function reserve(plan: Plan, groups: Offer[][]) {
   };
   let shared = maximum(0, preference, trial);
   while (shared < preference) {
-    // Compare the first failed trial with the last affordable one. A
-    // partial UTF-8 character may not have opened its container yet.
-    trial(shared + 1);
-    const attempted = new Set(lengths.keys());
     trial(shared);
     const active = candidates.flatMap((group, i) => {
       if (caps[i] !== preference) return [];
       caps[i] = shared;
       const next = group.find(o => (lengths.get(o) ?? 0) < o.text.length);
-      return next ? [{ i, next }] : [];
+      if (!next) return [];
+      const opening = next.searchField === 'chunk' && !lengths.has(next);
+      return [{ i, next, opening }];
     });
-    // A new reference has a fixed cost. Keep every accepted prefix and
-    // try the next ranked alternative only where the new chunk cannot fit.
-    // Deferred chunks still compete during score growth.
-    const references = active.filter(
-      ({ next }) => next.searchField === 'chunk' && attempted.has(next) && !lengths.has(next)
-    );
-    for (const { i } of references) caps[i] = preference;
-    if (references.length && !trial(shared + 1)) {
-      for (const { i } of references) caps[i] = shared;
-      const blocked = references.filter(({ i }) => {
-        caps[i] = preference;
-        const affordable = trial(shared + 1);
-        caps[i] = shared;
-        return !affordable;
-      });
-      // If only the combination is too expensive, give equal-ranked
-      // queries the same fallback instead of favoring request order.
-      const lowest = Math.min(...references.map(a => a.next.score));
-      const defer = blocked.length ? blocked : references.filter(a => a.next.score === lowest);
-      for (const { i, next } of defer) candidates[i] = candidates[i].filter(o => o !== next);
+    // Rank by score, then original query position, independent of ID length.
+    // Leave successful caps open so each trial pays for all earlier winners.
+    active.sort((a, b) => b.next.score - a.next.score || a.i - b.i);
+    const deferred = [];
+    for (const entry of active) {
+      caps[entry.i] = preference;
+      if (trial(shared + 1)) continue;
+      caps[entry.i] = shared;
+      if (entry.opening && lengths.has(entry.next)) deferred.push(entry);
+    }
+    if (deferred.length) {
+      // Retry just the failed openings with their next ranked alternatives.
+      // Original groups retain omitted offers for score growth and reporting.
+      for (const { i, next } of deferred) candidates[i] = candidates[i].filter(o => o !== next);
       for (const { i } of active) caps[i] = preference;
       shared = maximum(0, preference, trial);
       continue;
-    }
-    // Freeze saturated queries and continue reserving for the others.
-    for (const { i } of active.sort((a, b) => b.next.score - a.next.score)) {
-      caps[i] = preference;
-      if (!trial(shared + 1)) caps[i] = shared;
     }
     if (!caps.includes(preference)) break;
     shared = maximum(shared + 1, preference, trial);

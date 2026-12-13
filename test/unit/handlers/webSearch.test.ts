@@ -1011,30 +1011,106 @@ describe('search projection and admission', () => {
     expect(Buffer.byteLength(JSON.stringify(result))).toBe(2764);
   });
 
+  async function rankedLinks(
+    limit: number,
+    offers: (i: number) => { id: string; text: string; score: number }[],
+    snippetBytes = 500
+  ) {
+    const query = fourLinks([300, 300, 300, 300], () => 's'.repeat(snippetBytes));
+    for (const i of query.keys()) {
+      mockLoadPage.mockResolvedValueOnce(
+        page({ queries: [{ results: offers(i) }], lastCrawled: '2026-01-01T00:00:00.000Z' })
+      );
+    }
+    const run = () => handleWebSearch({ query, minimal: true }, log);
+    const result =
+      limit === 8000 ? await run() : await withCall(run, undefined, { resultTokens: limit / 4 });
+    const body = JSON.parse(result.content[0].text);
+    expect(body).toEqual(result.structuredContent);
+    expect(body.delivery).toMatchObject({
+      outcome: 'truncated',
+      budgetTruncated: true,
+      reason: 'continuation_unavailable',
+    });
+    expect(Buffer.byteLength(JSON.stringify(result))).toBe(limit);
+    expect(body.payload.queries).toHaveLength(4);
+    const matches = [];
+    const snippets = [];
+    for (const q of body.payload.queries) {
+      const first = q.result.items[0];
+      matches.push(first.inPageMatchingReferences?.relevantChunks ?? []);
+      snippets.push(Buffer.byteLength(first.snippet));
+    }
+    return { matches, snippets };
+  }
+
+  const hit = { id: 'a'.repeat(64), text: 'hit', score: 0.99 };
   test.each([8000, 7444])(
     'a second chunk cannot displace four affordable best matches at %i bytes',
     async limit => {
-      const query = fourLinks([300, 300, 300, 300], () => 's'.repeat(500));
-      const best = { id: 'a'.repeat(64), text: 'hit', score: 0.99 };
       const next = { id: 'b'.repeat(64), text: 'more', score: 0.95 };
-      mockLoadPage.mockResolvedValue(
-        page({ queries: [{ results: [best, next] }], lastCrawled: '2026-01-01T00:00:00.000Z' })
-      );
-      const run = () => handleWebSearch({ query, minimal: true }, log);
-      const result =
-        limit === 8000 ? await run() : await withCall(run, undefined, { resultTokens: limit / 4 });
-      const body = JSON.parse(result.content[0].text);
-      expect(body).toEqual(result.structuredContent);
-      const sizes = [];
-      for (const q of body.payload.queries) {
-        const first = q.result.items[0];
-        sizes.push(Buffer.byteLength(first.snippet));
-        expect(first.inPageMatchingReferences?.relevantChunks[0]).toMatchObject(best);
-      }
-      expect(sizes).toEqual(limit === 8000 ? [80, 80, 79, 79] : [10, 10, 10, 10]);
-      expect(Buffer.byteLength(JSON.stringify(result))).toBe(limit);
+      const result = await rankedLinks(limit, () => [hit, next]);
+      expect(result).toMatchObject({
+        matches:
+          limit === 8000 ? [[hit, next], [hit, next], [hit], [hit]] : [[hit], [hit], [hit], [hit]],
+        snippets: limit === 8000 ? [16, 16, 19, 19] : [10, 10, 10, 10],
+      });
     }
   );
+
+  test('a longer first ID preserves affordable tied matches in query order', async () => {
+    const baseline = await rankedLinks(7444, () => [hit]);
+    expect(baseline).toMatchObject({
+      matches: [[hit], [hit], [hit], [hit]],
+      snippets: [10, 10, 10, 10],
+    });
+
+    const longer = { ...hit, id: 'a'.repeat(142) };
+    const result = await rankedLinks(7444, i => [i === 0 ? longer : hit]);
+    expect(result).toMatchObject({
+      matches: [[longer], [hit], [hit], []],
+      snippets: [49, 48, 48, 51],
+    });
+  });
+
+  test('a tied first choice outranks a cheaper second choice', async () => {
+    const top = { id: 'b'.repeat(64), text: 'best', score: 0.999 };
+    const full = await rankedLinks(7444, () => [top, hit]);
+    expect(full).toMatchObject({
+      matches: [[top], [top], [top], [top]],
+      snippets: [8, 8, 8, 8],
+    });
+
+    // Opening all four top references with one byte each costs 7,356 bytes.
+    const firstByte = { ...top, text: 'b' };
+    expect(await rankedLinks(7356, () => [top, hit])).toMatchObject({
+      matches: [[firstByte], [firstByte], [firstByte], [firstByte]],
+      snippets: [0, 0, 0, 0],
+    });
+    const result = await rankedLinks(7352, () => [top, hit]);
+    expect(result).toMatchObject({
+      matches: [[top, hit], [top], [top], []],
+      snippets: [22, 25, 24, 28],
+    });
+  });
+
+  test('a higher score wins even with a long ID and a four-byte first character', async () => {
+    const top = { id: 'b'.repeat(142), text: '🍏', score: 0.999 };
+    const result = await rankedLinks(7444, i => [i === 3 ? top : hit]);
+    expect(result).toMatchObject({
+      matches: [[hit], [hit], [], [top]],
+      snippets: [48, 48, 51, 47],
+    });
+  });
+
+  test('an omitted tied reference reports truncation even when every snippet is complete', async () => {
+    const longer = { ...hit, id: 'a'.repeat(142) };
+    const result = await rankedLinks(7444, () => [longer], 10);
+    expect(result).toMatchObject({
+      matches: [[longer], [longer], [longer], []],
+      snippets: [10, 10, 10, 10],
+    });
+  });
 
   test('only an unaffordable reference falls back to the next ranked chunk', async () => {
     const query = fourLinks([300, 300, 300, 300], () => 's'.repeat(500));
@@ -1067,7 +1143,7 @@ describe('search projection and admission', () => {
       expect(q.result.items[0]?.snippet).toBe('s'.repeat(176));
     }
   });
-  test('provider evidence survives when four reference containers cannot fit together', async () => {
+  test('provider evidence fills the query whose reference container cannot fit', async () => {
     const query = ['1', '2', '3', '4'];
     equalQueries(query);
     mockLoadPage.mockResolvedValue(
@@ -1078,9 +1154,20 @@ describe('search projection and admission', () => {
     );
     const result = await handleWebSearch({ query }, log);
     const body = JSON.parse(result.content[0].text);
+    expect(body.delivery.outcome).toBe('truncated');
+    expect(Buffer.byteLength(JSON.stringify(result))).toBe(8000);
+    const sizes = [];
     for (const q of body.payload.queries) {
-      expect(q.result.items[0]?.snippet.length).toBeGreaterThanOrEqual(100);
+      const first = q.result.items[0];
+      const match = first.inPageMatchingReferences?.relevantChunks[0];
+      sizes.push([Buffer.byteLength(match?.text ?? ''), Buffer.byteLength(first.snippet)]);
     }
+    expect(sizes).toEqual([
+      [30, 0],
+      [29, 0],
+      [29, 0],
+      [0, 29],
+    ]);
   });
   test('a 3200-byte optional heading cannot displace a match or provider evidence', async () => {
     fixture([item]);
