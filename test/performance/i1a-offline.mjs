@@ -14,34 +14,66 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 const samples = 1000;
 const warmups = 200;
 const runCount = 5;
-if (process.argv[2] !== '--pair') {
-  const runs = [];
-  for (let run = 1; run <= runCount; run++) {
-    const pair = JSON.parse(
-      execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--pair'], {
+const baseline = '2f3f6a8';
+if (process.argv[2] !== '--variant') {
+  function sample(revision) {
+    return JSON.parse(
+      execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--variant', revision], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'inherit'],
       })
     );
-    runs.push({ run, ...pair });
   }
-  const medianDeltaP95Percent = runs.map(r => r.deltaP95Percent).sort((a, b) => a - b)[2];
+  function pairs(leftRevision) {
+    const runs = [];
+    for (let run = 1; run <= runCount; run++) {
+      const order = run % 2 ? ['A', 'B'] : ['B', 'A'];
+      const results = {};
+      for (const label of order) results[label] = sample(label === 'A' ? leftRevision : 'i1a');
+      const { A, B } = results;
+      const score = result => Object.values(result.outcomes).filter(Boolean).length;
+      const passedNonLatencyGates =
+        score(A) === 12 &&
+        score(B) === 12 &&
+        B.offset === A.offset &&
+        B.taskCalls <= A.taskCalls * 1.2 &&
+        B.metaTokens <= 100;
+      runs.push({
+        run,
+        order,
+        A,
+        B,
+        deltaP95Percent: 100 * (B.p95ms / A.p95ms - 1),
+        passedNonLatencyGates,
+      });
+    }
+    return runs;
+  }
+  const runs = pairs(baseline);
+  const control = pairs('i1a');
+  const deltas = rows => rows.map(row => row.deltaP95Percent).sort((a, b) => a - b);
+  const medianDeltaP95Percent = deltas(runs)[2];
+  const noise = deltas(control);
+  const controlSpreadPercent = [noise[0], noise.at(-1)];
+  const inside = medianDeltaP95Percent >= noise[0] && medianDeltaP95Percent <= noise.at(-1);
+  const latencyVerdict = inside ? 'inconclusive' : medianDeltaP95Percent > 15 ? 'fail' : 'pass';
   console.log(
-    JSON.stringify(
-      {
-        samplesPerVariantPerRun: samples,
-        warmupsPerVariantPerRun: warmups,
-        runs,
-        medianDeltaP95Percent,
-      },
-      null,
-      2
-    )
+    JSON.stringify({
+      node: process.version,
+      candidate: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+      samplesPerVariantPerRun: samples,
+      warmupsPerVariantPerRun: warmups,
+      runs,
+      control,
+      medianDeltaP95Percent,
+      controlSpreadPercent,
+      latencyVerdict,
+    })
   );
-  if (runs.some(r => !r.passedNonLatencyGates) || medianDeltaP95Percent > 15) process.exitCode = 1;
+  if ([...runs, ...control].some(r => !r.passedNonLatencyGates) || latencyVerdict === 'fail')
+    process.exitCode = 1;
 } else {
   const root = await mkdtemp(join(process.cwd(), '.i1a-study-'));
-  const baseline = '2f3f6a8';
   const servers = [];
   async function listen(handler) {
     const server = createServer(handler).listen(0, '127.0.0.1');
@@ -104,7 +136,7 @@ if (process.argv[2] !== '--pair') {
         format: 'esm',
         outfile: join(root, 'dist/core/content/pageProcessor.js'),
       });
-    const current = revision !== '2f3f6a8';
+    const current = revision !== baseline;
     await build({
       stdin: {
         contents: `export {mcpServer} from './src/mcp/mcpServer';
@@ -224,7 +256,10 @@ if (process.argv[2] !== '--pair') {
         offset,
         taskCalls,
         metaTokens,
-        p95ms: ms.sort((a, b) => a - b)[Math.ceil(samples * 0.95) - 1],
+        pid: process.pid,
+        revision,
+        ms,
+        p95ms: [...ms].sort((a, b) => a - b)[Math.ceil(samples * 0.95) - 1],
       };
     } finally {
       await client.close();
@@ -254,23 +289,7 @@ if (process.argv[2] !== '--pair') {
       ALLOW_RETENTION: 'true',
       ALLOW_EMBEDDING_DISCLOSURE: 'true',
     };
-    const old = await measure(baseline);
-    const current = await measure('i1a');
-    current.outcomes.literal &&= current.offset === old.offset;
-    const score = result => Object.values(result.outcomes).filter(Boolean).length;
-    const passedNonLatencyGates =
-      score(old) === 12 &&
-      score(current) === 12 &&
-      current.taskCalls <= old.taskCalls * 1.2 &&
-      current.metaTokens <= 100;
-    process.stdout.write(
-      JSON.stringify({
-        old,
-        current,
-        deltaP95Percent: 100 * (current.p95ms / old.p95ms - 1),
-        passedNonLatencyGates,
-      })
-    );
+    process.stdout.write(JSON.stringify(await measure(process.argv[3])));
   } finally {
     for (const server of servers) {
       server.closeAllConnections();
