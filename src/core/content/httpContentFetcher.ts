@@ -1,7 +1,9 @@
-import { Client, interceptors, Dispatcher } from 'undici';
-const { redirect } = interceptors;
+import { lookup } from 'node:dns';
+import type { LookupFunction } from 'node:net';
+import { Client } from 'undici';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'zlib';
 import { getEnvironment } from '../../config/environment';
+import { assertPublicHttpUrl } from '../../handlers/screenshotAddresses';
 import { withTiming, createChildLogger, generateCorrelationId } from '../../utils/logger';
 import { TimeoutError, NetworkError } from '../../mcp/errors';
 import { HttpStatusError } from '../errors';
@@ -21,6 +23,66 @@ export interface FetchResult {
   notModified?: boolean;
 }
 
+const REDIRECT_STATUSES = new Set([300, 301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 3;
+
+// Check the actual socket lookup results so a second DNS lookup cannot rebind the host.
+const lookupPublicAddress: LookupFunction = (hostname, options, callback) => {
+  lookup(hostname, { ...options, all: true }, (error, records) => {
+    if (error) return callback(error, []);
+    try {
+      for (const { address, family } of records) {
+        assertPublicHttpUrl(family === 6 ? `http://[${address}]/` : `http://${address}/`);
+      }
+    } catch (err) {
+      return callback(err as Error, []);
+    }
+    if (options.all) return callback(null, records);
+    callback(null, records[0].address, records[0].family);
+  });
+};
+
+async function requestWithRedirects(
+  currentUrl: URL,
+  headers: Record<string, string>,
+  signal: AbortSignal
+) {
+  for (let redirects = 0; ; redirects++) {
+    signal.throwIfAborted();
+    assertPublicHttpUrl(currentUrl.href);
+    const client = new Client(currentUrl.origin, {
+      connect: { lookup: lookupPublicAddress, signal },
+    });
+    try {
+      const res = await client.request({
+        path: currentUrl.pathname + currentUrl.search,
+        method: 'GET',
+        signal,
+        headers,
+      });
+      const { statusCode, headers: responseHeaders } = res;
+      const location = responseHeaders.location;
+      if (!REDIRECT_STATUSES.has(statusCode) || !location) {
+        const body = statusCode === 304 ? null : await res.body.arrayBuffer();
+        return { statusCode, headers: responseHeaders, body };
+      }
+
+      // Discard the unused stream immediately, including Undici's expected abort error.
+      res.body.on('error', () => {}).destroy();
+      if (redirects === MAX_REDIRECTS) {
+        throw new NetworkError(`Too many redirects (maximum ${MAX_REDIRECTS})`);
+      }
+      currentUrl = new URL(Array.isArray(location) ? location[0] : location, currentUrl);
+    } finally {
+      try {
+        await client.close();
+      } catch {
+        // Cleanup must not mask the response or the original error.
+      }
+    }
+  }
+}
+
 export async function fetchUrl(url: string, options: FetchOptions = {}): Promise<FetchResult> {
   const { REQUEST_TIMEOUT_MS } = getEnvironment();
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -28,10 +90,6 @@ export async function fetchUrl(url: string, options: FetchOptions = {}): Promise
   if (!/^https?:\/\//i.test(url)) {
     throw new NetworkError('Only http(s) schemes are allowed');
   }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  let client: Dispatcher | null = null;
 
   const headers: Record<string, string> = {
     'accept-ranges': 'none',
@@ -57,68 +115,27 @@ export async function fetchUrl(url: string, options: FetchOptions = {}): Promise
   if (options.etag) headers['if-none-match'] = options.etag;
   if (options.lastModified) headers['if-modified-since'] = options.lastModified;
 
+  const log = createChildLogger(generateCorrelationId());
+  const controller = new AbortController();
+  let timeout: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeout = setTimeout(() => {
+      const error = new TimeoutError('Request timed out', timeoutMs);
+      reject(error);
+      controller.abort(error);
+    }, timeoutMs);
+  });
+
   try {
-    const correlationId = generateCorrelationId();
-    const log = createChildLogger(correlationId);
-
-    // Parse URL to extract origin for Client
-    const urlObj = new URL(url);
-    const origin = urlObj.origin;
-    const path = urlObj.pathname + urlObj.search + urlObj.hash;
-
-    // Create client with redirect interceptor (maxRedirections: 3)
-    client = new Client(origin).compose(redirect({ maxRedirections: 3 }));
-
-    const requestPromise = client.request({
-      path,
-      method: 'GET',
-      signal: controller.signal,
-      headers,
-    });
-
-    let promiseTimeoutId: NodeJS.Timeout | null = null;
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      promiseTimeoutId = setTimeout(() => {
-        controller.abort();
-        reject(new TimeoutError('Request timed out', timeoutMs));
-      }, timeoutMs);
-    });
-
-    log.debug({}, 'About to start HTTP request race with timeout...');
-    const res = await withTiming(log, 'http.fetch', async () =>
-      Promise.race([requestPromise, timeoutPromise])
+    const res = await withTiming(log, 'http.fetch', () =>
+      Promise.race([requestWithRedirects(new URL(url), headers, controller.signal), timeoutPromise])
     );
-
-    log.debug({ statusCode: res.statusCode }, 'HTTP request completed successfully');
-
-    // Clear BOTH timeouts after successful network request
-    // This allows body processing to continue without being aborted
-    clearTimeout(timeout);
-    if (promiseTimeoutId) {
-      clearTimeout(promiseTimeoutId);
-    }
-
-    log.debug({}, 'Both timeouts cleared - body processing can proceed without abort');
 
     const statusCode = res.statusCode;
     const etag = (res.headers?.etag as string | undefined) ?? undefined;
     const lastModified = (res.headers?.['last-modified'] as string | undefined) ?? undefined;
 
-    if (statusCode === 304) {
-      // For 304, there's no body to process, so we can close the client now
-      log.debug({}, 'No body for 304 response, closing undici client...');
-      if (client && 'close' in client && typeof client.close === 'function') {
-        try {
-          await client.close();
-          log.debug({}, 'Undici client closed successfully after 304 response');
-        } catch (err) {
-          log.warn(
-            { error: (err as Error).message },
-            'Client close failed after 304 response - continuing anyway'
-          );
-          // Don't throw - we have our response, client cleanup is not critical
-        }
-      }
+    if (res.body === null) {
       return { statusCode, bodyText: '', etag, lastModified, notModified: true };
     }
 
@@ -126,14 +143,7 @@ export async function fetchUrl(url: string, options: FetchOptions = {}): Promise
       (res.headers?.['content-encoding'] as string | undefined) || ''
     ).toLowerCase();
 
-    log.debug({ encoding }, 'Body processing started');
-
-    log.debug({}, 'About to read response body arrayBuffer...');
-    const ab = (await res.body.arrayBuffer()) as ArrayBuffer;
-    log.debug({ arrayBufferSize: ab.byteLength }, 'Response body arrayBuffer read successfully');
-
-    log.debug({}, 'Converting arrayBuffer to Buffer...');
-    let buf: Buffer = Buffer.from(ab);
+    let buf: Buffer = Buffer.from(res.body);
     log.debug({ bufferSize: buf.length }, 'Buffer conversion completed');
 
     if (encoding.includes('br')) {
@@ -164,40 +174,13 @@ export async function fetchUrl(url: string, options: FetchOptions = {}): Promise
       throw new HttpStatusError(statusCode, authMarker, retryAfterMs);
     }
 
-    // NOW it's safe to close the client - body has been fully processed
-    log.debug({}, 'Body processing complete, closing undici client...');
-    if (client && 'close' in client && typeof client.close === 'function') {
-      try {
-        await client.close();
-        log.debug({}, 'Undici client closed successfully after body processing');
-      } catch (err) {
-        log.warn(
-          { error: (err as Error).message },
-          'Client close failed after body processing - continuing anyway'
-        );
-        // Don't throw - we have our data, client cleanup is not critical
-      }
-    } else {
-      log.debug({}, 'No client to close or client has no close method');
-    }
-
     return { statusCode, bodyText, etag, lastModified };
   } catch (err) {
-    // Make sure to close client even on error
-    if (client && 'close' in client && typeof client.close === 'function') {
-      try {
-        await client.close();
-      } catch {
-        // Ignore close errors, focus on original error
-      }
-    }
-
-    if (err instanceof TimeoutError) {
-      throw err;
-    }
     if ((err as Error).name === 'AbortError') {
       throw new TimeoutError('Request timed out', timeoutMs);
     }
     throw err;
+  } finally {
+    clearTimeout(timeout);
   }
 }
