@@ -97,19 +97,32 @@ function byLink(a: SearchLink, b: SearchLink) {
   );
 }
 
+// Compare the entire scored multiset, including ties on the first hit.
+// Only copies of the same field key compete for an occurrence.
+function byCopy(a: SearchLink, b: SearchLink) {
+  const left = a.item.inPageMatchingReferences?.relevantChunks ?? [];
+  const right = b.item.inPageMatchingReferences?.relevantChunks ?? [];
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    const order = rank(left[i], right[i]);
+    if (order) return order;
+  }
+  return right.length - left.length || byLink(a, b);
+}
+
 function orderedFields(links: SearchLink[], queries: string[]): Candidate[] {
   const candidates = new Map<SearchKey, Candidate>();
-  const occurrences = new Map<string, number>();
+  const copies = new Map<string, { key: Omit<SearchKey, 'occurrence'>; offers: Candidate[] }>();
   for (const link of links) {
     const { item } = link;
     const { inPageMatchingReferences: refs, link: url, title, snippet, score } = item;
     const metadata = [item.sourceId, item.error, item.outcome, item.retrieval];
     const providerScore = score ?? 0.5;
+    refs?.relevantChunks.sort(rank);
     const fields: Field[] = [...(refs?.relevantChunks ?? []), 'title', 'snippet'];
     for (const field of fields) {
       const provider = typeof field === 'string';
       const text = provider ? item[field] : field.text;
-      const key = {
+      const key: Omit<SearchKey, 'occurrence'> = {
         query: queries[link.group],
         url,
         title,
@@ -121,13 +134,16 @@ function orderedFields(links: SearchLink[], queries: string[]): Candidate[] {
         score: provider ? providerScore : field.score ?? 0.5,
         text,
       };
-      // Number interchangeable copies locally, so the first copy's
-      // title and snippet stay together even on a duplicate URL.
       const identity = JSON.stringify(key);
-      const occurrence = occurrences.get(identity) ?? 0;
-      occurrences.set(identity, occurrence + 1);
-      candidates.set({ ...key, occurrence }, { link, field, text, sourceId: item.sourceId });
+      const bucket = copies.get(identity) ?? { key, offers: [] };
+      bucket.offers.push({ link, field, text, sourceId: item.sourceId });
+      copies.set(identity, bucket);
     }
+  }
+  for (const { key, offers } of copies.values()) {
+    offers.sort((a, b) => byCopy(a.link, b.link));
+    for (const [occurrence, offer] of offers.entries())
+      candidates.set({ ...key, occurrence }, offer);
   }
   return rankSearch([...candidates.keys()]).map(key => candidates.get(key)!);
 }
@@ -179,7 +195,8 @@ function itemCost({ item }: SearchLink) {
 function admit(base: SearchPlan, ranked: Candidate[]) {
   const groups = base.payload.queries.map(() => [] as Candidate[]);
   for (const candidate of ranked) if (candidate.text) groups[candidate.link.group].push(candidate);
-  const selected: Selection = new Map();
+  const slots: { link: SearchLink; fields: Map<Field, string> }[] = [];
+  const selected = (link: SearchLink) => slots.find(slot => slot.link === link)?.fields;
   const limits = effectiveLimits();
   let current = frame(base);
   const counts = groups.map(() => 0);
@@ -227,7 +244,7 @@ function admit(base: SearchPlan, ranked: Candidate[]) {
 
   function open(link: SearchLink, bytes: number, wire: number) {
     const { item, group } = link;
-    if (selected.has(link)) return take(item.sourceId, bytes, wire);
+    if (selected(link)) return take(item.sourceId, bytes, wire);
     const conditions = [...(base.conditions ?? [])];
     if (item.outcome) conditions.push(item.outcome);
     if (item.retrieval?.semanticCoverage === 'partial')
@@ -244,7 +261,7 @@ function admit(base: SearchPlan, ranked: Candidate[]) {
     current = next;
     counts[group]++;
     Object.assign(base, { sources, conditions, partial });
-    selected.set(link, new Map());
+    slots.push({ link, fields: new Map() });
     return true;
   }
 
@@ -254,8 +271,9 @@ function admit(base: SearchPlan, ranked: Candidate[]) {
   // move a shared source, or transfer an incomplete provider field.
   function useCopy(link: SearchLink, bytes: number, wire: number) {
     const { item, group } = link;
-    if (selected.has(link)) return false;
-    for (const [copy, fields] of selected) {
+    if (selected(link)) return false;
+    for (const slot of slots) {
+      const { link: copy, fields } = slot;
       if (copy.group !== group || opened.has(copy) || costs.get(copy)!.key !== costs.get(link)!.key)
         continue;
       if (
@@ -263,13 +281,12 @@ function admit(base: SearchPlan, ranked: Candidate[]) {
         (fields.get('title') ?? '') !== item.title ||
         (fields.get('snippet') ?? '') !== item.snippet ||
         (copy.source !== link.source &&
-          [...selected.keys()].some(l => l !== copy && l.source === copy.source))
+          slots.some(other => other !== slot && other.link.source === copy.source))
       )
         continue;
       if (!take(item.sourceId, bytes, wire, copy.item.sourceId)) return false;
       base.sources = base.sources.map(s => (s === copy.source ? link.source : s));
-      selected.delete(copy);
-      selected.set(link, fields);
+      slot.link = link;
       return true;
     }
     return false;
@@ -284,7 +301,7 @@ function admit(base: SearchPlan, ranked: Candidate[]) {
       if (
         field === 'snippet' &&
         link.item.title &&
-        selected.get(link)?.get('title') !== link.item.title
+        selected(link)?.get('title') !== link.item.title
       )
         return false;
       if (typeof field !== 'string') {
@@ -295,9 +312,9 @@ function admit(base: SearchPlan, ranked: Candidate[]) {
       if (typeof field !== 'string') opened.add(link);
       return true;
     },
-    ({ link, field }, value) => selected.get(link)!.set(field, value)
+    ({ link, field }, value) => selected(link)!.set(field, value)
   );
-  return selected;
+  return new Map(slots.map(({ link, fields }) => [link, fields]));
 }
 
 export function selectSearch(
@@ -312,8 +329,6 @@ export function selectSearch(
   });
   const queries = base.payload.queries.map(q => q.query);
   const ranked = orderedFields(links, queries);
-  // Output order for equal duplicate references is purely presentational.
-  for (const link of links) link.item.inPageMatchingReferences?.relevantChunks.sort(rank);
   const full: Selection = new Map();
   for (const { link, field, text } of ranked) {
     if (!full.has(link)) full.set(link, new Map());
@@ -352,21 +367,26 @@ function display(
   // copies may have crossed titles, so choose the path before the label.
   const identity = (link: SearchLink, c: Reference) =>
     JSON.stringify([query(link), link.item.link, c.id, c.text, c.score]);
-  const paths = new Map<string, Reference[]>();
+  const paths = new Map<string, Omit<Heading, 'chunk'>[]>();
   for (const link of links)
     for (const c of link.item.inPageMatchingReferences?.relevantChunks ?? []) {
       const id = identity(link, c);
       const copies = paths.get(id) ?? [];
-      copies.push(c);
+      copies.push({ original: c, link });
       paths.set(id, copies);
     }
-  for (const copies of paths.values()) copies.sort((a, b) => rank(a, b));
+  for (const copies of paths.values())
+    copies.sort((a, b) => rank(a.original, b.original) || byCopy(a.link, b.link));
+  // The best retained reference supplies both its heading and its label.
+  const owners = new Map<SearchLink, SearchLink>();
   headings.sort(
     (a, b) =>
-      rank(a.original, b.original, compare(query(a.link), query(b.link))) || byLink(a.link, b.link)
+      rank(a.original, b.original, compare(query(a.link), query(b.link))) || byCopy(a.link, b.link)
   );
   for (const { chunk, original, link } of headings) {
-    const path = paths.get(identity(link, original))!.shift()!.sectionPath;
+    const owner = paths.get(identity(link, original))!.shift()!;
+    if (!owners.has(link)) owners.set(link, owner.link);
+    const path = owner.original.sectionPath;
     if (!path) continue;
     chunk.sectionPath = boundedPath(path);
     if (!fits(plan)) {
@@ -385,7 +405,7 @@ function display(
     // Only now are labels observable. Identical evidence copies have a
     // canonical display order, even if only one copy made it onto the wire.
     const labels = new Map<string, SearchLink['display'][]>();
-    const key = (l: SearchLink) => JSON.stringify([l.group, linkContent(l)]);
+    const key = (l: SearchLink) => JSON.stringify([query(l), linkContent(l)]);
     for (const l of links) {
       const id = key(l);
       const copies = labels.get(id) ?? [];
@@ -396,7 +416,8 @@ function display(
       copies.sort((a, b) => compare(JSON.stringify(a), JSON.stringify(b)));
     for (const link of optional) {
       const item = items.get(link)!;
-      const label = labels.get(key(link))!.shift()!;
+      const label = labels.get(key(owners.get(link) ?? link))!.shift();
+      if (!label) continue;
       let clipped = false;
       for (const k of ['displayLink', 'formattedUrl'] as const) {
         const value = label[k];
