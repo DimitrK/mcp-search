@@ -259,6 +259,30 @@ const reviewMutations = [
     '#93',
     ["textBytes(chunk.sectionPath?.join('|'))", "(chunk.sectionPath?.join('|').length ?? 0)"],
   ],
+  [
+    'C7 #87 whole list',
+    manager,
+    '#87',
+    [
+      'return deliverLexical(entry, owner);',
+      `const bytes = entry.results.reduce((sum, chunk) =>
+        sum + textBytes(chunk.text) + textBytes(chunk.sectionPath?.join('|')), 0);
+      if (bytes > owner.remaining('textBytes')) {
+        entry.results = [];
+        entry.note = 'limit_exceeded';
+      } else owner.charge('textBytes', bytes);
+      return entry;`,
+    ],
+  ],
+  [
+    'C7 #92 zero payment',
+    manager,
+    '#92',
+    [
+      'if (payment < (payments.get(query) ?? 0))',
+      'if (payment > 0 && payment < (payments.get(query) ?? 0))',
+    ],
+  ],
 ];
 
 function replay(id, paths, pattern, edits, baseline, suite = 'settlementContract') {

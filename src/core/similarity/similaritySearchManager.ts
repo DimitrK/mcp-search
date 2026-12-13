@@ -51,6 +51,30 @@ function consolidateRanked(rows: ConsolidatableChunk[]): ConsolidatedChunk[] {
   return results.sort((a, b) => a.rank - b.rank).map(result => result.chunk);
 }
 
+// Each query pays for its ranked hits independently, including the joined path.
+function deliverLexical(entry: ReturnType<typeof resolveQuery>, owner: Budget) {
+  const delivered: typeof entry.results = [];
+  for (const chunk of entry.results) {
+    const pathBytes = textBytes(chunk.sectionPath?.join('|'));
+    let bytes = pathBytes + textBytes(chunk.text);
+    if (bytes > owner.remaining('textBytes')) {
+      entry.note = 'limit_exceeded';
+      const available = owner.remaining('textBytes') - pathBytes;
+      if (available <= 0) continue;
+      // Buffer.write stops before an incomplete UTF-8 scalar.
+      const prefix = Buffer.alloc(available);
+      const written = prefix.write(chunk.text);
+      if (!written) continue;
+      chunk.text = prefix.toString('utf8', 0, written);
+      bytes = pathBytes + written;
+    }
+    owner.charge('textBytes', bytes);
+    delivered.push(chunk);
+  }
+  entry.results = delivered;
+  return entry;
+}
+
 // Keep the direct Map API, while preserving duplicate queries and distinguishing
 // a rejected search from a successful empty ranking for the page handler.
 class SearchBatch extends Map<string, ConsolidatedChunk[]> {
@@ -64,8 +88,17 @@ class SearchBatch extends Map<string, ConsolidatedChunk[]> {
   ) {
     super();
     this.warnings = [...new Set(outcomes?.flatMap(entry => entry.warnings ?? []))];
+    // Only the Map collapses duplicates. Keep the largest paid delivery for
+    // lexical results, or the paid submission for a semantic search.
+    const payments = new Map<string, number>();
     queries.forEach((query, i) => {
       if (!budgets[i] && this.has(query)) return;
+      const owner = budgets[i];
+      if (owner) {
+        const payment = outcomes ? owner.used.textBytes : owner.used.queries;
+        if (payment < (payments.get(query) ?? 0)) return;
+        payments.set(query, payment);
+      }
       const lexical = outcomes?.[i].results.map(({ id, text, sectionPath, score }) => ({
         id,
         text,
@@ -315,17 +348,7 @@ export class SimilaritySearchManager {
               const { budget: owner } = scope();
               owner.queries(query);
               const entry = resolveQuery(query, undefined, eligible, maxResults, true);
-              const bytes = entry.results.reduce(
-                (sum, chunk) =>
-                  sum + textBytes(chunk.text) + textBytes(chunk.sectionPath?.join('|')),
-                0
-              );
-              // Delivery can fail after lexical ranking has completed.
-              if (bytes > owner.remaining('textBytes')) {
-                entry.results = [];
-                entry.note = 'limit_exceeded';
-              } else owner.charge('textBytes', bytes);
-              return entry;
+              return deliverLexical(entry, owner);
             },
             concurrency
           );

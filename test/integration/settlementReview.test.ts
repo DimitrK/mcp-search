@@ -215,3 +215,126 @@ test('#91 shared read exhaustion debits only funded occurrences', async () => {
   expect(batch.budgets[1]?.used.queries).toBe(1);
   expect(batch.outcomes?.map(entry => entry.note)).toEqual(['limit_exceeded', 'limit_exceeded']);
 });
+
+describe.each(['inline', 'thread', 'process'])('%s direct lexical delivery', mode => {
+  beforeEach(() => {
+    Object.assign(process.env, {
+      VECTOR_DB_MODE: mode,
+      VECTOR_DB_WORKER_PATH: join(process.cwd(), 'src/core/vector/store/worker/db-worker.js'),
+    });
+    clearEnvironmentCache();
+  });
+
+  const orders = [
+    ['need', 'needle'],
+    ['needle', 'need'],
+  ];
+
+  test.each(orders)('#87 preserve each affordable scalar prefix for %s then %s', async (a, b) => {
+    const queries = [a, b];
+    const { batch, used } = await direct(queries, { textBytes: 16 });
+    expect(batch.outcomes).toMatchObject(
+      queries.map(query => ({
+        query,
+        method: 'lexical',
+        outcome: 'lexical_match',
+        warnings: ['embedding_unavailable'],
+      }))
+    );
+    expect(batch.warnings).toEqual(['embedding_unavailable']);
+    expect(queries.map(q => batch.get(q)?.[0]?.text)).toEqual(['needl', 'needl']);
+    expect(batch.budgets.map(b => b?.used.textBytes)).toEqual([5, 5]);
+    expect(used.textBytes).toBe(16);
+  });
+
+  test.each(orders)('#87 a second hit must leave the first intact for %s then %s', async (a, b) => {
+    await configured('needle');
+    const chunks = ['needle', 'needles'].map((text, index) => ({
+      id: String(index),
+      text,
+      tokens: 1,
+      embedding: [1, 0],
+    }));
+    await replaceChunksForUrl(url, chunks, { document: { content_hash: 'contract', etag: 'v1' } });
+    const manager = (await SimilaritySearchManager.create(log))!;
+    try {
+      const rank = (textBytes: number) =>
+        withCall(() => manager.searchMultiple([a, b], url, 2), undefined, {
+          textBytes,
+          queries: 2,
+        });
+      const full = await rank(39);
+      const limited = await rank(27);
+      expect([...full.values()].map(rows => rows.length)).toEqual([2, 2]);
+      expect(limited.budgets.map(b => b?.allowance?.textBytes)).toEqual([7, 7]);
+      expect([...limited.values()].map(rows => rows[0])).toEqual(
+        [...full.values()].map(rows => rows[0])
+      );
+      expect([...limited.values()].map(rows => rows.map(row => row.text))).toEqual([
+        ['needle', 'n'],
+        ['needle', 'n'],
+      ]);
+      expect(limited.budgets.map(b => b?.used.textBytes)).toEqual([7, 7]);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  test.each(orders)('#87 independent output shares for %s then %s', async (a, b) => {
+    const { batch } = await direct([a, b], { queries: 2, textBytes: 17 });
+    expect(batch.get('need')).toMatchObject([{ text: 'needle' }]);
+    expect(batch.get('needle')).toMatchObject([{ text: 'needl' }]);
+  });
+
+  test('#92 an admitted duplicate with less output cannot replace a paid full hit', async () => {
+    const { batch, used } = await direct(['needle', 'needle'], { queries: 2, textBytes: 17 });
+    expect(used.queries).toBe(2);
+    expect(batch.budgets.map(b => b?.allowance?.textBytes)).toEqual([6, 5]);
+    expect(batch.budgets[0]?.used.textBytes).toBe(6);
+    expect(batch.outcomes?.[0].results).toMatchObject([{ text: 'needle', score: 0.5 }]);
+    expect(batch.get('needle')).toMatchObject([{ text: 'needle', score: 0.5 }]);
+    expect(batch.outcomes?.[1].results).toMatchObject([{ text: 'needl', score: 0.5 }]);
+    expect(batch.budgets[1]?.used.textBytes).toBe(5);
+    expect(used.textBytes).toBe(17);
+  });
+
+  test('#92 an admitted duplicate unable to pay for one scalar keeps the paid entry', async () => {
+    await configured('🍐');
+    await replaceChunksForUrl(url, [{ id: 'one', text: '🍐', tokens: 1, embedding: [1, 0] }], {
+      document: { content_hash: 'contract', etag: 'v1' },
+    });
+    const manager = (await SimilaritySearchManager.create(log))!;
+    try {
+      const batch = await withCall(() => manager.searchMultiple(['🍐', '🍐'], url, 1), undefined, {
+        queries: 2,
+        textBytes: 11,
+      });
+      expect(batch.budgets.map(b => b?.allowance?.textBytes)).toEqual([4, 3]);
+      expect(batch.budgets.map(b => b?.used.textBytes)).toEqual([4, 0]);
+      expect(batch.outcomes?.[1].results).toEqual([]);
+      expect(batch.get('🍐')).toMatchObject([{ text: '🍐', score: 0.5 }]);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  test.each([0, 1])(
+    '#92 a failed duplicate at position %i cannot hide a paid search',
+    async failed => {
+      await configured('needle');
+      const request = jest.mocked(serviceRequest);
+      if (failed === 1) request.mockImplementationOnce(request.getMockImplementation()!);
+      request.mockRejectedValueOnce(new Error('unavailable'));
+      const manager = (await SimilaritySearchManager.create(log))!;
+      try {
+        const batch = await withCall(() => manager.searchMultiple(['needle', 'needle'], url, 1));
+        expect(batch.budgets[failed]?.used.queries).toBe(0);
+        expect(batch.budgets[1 - failed]?.used.queries).toBe(1);
+        expect(batch.attempts[failed]).toBeUndefined();
+        expect(batch.get('needle')).toMatchObject([{ text: 'needle', score: 1 }]);
+      } finally {
+        await manager.close();
+      }
+    }
+  );
+});
