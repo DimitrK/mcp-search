@@ -20,7 +20,7 @@ type Ranked = { score?: number; id?: string; text?: string; sectionPath?: string
 type Candidate = Evidence & { link: SearchLink; field: Field };
 type Heading = { chunk: Reference; original: Reference; link: SearchLink };
 
-function rank(a: Ranked, b: Ranked, queryOrder = 0) {
+function rankEvidence(a: Ranked, b: Ranked, queryOrder = 0) {
   const order = (b.score ?? 0.5) - (a.score ?? 0.5) || queryOrder;
   if (order) return order;
   if (a.id === undefined || b.id === undefined)
@@ -28,7 +28,13 @@ function rank(a: Ranked, b: Ranked, queryOrder = 0) {
   return (
     Buffer.byteLength(a.id) - Buffer.byteLength(b.id) ||
     compare(a.id, b.id) ||
-    compare(a.text ?? '', b.text ?? '') ||
+    compare(a.text ?? '', b.text ?? '')
+  );
+}
+
+function rank(a: Ranked, b: Ranked, queryOrder = 0) {
+  return (
+    rankEvidence(a, b, queryOrder) ||
     compare(JSON.stringify(a.sectionPath ?? []), JSON.stringify(b.sectionPath ?? []))
   );
 }
@@ -93,17 +99,18 @@ function byLink(a: SearchLink, b: SearchLink) {
     compare(a.item.title, b.item.title) ||
     compare(a.item.snippet, b.item.snippet) ||
     rank(a.item, b.item) ||
-    compare(linkContent(a), linkContent(b))
+    compare(linkContent(a), linkContent(b)) ||
+    compare(JSON.stringify(a.display), JSON.stringify(b.display))
   );
 }
 
-// Compare the entire scored multiset, including ties on the first hit.
+// Compare all mandatory hits before any optional path or label.
 // Only copies of the same field key compete for an occurrence.
 function byCopy(a: SearchLink, b: SearchLink) {
   const left = a.item.inPageMatchingReferences?.relevantChunks ?? [];
   const right = b.item.inPageMatchingReferences?.relevantChunks ?? [];
   for (let i = 0; i < Math.min(left.length, right.length); i++) {
-    const order = rank(left[i], right[i]);
+    const order = rankEvidence(left[i], right[i]);
     if (order) return order;
   }
   return right.length - left.length || byLink(a, b);
@@ -363,13 +370,14 @@ function display(
   minimal?: boolean
 ) {
   const query = (link: SearchLink) => plan.payload.queries[link.group].query;
-  // Resolve paths only for already delivered reference identities. Duplicate
-  // copies may have crossed titles, so choose the path before the label.
+  // Match offers to delivered references, including equal hits on copies
+  // with crossed titles. An offer alone owns neither a path nor a label.
   const identity = (link: SearchLink, c: Reference) =>
     JSON.stringify([query(link), link.item.link, c.id, c.text, c.score]);
   const paths = new Map<string, Omit<Heading, 'chunk'>[]>();
   for (const link of links)
     for (const c of link.item.inPageMatchingReferences?.relevantChunks ?? []) {
+      if (!c.sectionPath) continue;
       const id = identity(link, c);
       const copies = paths.get(id) ?? [];
       copies.push({ original: c, link });
@@ -377,59 +385,74 @@ function display(
     }
   for (const copies of paths.values())
     copies.sort((a, b) => rank(a.original, b.original) || byCopy(a.link, b.link));
-  // The best retained reference supplies both its heading and its label.
-  const owners = new Map<SearchLink, SearchLink>();
+
+  const paid = new Set<SearchLink>();
+  const used = new Set<Reference>();
+  const headed = new Set<SearchLink>();
+  // Price the entire display unit in both representations before committing
+  // its owner. Further headings of the same copy share the paid label.
+  function attach(item: Item, owner: SearchLink, chunk?: Reference, path?: string[]) {
+    let clipped = false;
+    if (chunk && path) {
+      chunk.sectionPath = boundedPath(path);
+      clipped = chunk.sectionPath !== path;
+    }
+    const label = !minimal && !paid.has(owner);
+    if (label) {
+      for (const k of ['displayLink', 'formattedUrl'] as const) {
+        const value = owner.display[k];
+        if (value === undefined) continue;
+        item[k] = boundedText(value, k);
+        if (item[k] !== value) clipped = true;
+      }
+    }
+    if (fits(clipped ? { ...plan, truncated: true } : plan)) {
+      if (clipped) plan.truncated = true;
+      return true;
+    }
+    if (chunk) delete chunk.sectionPath;
+    if (label) {
+      delete item.displayLink;
+      delete item.formattedUrl;
+    }
+    return false;
+  }
+
+  // Each paid provider starts with its own fallback. When a matching hit
+  // takes another provider's display, exchange the two destinations.
+  const owners = new Map([...items.keys()].map(link => [link, link]));
   headings.sort(
     (a, b) =>
       rank(a.original, b.original, compare(query(a.link), query(b.link))) || byCopy(a.link, b.link)
   );
   for (const { chunk, original, link } of headings) {
-    const owner = paths.get(identity(link, original))!.shift()!;
-    if (!owners.has(link)) owners.set(link, owner.link);
-    const path = owner.original.sectionPath;
-    if (!path) continue;
-    chunk.sectionPath = boundedPath(path);
-    if (!fits(plan)) {
-      delete chunk.sectionPath;
-      if (fits({ ...plan, truncated: true })) plan.truncated = true;
-    } else if (chunk.sectionPath !== path && fits({ ...plan, truncated: true }))
-      plan.truncated = true;
+    if (!original.sectionPath) continue;
+    headed.add(link);
+    const item = items.get(link)!;
+    for (const candidate of paths.get(identity(link, original))!) {
+      const owner = candidate.link;
+      if (used.has(candidate.original)) continue;
+      const current = owners.get(link)!;
+      if (owner !== current && (paid.has(current) || paid.has(owner))) continue;
+      if (!attach(item, owner, chunk, candidate.original.sectionPath)) continue;
+      if (current !== owner) {
+        for (const [other, fallback] of owners) if (fallback === owner) owners.set(other, current);
+        owners.set(link, owner);
+      }
+      paid.add(owner);
+      used.add(candidate.original);
+      break;
+    }
+    if (!chunk.sectionPath && fits({ ...plan, truncated: true })) plan.truncated = true;
   }
   if (!minimal) {
     const best = (link: SearchLink) =>
       link.item.inPageMatchingReferences?.relevantChunks.find(c => selected.get(link)?.has(c)) ??
       link.item;
-    const optional = [...items.keys()].sort(
-      (a, b) => rank(best(a), best(b), compare(query(a), query(b))) || byLink(a, b)
-    );
-    // Only now are labels observable. Identical evidence copies have a
-    // canonical display order, even if only one copy made it onto the wire.
-    const labels = new Map<string, SearchLink['display'][]>();
-    const key = (l: SearchLink) => JSON.stringify([query(l), linkContent(l)]);
-    for (const l of links) {
-      const id = key(l);
-      const copies = labels.get(id) ?? [];
-      copies.push(l.display);
-      labels.set(id, copies);
-    }
-    for (const copies of labels.values())
-      copies.sort((a, b) => compare(JSON.stringify(a), JSON.stringify(b)));
-    for (const link of optional) {
-      const item = items.get(link)!;
-      const label = labels.get(key(owners.get(link) ?? link))!.shift();
-      if (!label) continue;
-      let clipped = false;
-      for (const k of ['displayLink', 'formattedUrl'] as const) {
-        const value = label[k];
-        if (value === undefined) continue;
-        item[k] = boundedText(value, k);
-        if (item[k] !== value) clipped = true;
-      }
-      if (!fits(plan) || (clipped && !fits({ ...plan, truncated: true }))) {
-        delete item.displayLink;
-        delete item.formattedUrl;
-      } else if (clipped) plan.truncated = true;
-    }
+    const optional = [...items.keys()]
+      .filter(link => !headed.has(link))
+      .sort((a, b) => rank(best(a), best(b), compare(query(a), query(b))) || byLink(a, b));
+    for (const link of optional) attach(items.get(link)!, owners.get(link)!);
   }
   // Identical paid providers occupy interchangeable slots. Canonicalize
   // those slots using only the references that actually made the wire.

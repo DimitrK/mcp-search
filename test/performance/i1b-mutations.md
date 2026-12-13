@@ -806,3 +806,61 @@ Snapshots:   0 total
 Time:        400.879 s
 Ran all test suites.
 ```
+
+## Round 16
+
+> Ownership must be computed **from the canonical order and the affordability of the whole unit** — heading and label travel with the copy that owns them, or neither is delivered. No candidate may claim a path or a label it cannot pay for, no claim may be taken by a copy that is not delivered, and no `shift()` may silently discard an owned field. Same identity that chose the copy chooses its heading and label.
+
+[Search admission](../../src/mcp/results/search.ts#L107) compares every mandatory reference before using paths or display fields to distinguish copies. The rank keys stay independent of capacity. [Display](../../src/mcp/results/search.ts#L366) matches only paid hits, skips pathless offers and tries canonical alternatives until the path and requested display fields fit together. Failure rolls back the fields and leaves ownership unchanged. A successful match exchanges the provider fallbacks if both slots are present. Further headings on the same item share its paid label. No label queue is consumed.
+
+### Reproductions and parents
+
+The [focused tests](../unit/handlers/searchAllocation.test.ts#L1234) and amended sweep ran before editing production. At `b2d3a4e`, eight ownership checks failed and all six settlement checks passed (`tmp/r16-red.log`). Both link orders were tested throughout. For #57 the page reference orders were also reversed. The #58 cases include crossed titles.
+
+| Case | b2d3a4e | Round 16 | Mutation and detection |
+| --- | --- | --- | --- |
+| #55 residual, 8/8 | Overpriced path returned only A. Overpriced label returned only a, even when neither pair fit. | z/Z when affordable, otherwise neither field | Let an undelivered copy hold a claim. Both fallback tests and the original crossed-title test failed. |
+| #57, 8/8 | ac or ab depending on the headings, one rank trace | ab eight times with no headings and one rank trace | Compare paths before later hits. Four ac results returned. |
+| #58, 9/9 | aa/A twice | aa/Z twice | Let the pathless hit claim the owner. Both cases failed. |
+| #59, 15/15 and 16/16 | Heading a lost Z to the provider-only item. | a/Z on the hit, A on the provider-only item | Consume the label with an earlier shift. Both cases lost Z. |
+
+For the first #59 case the two URLs, titles, snippets and apple cost 57 bytes. The one-byte path and both labels bring the total to 60. At 16/16 the second apple fits and only one complete heading and label pair fits. The longer apple fixture also checks the next pool. The original #55 equal and crossed titles still return aa/Z in both orders.
+
+The comparison used Git objects through a temporary Jest transform, without a checkout. Four older revisions predate `rankSearch`. For those, the #57 column reports the actual winners logged before the unavailable trace assertion. See `tmp/r16-<revision>.log` and `tmp/r16-obs<revision>.log`.
+
+| Earlier parent | #55 residual | #57 winners | #58 | #59 |
+| --- | --- | --- | --- | --- |
+| b456331 | All three failed | ac or ab by path | aa/A | a/A |
+| 757a9da | All three failed | ac or ab by path | zz/A | a/Z on the other provider |
+| 7535b36 | All three failed | ab throughout | zz/A | No a/Z |
+| 20098e8 | All three failed | ac or ab by path | zz/A | a/Z on the other provider |
+| 69da2a0 | All three failed | ab or ac by arrival | zz/A | No a/Z |
+
+### Amended settlement assertions
+
+The [ledger](../unit/handlers/searchAllocation.test.ts#L1596) builds the candidate order from fixture values. It charges one UTF-8 scalar at a time, rounds totals per URL, models paid-copy transfer and tries bare URLs last. The four tight wire fixtures price the truncated frame with both serialized copies. The ledger uses no production ranking, admission or capacity function.
+
+- At every pool, `mandatory(actual)` must equal the independently ranked delivery, including duplicate counts. Every field must prefix its unconstrained witness. Fixture 7 requires b/hi at 7 and a/🍏 at 8.
+- Each variant checks `expect(snippets.has(v)).toBe(pools.some(p => canAdmitSnippet(fixture, v, p)))`. Fixtures 26, 42 and 63 require at least 29 bytes on a 28-byte source. The independent per-pool check for an affordable missing snippet remains in place.
+
+The original 5,468 calls at 2,734 fixture/pool pairs passed. The extension exercised 15,227 bounded calls at 3,447 pairs plus 96 controls. Replaying it at `b456331` gave 158 permutation failures and 46 mandatory mismatches, including 89/13, 82/16 and 68/8 among the permutation failures. Round 16 gave zero failures in all six checks. See `tmp/r16-legacy.log` and `tmp/r16-full.log`.
+
+### Mutation and verification results
+
+All 39 previous mutation gates and five additional substitutions were detected in separate Jest runs. The five add the four mutations above and clearing the paid fields on transfer (#54). The temporary transform and logs are in `tmp/r16-mut.cjs`, `tmp/r16-mutations.log` and `tmp/r16-mut<ID>.log`. The #55 substitution now reads the matched slot's label instead of the canonical offer's. The sparse replay mutation (#45b) caused a dereference error in the mutated code. The #44 mutation failed the measurement assertion and removed an item needed by a second test. No setup, compilation or timeout failure counted.
+
+- #39, #39b and #39c failed 14, 1 and 16 tests. The new #39 control distinguishes copies with tied first headings and different later paths. #52 still fails on crossed titles.
+- Strict admission failed 176 tests. The arity gate rejected the added capacity parameter. The sweep caught 7 premature URL admissions, 37 missed transfers, 8 exact-fit regressions and 1,746 changed ranks including 720 changed deliveries.
+- Suppressing multi-query snippets failed feasibility, the per-pool affordability check at 647 pairs and mandatory equality at 932 pairs.
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run build` and a separate Prettier check of the edited test passed. Both caller orders of #44 gave 13/12/15/12 snippet bytes, 7,444 wire bytes, 316 evidence tokens and a peak of 79. The publisher and independent serialization agreed. The untouched #26 expects two hits at 7,872 bytes. All three fit at 7,968 bytes under the 8,000-byte limit (`tmp/r16-meter.log`). No latency run was performed.
+
+Full Jest ran with an isolated data directory via `REV=r16full npm test -- --runInBand --setupFilesAfterEnv '<rootDir>/test/setup.ts' '<rootDir>/tmp/r14.cjs'`. It exited 1 for #26 alone.
+
+```text
+Test Suites: 1 failed, 1 skipped, 63 passed, 64 of 65 total
+Tests:       1 failed, 37 skipped, 1194 passed, 1232 total
+Snapshots:   0 total
+Time:        411.439 s
+Ran all test suites.
+```
