@@ -394,25 +394,27 @@ test.each([
     MAX_QUERIES: settings.MAX_QUERIES,
     MAX_EMBEDDING_INPUTS: settings.MAX_EMBEDDING_INPUTS,
   });
-  for (const [first, second] of orders) {
-    replies.set(second, [503, [1, 0]]);
-    const control = await read([first, second]);
-    replies.set(first, [503, [1, 0]]);
-    replies.set(second, [503, [1, 0]]);
+  for (const order of orders) {
+    replies.set('sibling', [503, [1, 0]]);
+    const control = await read(order);
+    replies.set('needle', [503, [1, 0]]);
+    replies.set('sibling', [503, [1, 0]]);
     posts.length = 0;
-    const contested = await read([first, second]);
-    expect(contested.queries[1]).toEqual(control.queries[1]);
-    expect(contested.queries).toMatchObject([
-      { query: first, ...hybrid },
-      {
-        query: second,
-        method: 'lexical',
-        outcome: 'lexical_match',
-        results: [{ score: 0.5 }],
-        warnings: ['embedding_unavailable'],
-      },
-    ]);
-    expect(posts).toEqual([first, first, second]);
+    const contested = await withCall(async () => {
+      const result = await read(order);
+      expect(scope().budget.used).toMatchObject({ queries: 3, embeddingInputs: 3 });
+      return result;
+    });
+    const sibling = order.indexOf('sibling');
+    expect(contested.queries[sibling]).toEqual(control.queries[sibling]);
+    expect(contested.queries[sibling]).toMatchObject({ query: 'sibling', ...fallback });
+    const needle = contested.queries[order.indexOf('needle')];
+    expect(needle).toMatchObject({ query: 'needle', ...hybrid });
+    expect(needle.warnings).toBeUndefined();
+    expect(contested.warnings).toEqual(['embedding_unavailable']);
+    expect(posts).toEqual(sibling === 1
+      ? ['needle', 'needle', 'sibling']
+      : ['sibling', 'needle', 'needle']);
   }
 });
 

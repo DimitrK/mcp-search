@@ -1718,10 +1718,15 @@ test('cached headings spend text allowance even for a literal miss', async () =>
     'limit_exceeded'
   );
 });
-test('completed provider payloads remain charged for later batches', async () => {
-  const endpoint = await fixture((_req, res) =>
-    res.end(JSON.stringify({ items: [], message: 'x'.repeat(500) }))
-  );
+test.each([
+  { one: 500, two: 500, bytes: 0 },
+  { one: 300, two: 300, bytes: 1404 },
+  { one: 300, two: 500, bytes: 702 },
+])('completed provider payloads remain charged for later batches ($one, $two)', async sizes => {
+  const endpoint = await fixture((req, res) => {
+    const query = new URL(req.url!, 'http://localhost').searchParams.get('q');
+    res.end(JSON.stringify({ items: [], message: 'x'.repeat(query === 'one' ? sizes.one : sizes.two) }));
+  });
   configure({
     ALLOW_SEARCH_DISCLOSURE: 'true',
     SEARCH_PROVIDER_URL: endpoint,
@@ -1729,11 +1734,23 @@ test('completed provider payloads remain charged for later batches', async () =>
     CONCURRENCY: '1',
   });
   await authorizeEndpoints();
-  const result = body(
-    await handleWebSearch({ query: ['one', 'two'], enableSimilaritySearch: false }, logger)
-  );
-  expect(result.queries[0].result).toBeDefined();
-  expect(result.queries[1].error.code).toBe('limit_exceeded');
+  for (const query of [['one', 'two'], ['two', 'one']] as const) {
+    await withCall(async () => {
+      const result = body(await handleWebSearch({ query, enableSimilaritySearch: false }, logger));
+      expect(result.error?.code).toBe(sizes.bytes ? undefined : 'all_queries_failed');
+      expect(result.queries).toHaveLength(2);
+      query.forEach((name, i) => {
+        const entry = result.queries[i];
+        expect(entry.query).toBe(name);
+        if (sizes[name] === 500) expect(entry.error.code).toBe('limit_exceeded');
+        else {
+          expect(entry.result.raw.message).toHaveLength(300);
+          expect(Buffer.byteLength(JSON.stringify(entry))).toBe(702);
+        }
+      });
+      expect(scope().budget.used.textBytes).toBe(sizes.bytes);
+    });
+  }
 });
 
 test('SPA conversion and visibility parsing stay off the parent thread', async () => {
