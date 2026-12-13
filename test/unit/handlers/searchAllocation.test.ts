@@ -949,3 +949,23 @@ describe('I1b generated', () => {
     }
   );
 });
+
+test('#38 identical evidence copies have a stable visible label order', async () => {
+  const a = link('a', 24, []);
+  const b = { ...a, raw: { ...a.raw, displayLink: 'Z' } };
+  const pair = await orders([[a, b]], {}, { enrich: false, display: true });
+  expect(pair[0]).toEqual(pair[1]);
+  expect(items(pair[0]).map(i => i.displayLink)).toEqual(['Z', a.raw.displayLink]);
+});
+
+test('a withheld title stops its snippet but leaves room for the next candidate', async () => {
+  const a = link('a', 25, [], 1);
+  a.raw.title = '🍏';
+  const b = link('b', 24, [], 0.99);
+  const pair = await orders([[a, b]], { sourceTokens: 7, evidenceTokens: 14 }, { enrich: false });
+  for (const r of pair) {
+    expect(items(r).find(i => i.link === a.raw.link)).toMatchObject({ title: '', snippet: '' });
+    expect(items(r).find(i => i.link === b.raw.link)).toMatchObject({ title: 'T', snippet: 'S' });
+    expect(r.structuredContent.delivery.outcome).toBe('truncated');
+  }
+});
