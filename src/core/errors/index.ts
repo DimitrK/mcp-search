@@ -93,8 +93,16 @@ export class ControlError extends Error {
       | 'capability_unavailable'
       | 'disclosure_denied'
       | 'endpoint_denied'
+      | 'credential_detected'
   ) {
     super(reason);
+  }
+}
+
+export class CredentialDetectedError extends ControlError {
+  constructor() {
+    super('credential_detected');
+    this.name = 'CredentialDetectedError';
   }
 }
 

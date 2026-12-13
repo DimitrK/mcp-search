@@ -45,6 +45,9 @@ const EnvironmentSchema = z
     // Embedding-specific configuration
     EMBEDDING_BATCH_SIZE: z.coerce.number().int().min(1).max(32).default(8),
 
+    // Deployment-only security settings
+    OUTBOUND_INSPECTION_MODE: z.enum(['observe', 'enforce']).default('observe'),
+
     // Search integration configuration
     SEARCH_PROVIDER: z.enum(['google', 'brave', 'duckduckgo', 'tavily']).default('google'),
     ENABLE_SIMILARITY_SEARCH: z.union([z.literal('true'), z.literal('false')]).optional(),
