@@ -641,7 +641,7 @@ test('legacy FLOAT indexes are rebuilt from new embeddings, even at the same wid
   await index([['legacy', 'old', [1, 0]]]);
   const pool = await getPool();
   await pool.runInTransaction(async conn => {
-    await promisifyRun(conn, 'COMMENT ON COLUMN chunks.embedding IS NULL');
+    await promisifyRun(conn, "DELETE FROM meta WHERE key='embedding_format'");
     await promisifyRun(conn, 'UPDATE chunks SET embedding = [1e-45, 0]::FLOAT[2]');
   });
   const other = url + '/new';

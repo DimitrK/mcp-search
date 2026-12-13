@@ -84,17 +84,18 @@ The comparison uses query identity, outcome or error, provider item, score, warn
 
 ## Mutation checks
 
-Each row changes one control during Jest transformation. The named checks ran against the affected module in isolation. All 19 mutations produced assertion failures. Test locations refer to `retrievalContract.test.ts` for #56 and `settlement.test.ts` for the other findings.
+Each row changes one control during Jest transformation. The named checks ran against the affected module in isolation. All 20 mutations produced assertion failures. Test locations refer to `retrievalContract.test.ts` for #56 and `settlement.test.ts` for the other findings.
 
 | Control and source | Mutation | Failing test and line |
 | --- | --- | --- |
 | #56 `validateVector.ts:17` | Square the original values without scaling | Transient minimum DOUBLE, 605 |
-| #56 `store/chunks.ts:150` | Insert raw FLOAT components | Fresh FLOAT subnormal, 605 |
-| #56 `store/chunks.ts:178` | Pass the raw query to DuckDB | 304 maximum DOUBLE, 605 |
+| #56 `store/chunks.ts:158` | Insert raw FLOAT components | Fresh FLOAT subnormal, 605 |
+| #56 `store/chunks.ts:186` | Pass the raw query to DuckDB | 304 maximum DOUBLE, 605 |
 | #56 `readFromPage.ts:175` | Keep raw transient documents | Transient maximum DOUBLE, 605 |
 | #56 `readFromPage.ts:184` | Keep the raw transient query | Transient oblique cosine, 630 |
 | #56 `validateVector.ts:27` | Return the unbounded quotient | Transient roundoff, 605, and threshold of one, 622 |
-| #56 `store/meta.ts:61` | Rebuild on width change alone | Same-width legacy index, 639 |
+| #56 `store/meta.ts:59` | Rebuild on width change alone | Same-width legacy index, 639 |
+| #56 `store/chunks.ts:112` | Mark the rebuilt index as raw | Same-width legacy index, 639 |
 | Allocation `budget.ts:452` | Assign remainders by input position | Odd query remainder, 285 |
 | Allocation `budget.ts:458` | Expose all remaining submissions | Odd query remainder, 285 |
 | Allocation `budget.ts:459` | Expose all remaining embedding inputs | Odd input remainder, 285 |

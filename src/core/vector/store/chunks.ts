@@ -104,6 +104,14 @@ export async function replaceChunksForUrl(
 
         await promisifyRunParams(conn, 'DELETE FROM chunks WHERE url = $1', [url]);
         await writeChunkBatches(conn, [...rows.values()], true);
+        // Record the format when installing the index. This
+        // marker commits or rolls back with the replacement and its validators.
+        if (reset) {
+          await promisifyRunParams(conn, 'INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)', [
+            'embedding_format',
+            'unit-v1',
+          ]);
+        }
 
         await writeDocument(conn, {
           ...opts?.document,

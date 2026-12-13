@@ -42,9 +42,7 @@ export async function ensureEmbeddingConfigOnConnection(
       );
       const dimRows = await promisifyAll<{ value: string; format: string | null }>(
         conn,
-        `SELECT value, (SELECT comment FROM duckdb_columns()
-          WHERE database_name = current_database() AND schema_name = current_schema()
-            AND table_name='chunks' AND column_name='embedding') AS format
+        `SELECT value, (SELECT value FROM meta WHERE key='embedding_format') AS format
          FROM meta WHERE key='embedding_dim'`
       );
 
@@ -83,7 +81,6 @@ export async function ensureEmbeddingConfigOnConnection(
                updated_at TIMESTAMP DEFAULT now()
              );`
         );
-        await promisifyRun(conn, `COMMENT ON COLUMN chunks.embedding IS 'unit-v1'`);
         await promisifyRun(conn, `CREATE INDEX IF NOT EXISTS chunks_url_idx ON chunks(url);`);
 
         log?.info({ dimension, modelName }, 'Chunks table ready with correct embedding dimension');
@@ -126,7 +123,7 @@ export async function clearEmbeddingConfig(opts?: { correlationId?: string }): P
         await promisifyRun(conn, `DROP TABLE IF EXISTS chunks;`);
         await promisifyRun(
           conn,
-          `DELETE FROM meta WHERE key IN ('embedding_model','embedding_dim')`
+          `DELETE FROM meta WHERE key IN ('embedding_model','embedding_dim','embedding_format')`
         );
 
         log?.info({}, 'Cleared embedding configuration and chunks table');
