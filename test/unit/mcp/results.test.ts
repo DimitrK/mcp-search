@@ -1,3 +1,4 @@
+import { authorizeEndpoints } from '../../../src/core/security/policy';
 import { findPage } from '../../../src/mcp/results/pages';
 import { clearEnvironmentCache } from '../../../src/config/environment';
 import { withCall, scope } from '../../../src/core/security/budget';
@@ -296,3 +297,34 @@ test('ordinary literal path rejects undeclared nested fields after a valid call'
     Object.assign(bad.matches[0], { raw: 'private' });
     expect(() => findPage(bad)).toThrow('invalid_result');
   }));
+
+test('ordinary literal publication rechecks match linkage on every call', () =>
+  withCall(async () => {
+    findPage(literal);
+    const changed = structuredClone(literal);
+    changed.matches[0].sourceId = 's2';
+    expect(() => findPage(changed)).toThrow('invalid_result');
+  }));
+test('cached framing follows current provider authorization and exact byte cost', async () => {
+  const env = process.env;
+  process.env = {
+    ...env,
+    ALLOW_SEARCH_DISCLOSURE: 'true',
+    SEARCH_PROVIDER_URL: 'http://127.0.0.1:23456',
+  };
+  clearEnvironmentCache();
+  try {
+    await withCall(async () => {
+      const first = findPage(literal);
+      expect(first._meta.reasons.search).toBe('endpoint_denied');
+      await authorizeEndpoints();
+      const next = findPage(literal);
+      expect(next._meta.reasons.search).toBeUndefined();
+      expect(first._meta.reasons.search).toBe('endpoint_denied');
+      expect(scope().budget.used.resultBytes).toBe(jsonBytes(first) + jsonBytes(next));
+    });
+  } finally {
+    process.env = env;
+    clearEnvironmentCache();
+  }
+});

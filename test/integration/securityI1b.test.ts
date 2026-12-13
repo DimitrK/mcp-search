@@ -286,6 +286,7 @@ test('local page exhaustion is partial retrieval without source unavailability',
 test('advertised provider-only search stays available for confidential documents', async () => {
   process.env.DOCUMENT_CLASSIFICATION = 'confidential';
   const body = await searchFixture(false);
+  expect(body.error).toBeUndefined();
   expect(body.payload.queries[0].result.items).toHaveLength(3);
   expect(body.security.classification).toBe('public');
   expect(body.delivery.outcome).toBe('complete');
@@ -294,6 +295,7 @@ test('advertised provider-only search stays available for confidential documents
 test('confidential enrichment is withheld without fetching the document', async () => {
   process.env.DOCUMENT_CLASSIFICATION = 'confidential';
   const body = await searchFixture(true);
+  expect(body.payload.queries[0].result.items).toHaveLength(3);
   expect(body.payload.queries[0].result.items[0].error.code).toBe('disclosure_denied');
   expect(body.delivery.conditions).toContain('withheld');
   expect(hits).toBe(0);
