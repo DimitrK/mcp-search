@@ -617,3 +617,9 @@ Ran all test suites.
 ```
 
 Jest exited 1 with the single #26 failure above. The full log is in `tmp/r13-full.log` in the verification worktree.
+
+## Round 14
+
+Before editing production code at `757a9da`, seed 14056 swept 64 settlements and 2,734 fixture/pool pairs, each in both caller orders. A temporary Jest transform observed the existing sorted array immediately after sorting and replaced group indices with query strings in the observation only. The property failed on 1,754 distinct pairs. Overlapping counts were 1,746 inconsistent rank traces under caller reversal, 712 changed deliveries, 666 missed first openings, 37 missed affordable reference openings on identical provider copies and eight incomplete deliveries where all evidence fit. The parent log is `tmp/r14-legacy.log`.
+
+The separate finding run had 10 failed and one passed. The crossed-title #52 test passed on the parent and failed with the candidate path comparison removed. The #48 control with the explicit 0.99 score used 4,000 bytes before adding the heading. The logs are `tmp/r14-red.log` and `tmp/r14-crossed.log`.

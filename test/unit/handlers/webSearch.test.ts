@@ -1,5 +1,6 @@
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import { withCall } from '../../../src/core/security/budget';
+import { evidence } from '../../../src/mcp/results/publish';
 import { handleWebSearch } from '../../../src/handlers/webSearch';
 import { loadPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
@@ -1045,6 +1046,55 @@ describe('search projection and admission', () => {
   }
 
   const hit = { id: 'a'.repeat(64), text: 'hit', score: 0.99 };
+  test('#50 preserves #44 by query identity including the measured wire and source totals', async () => {
+    const groups = [
+      [{ ...hit, score: 0.999, id: 'a'.repeat(207) }],
+      [{ ...hit, score: 0.999, id: 'b'.repeat(467) }, hit],
+      [{ ...hit, id: 'c'.repeat(207) }],
+      [
+        { ...hit, id: 'd'.repeat(142) },
+        { ...hit, score: 0.98 },
+      ],
+    ];
+    for (const reverse of [false, true]) {
+      const query = fourLinks([300, 300, 300, 300], () => 's'.repeat(500));
+      if (reverse) query.reverse();
+      mockLoadPage.mockImplementation(async ({ query }) =>
+        page({
+          queries: [{ results: groups[Number(query) - 1] }],
+          lastCrawled: '2026-01-01T00:00:00.000Z',
+        })
+      );
+      const output = await withCall(
+        () => handleWebSearch({ query, minimal: true }, log),
+        undefined,
+        { resultTokens: 1861 }
+      );
+      const body = JSON.parse(output.content[0].text);
+      expect(body).toEqual(output.structuredContent);
+      const sizes = Object.fromEntries(
+        body.payload.queries.map(
+          ({
+            query,
+            result: {
+              items: [first],
+            },
+          }: {
+            query: string;
+            result: { items: import('../../../src/mcp/results/contract').Item[] };
+          }) => [
+            query,
+            [first?.snippet.length, first?.inPageMatchingReferences?.relevantChunks[0]?.id.length],
+          ]
+        )
+      );
+      expect([sizes, Buffer.byteLength(JSON.stringify(output)), evidence(body.payload)]).toEqual([
+        { 1: [13, 207], 2: [12, 64], 3: [15, undefined], 4: [12, 142] },
+        7444,
+        { tokens: 316, peak: 79 },
+      ]);
+    }
+  });
   test('repricing an earlier fallback preserves the best affordable fourth match', async () => {
     const first = { ...hit, score: 0.999, id: 'a'.repeat(207) };
     const second = { ...first, id: 'b'.repeat(467) };

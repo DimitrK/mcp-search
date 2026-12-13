@@ -1,6 +1,9 @@
 import { test, expect, jest } from '@jest/globals';
 import { ControlError, HttpStatusError } from '../../../src/core/errors';
 import { withCall } from '../../../src/core/security/budget';
+import * as budget from '../../../src/core/security/budget';
+import { evidence } from '../../../src/mcp/results/publish';
+import * as order from '../../../src/mcp/results/searchOrder';
 import { handleWebSearch } from '../../../src/handlers/webSearch';
 import { loadPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
@@ -52,7 +55,12 @@ const ref = (id: string, score = 0.99, text = 'hit', length = 64) => ({
   score,
   text,
 });
-const link = (letter: string, length: number, refs: ReturnType<typeof ref>[], score?: number) => ({
+const link = (
+  letter: string,
+  length: number,
+  refs: (ReturnType<typeof ref> & { sectionPath?: string[] })[],
+  score?: number
+) => ({
   refs,
   raw: {
     title: 'T',
@@ -64,12 +72,18 @@ const link = (letter: string, length: number, refs: ReturnType<typeof ref>[], sc
   },
 });
 type Entry = ReturnType<typeof link>;
-type Options = { sourceTokens?: number; evidenceTokens?: number; resultTokens?: number };
+type Options = {
+  sourceTokens?: number;
+  evidenceTokens?: number;
+  resultTokens?: number;
+  envelopeBytes?: number;
+};
 async function searchFixture(
   groups: Entry[][],
   limits: Options,
   options: {
     queryOrder?: number[];
+    reverseCaller?: boolean;
     enrich?: boolean;
     display?: boolean;
     provider?: SearchProviderName;
@@ -95,7 +109,7 @@ async function searchFixture(
     const [entry] = queue.splice(index, 1);
     return page(url, String(query), entry.refs);
   });
-  const query = qs.length === 1 ? qs[0] : qs;
+  const query = qs.length === 1 ? qs[0] : options.reverseCaller ? [...qs].reverse() : qs;
   return withCall(
     () =>
       handleWebSearch(
@@ -1040,6 +1054,279 @@ describe('I1b closure follow-up', () => {
     expect(exact).toEqual(control);
   });
 });
+
+function byQuery(r: Reply) {
+  const payload = r.structuredContent.payload as SearchPayload;
+  return payload.queries
+    .slice()
+    .sort((a, b) => a.query.localeCompare(b.query))
+    .map(q => q.result!.items);
+}
+
+describe('I1b ordering and capacity', () => {
+  test('#46 a failed opening cannot buy a URL ahead of a higher-ranked scalar', async () => {
+    const groups = [[link('a', 24, [ref('a')])], [link('z', 25, [ref('z', 0.97, '🍏')])]];
+    const ids = [];
+    for (const evidenceTokens of [12, 13, 14]) {
+      ids.push(winners(await searchFixture(groups, { sourceTokens: 7, evidenceTokens })));
+    }
+    expect(ids).toEqual(['a/', 'a/', 'a/']);
+  });
+
+  test('#47 identical provider copies can carry the best admitted reference on a shared source', async () => {
+    const ids = [];
+    for (const id of ['a', 'z']) {
+      const first = link('A', 24, [ref(id, 0.99, '🍏')], 0.995);
+      const second = link('A', 24, [ref('b', 0.99)], 0.995);
+      const shared = link('A', 24, [ref('c', 0.97, '🍏')], 0.995);
+      shared.raw.title = 'TT';
+      ids.push(
+        ...(
+          await orders([[first, second], [shared]], { sourceTokens: 14, evidenceTokens: 14 })
+        ).map(winners)
+      );
+    }
+    expect(ids).toEqual(Array(4).fill('b/'));
+  });
+
+  test('#48 optional headings cannot displace evidence in the exact complete frame', async () => {
+    const a = link('a', 24, [ref('a')], 0.99);
+    a.raw.snippet = 's'.repeat(951);
+    const plain = await searchFixture([[a]], { resultTokens: 1000 });
+    expect(Buffer.byteLength(JSON.stringify(plain))).toBe(4000);
+    expect(items(plain)[0].snippet).toHaveLength(951);
+    Object.assign(a.refs[0], { sectionPath: ['z'] });
+    const headed = await searchFixture([[a]], { resultTokens: 1000 });
+    expect(items(headed)[0].snippet).toHaveLength(951);
+    expect(headed).toEqual(plain);
+  });
+
+  test.each([1024, 1087, 1137, 1187])(
+    '#49 failed inspections leave a successful source at envelope %i',
+    async envelopeBytes => {
+      const denied = [...'abc'].map(id => link(id, 24, []));
+      const failures = new Map(
+        denied.map(e => [e.raw.link, new ControlError('inspection_failed')])
+      );
+      const group = [denied, [link('z', 24, [ref('z')])]];
+      for (const reverseCaller of [false, true]) {
+        const reply = await searchFixture(group, { envelopeBytes }, { failures, reverseCaller });
+        expect(reply.isError).toBeFalsy();
+        const [empty, successful] = byQuery(reply);
+        expect(empty).toEqual([]);
+        expect(successful[0]?.inPageMatchingReferences?.relevantChunks[0]?.text).toBe('hit');
+        expect(reply.structuredContent.delivery).toMatchObject({
+          outcome: 'truncated',
+          conditions: ['withheld'],
+          returnedSources: 1,
+        });
+        expect(reply.structuredContent.delivery.withheldSources).toBeGreaterThan(0);
+      }
+    }
+  );
+
+  test('#50 equal providers keep their winner on caller reversal', async () => {
+    const groups = ['a', 'b'].map(id => [link(id, 24, [], 0.995)]);
+    for (const reverseCaller of [false, true]) {
+      const reply = await searchFixture(
+        groups,
+        { sourceTokens: 10, evidenceTokens: 7 },
+        { enrich: false, reverseCaller }
+      );
+      expect(byQuery(reply).map(group => group.length)).toEqual([1, 0]);
+    }
+  });
+
+  test('#51 absent and empty heading paths have one wire representation', async () => {
+    const a = link('a', 24, [ref('a')]);
+    const plain = await searchFixture([[a]], {});
+    Object.assign(a.refs[0], { sectionPath: [] });
+    expect(await searchFixture([[a]], {})).toEqual(plain);
+  });
+
+  test('#52 duplicate reference paths with crossed titles select aa in both orders', async () => {
+    const group = ['zz', 'aa'].map((h, i) => {
+      const a = link('a', 24, [{ ...ref('a'), sectionPath: [h] }], 0.98);
+      a.raw.title = i ? 'Z' : 'A';
+      return a;
+    });
+    const pair = await orders([group], { sourceTokens: 16, evidenceTokens: 8 });
+    expect(
+      pair.map(r => items(r)[0].inPageMatchingReferences?.relevantChunks[0]?.sectionPath)
+    ).toEqual([['aa'], ['aa']]);
+  });
+});
+
+// Keep the full set deliverable so every field has an unconstrained oracle.
+// Compress the generator's long URLs and vary source sharing, scalar width,
+// provider ties and optional metadata independently of the swept pool.
+function settlement(seed: number, index: number) {
+  const { groups } = generate(seed, index);
+  const { random } = stream(seed, index);
+  const shared = random(2) === 0;
+  const providerFirst = random(2) === 0;
+  const enrich = random(5) !== 0;
+  const count = index % 16 === 0 ? 1 : groups.length;
+  const sourceTokens = shared ? 14 : 7 + random(4);
+  const compact = groups.slice(0, count).map(([entry], i) => {
+    const letter = shared ? 'A' : entry.raw.link[23] ?? 'x';
+    const match = ref(String.fromCharCode(97 + i), 0.99 - i * 0.01, random(2) ? 'hit' : '🍏');
+    const offer = link(letter, shared ? 24 : 24 + random(3), [match], providerFirst ? 0.995 : 0.9);
+    if (shared && i) offer.raw.title = 'TT';
+    if (random(2)) Object.assign(match, { sectionPath: ['z'] });
+    if (!i && shared) {
+      const copy = link(letter, 24, [ref('b', 0.99, random(2) ? 'hit' : '🍏')], offer.raw.score);
+      return [offer, copy];
+    }
+    return [offer];
+  });
+  if (count === 1) {
+    const entry = compact[0][0];
+    entry.raw.link = entry.raw.link.slice(0, 24);
+    entry.raw.score = 0.99;
+    entry.raw.snippet = 's'.repeat(951);
+    entry.refs = [{ ...ref('a'), sectionPath: [String(index)] }];
+    return { groups: [[entry]], enrich: true, sourceTokens: 800, resultTokens: 1000 };
+  }
+  return { groups: compact, enrich, sourceTokens, resultTokens: 2000 };
+}
+
+function chunksOf(item: Item) {
+  return item.inPageMatchingReferences?.relevantChunks ?? [];
+}
+function prefixOf(actual: Item[][], full: Item[][]) {
+  return actual.every((group, i) =>
+    group.every(item =>
+      full[i].some(
+        other =>
+          item.link === other.link &&
+          other.title.startsWith(item.title) &&
+          other.snippet.startsWith(item.snippet) &&
+          chunksOf(item).every(c =>
+            chunksOf(other).some(
+              d => c.id === d.id && d.text.startsWith(c.text) && !/[\uD800-\uDBFF]$/.test(c.text)
+            )
+          )
+      )
+    )
+  );
+}
+
+// A prefix must be maximal. A bare URL cannot take the first affordable
+// opening, and an indistinguishable paid provider can accept any matching
+// reference whose first scalar fits. Compact fixtures have spare wire.
+function shortPrefix(actual: Item[][], full: Item[][], pool: number, source: number) {
+  const first = full
+    .flat()
+    .flatMap(item => [
+      { item, score: item.score ?? 0.5, text: item.title },
+      ...chunksOf(item).map(c => ({ item, score: c.score ?? 0.5, text: c.text })),
+    ])
+    .sort((a, b) => b.score - a.score)[0];
+  const width = (text: string) => Buffer.byteLength([...text][0]);
+  if (
+    Buffer.byteLength(first.item.link) + width(first.text) <= 4 * Math.min(source, pool) &&
+    !actual[0].some(
+      i =>
+        i.link === first.item.link &&
+        (i.title.startsWith([...first.text][0]) ||
+          chunksOf(i).some(c => c.text.startsWith([...first.text][0])))
+    )
+  )
+    return 'opening';
+  const bySource = new Map<string, number>();
+  const cost = evidence(
+    { queries: actual.map(items => ({ query: '', result: { provider: 'tavily', items } })) },
+    bySource
+  );
+  for (const [i, group] of actual.entries())
+    for (const item of group) {
+      if (chunksOf(item).length) continue;
+      const used = bySource.get(item.sourceId)!;
+      const left = 4 * Math.min(source, pool - cost.tokens + Math.ceil(used / 4)) - used;
+      for (const copy of full[i]) {
+        if (copy.link !== item.link || copy.title !== item.title || copy.snippet !== item.snippet)
+          continue;
+        for (const c of chunksOf(copy)) {
+          if (
+            width(c.text) <= left &&
+            !group.some(other => chunksOf(other).some(d => d.id === c.id))
+          )
+            return 'copy';
+        }
+      }
+    }
+}
+
+test('seeded settlement order and maximal prefixes at every capacity', async () => {
+  const seed = 14056;
+  const failures: Record<string, string[]> = {};
+  expect(order.rankSearch.length).toBe(1);
+  const trace = jest.spyOn(order, 'rankSearch');
+  const limits = budget.effectiveLimits;
+  // Zero is a valid allocator boundary, but is rejected as a request setting.
+  const effective = jest.spyOn(budget, 'effectiveLimits');
+  let swept = 0;
+  try {
+    for (let index = 0; index < 64; index++) {
+      const { groups, enrich, sourceTokens, resultTokens } = settlement(seed, index);
+      const bare = groups.map(group =>
+        group.map(e => ({ ...e, refs: e.refs.map(({ sectionPath: _, ...c }) => c) }))
+      );
+      const unlimited = await searchFixture(bare, {}, { enrich });
+      const full = byQuery(unlimited);
+      expect(unlimited.structuredContent.delivery.budgetTruncated).toBeFalsy();
+      const cost = evidence(unlimited.structuredContent.payload);
+      const ceiling =
+        cost.tokens +
+        groups.flat().reduce((n, e) => n + e.refs.filter(c => c.sectionPath).length, 0);
+      let ranking: string | undefined;
+      for (let pool = 0; pool <= ceiling; pool++) {
+        jest.clearAllMocks();
+        const errors = new Set<string>();
+        const run = async (reverseCaller: boolean) => {
+          const reply = await searchFixture(
+            groups,
+            { sourceTokens, resultTokens, evidenceTokens: pool || 1 },
+            { enrich, reverseCaller }
+          );
+          const result = trace.mock.results.at(-1);
+          if (result?.type !== 'return') throw new Error('missing rank trace');
+          const bytes = JSON.stringify(result.value);
+          ranking ??= bytes;
+          if (bytes !== ranking) errors.add('rank');
+          const actual = byQuery(reply);
+          if (!prefixOf(actual, full)) errors.add('prefix');
+          if (resultTokens === 2000) {
+            const short = shortPrefix(actual, full, pool, sourceTokens);
+            if (short) errors.add(short);
+          } else if (pool >= cost.tokens && !prefixOf(full, actual)) errors.add('complete');
+          return JSON.stringify(actual);
+        };
+        if (!pool) effective.mockImplementation(() => ({ ...limits(), evidenceTokens: 0 }));
+        if ((await run(false)) !== (await run(true))) errors.add('caller');
+        effective.mockImplementation(limits);
+        for (const error of errors) (failures[error] ??= []).push(index + '/' + pool);
+        swept++;
+      }
+    }
+  } finally {
+    effective.mockRestore();
+    trace.mockRestore();
+  }
+  expect(swept).toBe(2734);
+  if (Object.keys(failures).length)
+    throw new Error(
+      JSON.stringify({
+        seed,
+        swept,
+        failed: new Set(Object.values(failures).flat()).size,
+        failures: Object.fromEntries(
+          Object.entries(failures).map(([k, v]) => [k, [v.length, v.slice(0, 8)]])
+        ),
+      })
+    );
+}, 120000);
 
 describe('fixed search field caps', () => {
   test.each([-1, 0, 1])('a whole path shares one 3200-byte cap, delta %i', async delta => {
