@@ -264,6 +264,7 @@ export class SimilaritySearchManager {
             if (result.status === 'fulfilled') {
               results.set(query, result.value);
             } else {
+              this.queryFailed = true;
               childLogger.warn({ reason: 'query_failed' }, 'Query search failed in batch');
               results.set(query, []); // Empty results for failed queries
             }

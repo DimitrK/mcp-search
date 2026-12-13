@@ -2419,3 +2419,29 @@ test('restart guidance lists the default for both worker modes', async () => {
   const readme = await (await import('node:fs/promises')).readFile('README.md', 'utf8');
   expect(readme).toMatch(/\|\s*`VECTOR_DB_RESTART_ON_CRASH`\s*\|[^|]*\|\s*`true`/);
 });
+
+test('retry exhausting the next query warns and returns its lexical match', async () =>
+  withStore(async settings => {
+    const received: string[][] = [];
+    const endpoint = await fixture(async (req, res) => {
+      let payload = '';
+      for await (const chunk of req) payload += chunk;
+      const input = JSON.parse(payload).input;
+      received.push(input);
+      if (received.length === 2) return res.writeHead(503).end('{}');
+      res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+    });
+    const url = await fixture(
+      (_req, res) => res.end('<article>' + 'visible needle '.repeat(20) + '</article>'),
+      true
+    );
+    configure({ ...settings, EMBEDDING_SERVER_URL: endpoint, MAX_QUERIES: '2', CONCURRENCY: '1' });
+    await authorizeEndpoints();
+    const result = body(await handleReadFromPage({ url, query: ['first', 'needle'] }, logger));
+    expect(received).toEqual([[expect.stringContaining('visible needle')], ['first'], ['first']]);
+    expect(result.warnings).toContain('embedding_unavailable');
+    expect(result.queries[1]).toMatchObject({
+      query: 'needle',
+      results: [{ text: expect.stringContaining('visible needle'), score: 0.5 }],
+    });
+  }));
