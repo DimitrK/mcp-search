@@ -2701,6 +2701,34 @@ test.each(['initial', 'dimension'])(
     })
 );
 
+test.each(['inline', 'thread', 'process'])(
+  'standalone %s format installation survives identical configuration (#63)',
+  async mode =>
+    withStore(async settings => {
+      configure({
+        ...settings,
+        VECTOR_DB_MODE: mode,
+        VECTOR_DB_WORKER_PATH: join(process.cwd(), 'src/core/vector/store/worker/db-worker.js'),
+      });
+      const url = 'https://example.test/record';
+      await ensureEmbeddingConfig('model', 2);
+      const pool = await getPool();
+      expect(
+        await pool.runInTransaction(conn => ensureEmbeddingConfigOnConnection(conn, 'model', 2))
+      ).toBe(false);
+      await replaceChunksForUrl(url, [
+        { id: 'keep', text: 'needle', tokens: 1, embedding: [5, 7] },
+      ]);
+      const document = await documents.getDocument(url);
+      expect(document).toBeTruthy();
+      const ranked = await similaritySearch(url, [5, 7], 1);
+      expect(ranked).toMatchObject([{ id: 'keep', score: 1 }]);
+      await ensureEmbeddingConfig('model', 2);
+      expect(await documents.getDocument(url)).toEqual(document);
+      expect(await similaritySearch(url, [5, 7], 1)).toEqual(ranked);
+    })
+);
+
 test('config clear rechecks retention after acquiring its transaction', async () =>
   withStore(async settings => {
     await ensureEmbeddingConfig('model', 2);

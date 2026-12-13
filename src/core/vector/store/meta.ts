@@ -11,6 +11,9 @@ import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
 import { getPool } from './pool';
 
+// v1 wrote unit directions through DuckDB's lossy DECIMAL -> FLOAT cast.
+export const embeddingFormat = 'unit-v2';
+
 export async function ensureEmbeddingConfig(
   modelName: string,
   dimension: number,
@@ -56,7 +59,19 @@ export async function ensureEmbeddingConfigOnConnection(
 
       // Raw FLOAT rows cannot be repaired by normalizing the stored values.
       // Replace the model cache and its validators in the indexing transaction.
-      const needsChunksTable = existingDim !== dimension || dimRows[0]?.format !== 'unit-v1';
+      let format = dimRows[0]?.format;
+      if (existingDim === dimension && !format) {
+        // Standalone configuration has only model and width in meta. The
+        // schema marker is sufficient until the first index is populated.
+        const [table] = await promisifyAll<{ format: string }>(
+          conn,
+          `SELECT comment AS format FROM duckdb_tables()
+           WHERE database_name = current_database() AND schema_name = current_schema()
+             AND table_name = 'chunks' AND NOT EXISTS (SELECT 1 FROM chunks)`
+        );
+        format = table?.format;
+      }
+      const needsChunksTable = existingDim !== dimension || format !== embeddingFormat;
       if (needsChunksTable) {
         if (existingDim !== undefined) {
           log?.warn({ existingDim, dimension, modelName }, 'Rebuilding embedding index');
@@ -81,7 +96,9 @@ export async function ensureEmbeddingConfigOnConnection(
                updated_at TIMESTAMP DEFAULT now()
              );`
         );
+        await promisifyRun(conn, `COMMENT ON TABLE chunks IS '${embeddingFormat}'`);
         await promisifyRun(conn, `CREATE INDEX IF NOT EXISTS chunks_url_idx ON chunks(url);`);
+        await promisifyRun(conn, "DELETE FROM meta WHERE key='embedding_format'");
 
         log?.info({ dimension, modelName }, 'Chunks table ready with correct embedding dimension');
       }

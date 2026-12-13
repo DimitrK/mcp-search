@@ -16,7 +16,7 @@ import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './c
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
 import { getPool } from './pool';
-import { ensureEmbeddingConfigOnConnection } from './meta';
+import { embeddingFormat, ensureEmbeddingConfigOnConnection } from './meta';
 import { getDocument, writeDocument, type DocumentRow } from './documents';
 
 export interface ChunkRow {
@@ -104,14 +104,6 @@ export async function replaceChunksForUrl(
 
         await promisifyRunParams(conn, 'DELETE FROM chunks WHERE url = $1', [url]);
         await writeChunkBatches(conn, [...rows.values()], true);
-        // Record the format when installing the index. This
-        // marker commits or rolls back with the replacement and its validators.
-        if (reset) {
-          await promisifyRunParams(conn, 'INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)', [
-            'embedding_format',
-            'unit-v1',
-          ]);
-        }
 
         await writeDocument(conn, {
           ...opts?.document,
@@ -138,6 +130,17 @@ async function writeChunkBatches(
   const batchSize = 100;
   const insert = ordered ? 'INSERT' : 'INSERT OR REPLACE';
   const columns = `id, url, section_path, text, tokens, embedding${ordered ? ', created_at' : ''}`;
+
+  // Never label a legacy table just because one URL was replaced. Copy the
+  // installed schema version in the same transaction as the first rows.
+  await promisifyRunParams(
+    conn,
+    `INSERT OR IGNORE INTO meta(key, value)
+     SELECT 'embedding_format', comment FROM duckdb_tables()
+     WHERE database_name = current_database() AND schema_name = current_schema()
+       AND table_name = 'chunks' AND comment = ?`,
+    [embeddingFormat]
+  );
 
   for (let start = 0; start < chunks.length; start += batchSize) {
     const batch = chunks.slice(start, start + batchSize);
