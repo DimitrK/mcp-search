@@ -8,6 +8,7 @@ import { createChildLogger, withTiming } from '../../../utils/logger';
 import {
   HEADING_SELECTORS,
   ALL_NON_TEXTUAL_SELECTORS,
+  STYLE_SELECTORS,
   NOISE_SELECTORS,
   PAGE_HEADER_SELECTORS,
   CONTENT_SELECTORS,
@@ -193,6 +194,7 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
   const extractedData = await page.evaluate(
     (selectors: {
       allNonTextual: string;
+      deferred: string;
       noise: string;
       pageHeaders: string;
       content: string;
@@ -206,6 +208,8 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
         document.querySelector('html')?.getAttribute('lang') ||
         undefined;
 
+      // Keep stylesheets active until Chromium has measured visibility and text.
+      const deferred = selectors.deferred.split(',').map(selector => selector.trim());
       for (const selectorGroup of [
         selectors.allNonTextual,
         selectors.noise,
@@ -214,11 +218,21 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
         selectorGroup
           .split(',')
           .map(selector => selector.trim())
+          .filter(selector => !deferred.includes(selector))
           .forEach(selector =>
             document.querySelectorAll(selector).forEach(element => element.remove())
           );
       }
 
+      // On a non-rendered root innerText falls back to raw textContent.
+      // display: contents has no box of its own, but its text can still render.
+      const renderedText = (element: HTMLElement): string => {
+        let box = element;
+        while (box.parentElement && getComputedStyle(box).display === 'contents') {
+          box = box.parentElement;
+        }
+        return box.checkVisibility() ? element.innerText : '';
+      };
       const contentSelectors = [
         ...selectors.content.split(',').map(selector => selector.trim()),
         '#app',
@@ -226,34 +240,43 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
         '[data-reactroot]',
         '.app',
       ];
-      let contentElement: Element = document.body;
+      let contentElement = document.body;
       for (const selector of contentSelectors) {
-        const element = document.querySelector(selector);
-        if (element?.textContent?.trim()) {
+        const element = document.querySelector<HTMLElement>(selector);
+        if (element && renderedText(element).trim()) {
           contentElement = element;
           break;
         }
       }
 
-      // Read heading boundaries together with the text, including Chromium's
-      // transformations and omissions when the visible body wins.
-      const headings = document.querySelectorAll('h1,h2,h3,h4,h5,h6');
-      const markers = Array.from(headings, (heading, index): HTMLSpanElement => {
-        const span = document.createElement('span');
-        span.style.textTransform = 'none';
-        span.textContent = `~${selectors.marker}~${index}~`;
-        heading.prepend(span);
-        return span;
+      // Batch layout reads before inserting markers. Keep hidden headings in
+      // place until after innerText so sibling selectors still match.
+      const headings: HTMLElement[] = [];
+      const hiddenHeadings: HTMLElement[] = [];
+      document.querySelectorAll<HTMLElement>(selectors.headings).forEach(heading => {
+        if (getComputedStyle(heading).visibility !== 'visible' || !renderedText(heading).trim()) {
+          hiddenHeadings.push(heading);
+        } else if (heading.matches('h1,h2,h3,h4,h5,h6')) {
+          headings.push(heading);
+        }
       });
-      const pattern = new RegExp(`~${selectors.marker}~\\d+~`, 'g');
+
+      // Text nodes follow the heading's own casing without introducing a
+      // child element that page CSS could hide or decorate.
+      const markers = headings.map((heading, index) => {
+        const node = document.createTextNode(`~${selectors.marker}~${index}~`);
+        heading.prepend(node);
+        return node;
+      });
+      const pattern = new RegExp(`~${selectors.marker}~\\d+~`, 'gi');
       const normalize = (text: string): string =>
         text.replace(pattern, '').replace(/\s+/g, ' ').trim();
-      let markedText = contentElement.textContent || '';
+      let markedText = renderedText(contentElement);
       let textContent = normalize(markedText);
       // Some sites place the useful text outside the first matching content
       // selector. Use visible body text and its HTML when it is more complete.
-      if (textContent.length < selectors.bodyTextThreshold) {
-        const markedBody = document.body.innerText;
+      if (contentElement !== document.body && textContent.length < selectors.bodyTextThreshold) {
+        const markedBody = renderedText(document.body);
         const bodyText = normalize(markedBody);
         if (bodyText.length > textContent.length) {
           contentElement = document.body;
@@ -261,10 +284,12 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
           markedText = markedBody;
         }
       }
-      markers.forEach((span, index) => {
-        span.remove();
+      markers.forEach((node, index) => {
+        node.remove();
         headings[index].setAttribute('data-' + selectors.marker, String(index));
       });
+      hiddenHeadings.forEach(heading => heading.remove());
+      document.querySelectorAll(selectors.deferred).forEach(element => element.remove());
 
       const sectionPaths: string[] = [];
       contentElement.querySelectorAll(selectors.headings).forEach(heading => {
@@ -293,6 +318,7 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
     },
     {
       allNonTextual: ALL_NON_TEXTUAL_SELECTORS,
+      deferred: `head, ${STYLE_SELECTORS}`,
       noise: NOISE_SELECTORS,
       pageHeaders: PAGE_HEADER_SELECTORS,
       content: CONTENT_SELECTORS,
@@ -304,22 +330,28 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
   return { ...extractedData, renderedHtml, marker };
 }
 
-function stripHeadingMarkers(
+export function stripHeadingMarkers(
   text: string,
   marker: string
 ): { textContent: string; headingOffset: (heading: Element) => number | undefined } {
   const offsets = new Map<string, number>();
-  const parts = text.split(new RegExp(`~${marker}~(\\d+)~`));
-  let textContent = parts[0];
+  const parts = text.split(new RegExp(`~${marker}~(\\d+)~`, 'i'));
+  const spans = [parts[0]];
+  let length = parts[0].length;
   // Whitespace on either side of a marker becomes a single word boundary.
   for (let i = 1; i < parts.length; i += 2) {
     const tail = parts[i + 1];
-    if (textContent && !textContent.endsWith(' ') && tail.startsWith(' ')) textContent += ' ';
-    offsets.set(parts[i], textContent.length);
-    textContent += tail.trimStart();
+    if (length && tail.startsWith(' ') && !spans[spans.length - 1].endsWith(' ')) {
+      spans.push(' ');
+      length++;
+    }
+    offsets.set(parts[i], length);
+    const span = tail.trimStart();
+    if (span) spans.push(span);
+    length += span.length;
   }
   return {
-    textContent: textContent.trimEnd(),
+    textContent: spans.join('').trimEnd(),
     headingOffset: (heading): number | undefined =>
       offsets.get(heading.getAttribute('data-' + marker) ?? ''),
   };
