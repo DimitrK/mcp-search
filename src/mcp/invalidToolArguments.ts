@@ -116,7 +116,10 @@ export function invalidToolArguments(issues: readonly Issue[], input: unknown): 
 
   for (const issue of issues) collect(issue);
 
-  const sortedIssues = [...problems.keys()].sort().map(key => problems.get(key)!);
+  const sortedIssues = [...problems.keys()]
+    .sort()
+    .slice(0, 8)
+    .map(key => problems.get(key)!);
   const details = sortedIssues.map(({ path, message }) => `${formatPath(path)}: ${message}`);
   return new McpError(ErrorCode.InvalidParams, `Invalid tool arguments (${details.join(', ')})`, {
     issues: sortedIssues,

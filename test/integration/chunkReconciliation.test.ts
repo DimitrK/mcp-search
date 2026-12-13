@@ -1,3 +1,4 @@
+import '../fixtures/publicDeployment';
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import { DuckDBInstance } from '@duckdb/node-api';
 import { execFile } from 'node:child_process';
@@ -34,8 +35,8 @@ async function runRetirementFixture(timeout: number, scenario: string): Promise<
       ],
       { env: { ...process.env, TMPDIR: directory, TEMP: directory }, timeout: 27_000 }
     );
-    expect(stderr.match(/"msg":"Worker operation timeout"/g)).toHaveLength(2);
-    expect(stderr).toContain('Worker rollback could not be confirmed, retiring session');
+    expect(stderr.match(/"reason":"worker_timeout"/g)).toHaveLength(2);
+    expect(stderr).toContain('"reason":"worker_retire"');
     expect(stdout).toContain('committed rows after retirement=[1]; after next write=[1,2]');
     return stdout;
   } finally {

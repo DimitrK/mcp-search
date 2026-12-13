@@ -1,51 +1,62 @@
+import { randomUUID } from 'node:crypto';
+import { toolErrorCodes, toToolError } from '../core/errors';
 import pino from 'pino';
 import { getEnvironment } from '../config/environment';
 import { getTransport } from './getTransport';
 
-// Sensitive keys to redact from logs
-const SENSITIVE_KEYS = [
-  'SEARCH_ENGINE_API_KEY',
-  'EMBEDDING_SERVER_API_KEY',
-  'password',
-  'token',
-  'secret',
-  'key',
-  'api_key',
-  'apikey',
-  'authorization',
-];
+const codes = new Set<string>([
+  ...toolErrorCodes,
+  'worker_timeout',
+  'worker_retire',
+  'page_wait',
+  'query_failed',
+  'query_embedding_failed',
+  'embedding_unavailable',
+  'screenshot_failed',
+  'completed',
+  'failed',
+  'event',
+]);
 
-function createRedactor(): (obj: Record<string, unknown>) => Record<string, unknown> {
-  return (obj: Record<string, unknown>) => {
-    const redacted = { ...obj };
-
-    Object.keys(redacted).forEach(key => {
-      const lowerKey = key.toLowerCase();
-      if (SENSITIVE_KEYS.some(sensitive => lowerKey.includes(sensitive))) {
-        redacted[key] = '[REDACTED]';
-      }
-    });
-
-    return redacted;
+// Child bindings bypass Pino's log formatter. Keep both paths closed, including
+// positional messages, interpolation arguments, nested errors and serializers.
+export function createLogger(destination?: pino.DestinationStream): pino.Logger {
+  const options: pino.LoggerOptions = {
+    base: null,
+    timestamp: false,
+    level: getEnvironment().NODE_ENV === 'development' ? 'debug' : 'info',
+    hooks: {
+      logMethod(args, method, level) {
+        const first = args[0];
+        const reason =
+          typeof first === 'object' && first !== null && 'reason' in first
+            ? first.reason
+            : undefined;
+        method.call(this, {
+          reason:
+            typeof reason === 'string' && codes.has(reason)
+              ? reason
+              : level >= 40
+                ? 'failed'
+                : 'event',
+        });
+      },
+    },
   };
-}
-
-function createLogger(): pino.Logger {
-  const env = getEnvironment();
-  const isDevelopment = env.NODE_ENV === 'development';
-
-  return (pino as unknown as (opts: unknown) => pino.Logger)({
-    name: 'mcp-search',
-    level: isDevelopment ? 'debug' : 'info',
-    transport: getTransport(),
-    redact: {
-      paths: SENSITIVE_KEYS,
-      censor: '[REDACTED]',
-    },
-    formatters: {
-      log: createRedactor(),
-    },
-  });
+  const root = destination
+    ? pino(options, destination)
+    : pino({ ...options, transport: getTransport() });
+  function protect(log: pino.Logger): pino.Logger {
+    const child = log.child.bind(log);
+    log.child = ((fields: pino.Bindings) => {
+      const id = fields.correlationId;
+      return protect(
+        child(typeof id === 'string' && /^mcp-[a-f0-9-]{36}$/.test(id) ? { correlationId: id } : {})
+      );
+    }) as unknown as pino.Logger['child'];
+    return log;
+  }
+  return protect(root);
 }
 
 let cachedLogger: pino.Logger | null = null;
@@ -73,22 +84,21 @@ export function createChildLogger(correlationId: string): pino.Logger {
 
 // Helper function to generate correlation IDs
 export function generateCorrelationId(): string {
-  return `mcp-${Date.now()}-${Math.random().toString(36).substring(2, 15)}`;
+  return `mcp-${randomUUID()}`;
 }
 
 export async function withTiming<T>(
   log: pino.Logger,
-  event: string,
+  _event: string,
   fn: () => Promise<T>,
-  fields?: Record<string, unknown>
+  _fields?: Record<string, unknown>
 ): Promise<T> {
-  const start = Date.now();
   try {
     const result = await fn();
-    log.info({ event, durationMs: Date.now() - start, status: 'ok', ...(fields ?? {}) });
+    log.debug?.({ reason: 'completed' });
     return result;
   } catch (error) {
-    log.error({ event, durationMs: Date.now() - start, error, ...(fields ?? {}) }, 'failed');
+    log.error({ reason: toToolError(error).code });
     throw error as Error;
   }
 }

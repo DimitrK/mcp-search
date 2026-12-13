@@ -18,7 +18,7 @@ type Callback = (err: Error | null, result?: unknown) => void;
 function withTimeout<T>(p: Promise<T>, timeoutMs: number, log: typeof logger = logger): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      log.warn({ timeoutMs }, 'Worker operation timeout');
+      log.warn({ reason: 'worker_timeout' });
       reject(new Error('Worker operation timeout'));
     }, timeoutMs);
     timer.unref();
@@ -161,8 +161,8 @@ export class WorkerDuckDbPool {
         try {
           // A timed-out statement may still be running. Reuse requires an acknowledged rollback.
           await this.runSql(conn, 'ROLLBACK');
-        } catch (error) {
-          this.log.warn({ error }, 'Worker rollback could not be confirmed, retiring session');
+        } catch {
+          this.log.warn({ reason: 'worker_retire' });
           await ops.retire().catch(error => {
             this.log.error({ error }, 'Worker session retirement failed');
             throw error;
