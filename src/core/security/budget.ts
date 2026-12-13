@@ -290,7 +290,7 @@ export function withAcquisition<T>(
   url: string,
   token: PageToken | undefined,
   work: () => Promise<T>
-) {
+): Promise<T> {
   if (token === undefined) return withPage(issued => withAcquisition(stage, url, issued, work));
   const { page } = scope();
   const unit = page && units.get(page);
