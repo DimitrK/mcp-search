@@ -2,6 +2,7 @@ import '../../fixtures/publicDeployment';
 import { withCall, scope } from '../../../src/core/security/budget';
 import { clearEnvironmentCache } from '../../../src/config/environment';
 import {
+  beginRead,
   issue,
   resume,
   invalidateContinuations,
@@ -9,6 +10,7 @@ import {
   type PageState,
 } from '../../../src/core/security/continuations';
 const state: PageState = {
+  generation: 0,
   input: {
     url: 'https://example.com/doc?private=SECRET',
     query: 'sensitive',
@@ -27,6 +29,9 @@ const state: PageState = {
   },
 };
 const pos = [{ index: 0, offset: 2 }];
+beforeEach(() => {
+  state.generation = beginRead(state.input.url);
+});
 afterEach(() => {
   invalidateContinuations();
   jest.restoreAllMocks();
@@ -135,4 +140,40 @@ test('global byte quota across scopes', () =>
     expect(issue(large, pos, 'A')).toBeDefined();
     expect(issue(large, pos, 'B')).toBeDefined();
     expect(issue(large, pos, 'C')).toBeUndefined();
+  }));
+test('two distinct chunks cannot be issued against a one-chunk replay limit', () =>
+  withCall(
+    async () => {
+      const two = structuredClone(state);
+      two.payload.queries[0].results.push({ sourceId: 's1', id: '2', text: 'different' });
+      expect(issue(two, pos, 'A')).toBeUndefined();
+    },
+    undefined,
+    { chunks: 1 }
+  ));
+test('UTF-8 reconstruction work governs both issuance and replay', async () => {
+  const latin = structuredClone(state);
+  latin.payload.queries[0].results[0].text = 'é'.repeat(10000);
+  const key = await withCall(async () => issue(latin, pos, 'A')!, undefined, { textBytes: 20000 });
+  expect(key).toBeDefined();
+  await withCall(
+    async () => {
+      expect(issue(latin, pos, 'B')).toBeUndefined();
+      expect(() => resume(key, 'A')).toThrow('limit_exceeded');
+    },
+    undefined,
+    { textBytes: 10336 }
+  );
+  await withCall(async () => {
+    resume(key, 'A');
+    expect(scope().budget.used.textBytes).toBe(20000);
+  });
+});
+test('purge releases the full handle quota immediately', () =>
+  withCall(async () => {
+    for (let i = 0; i < 256; i++) expect(issue(state, pos, 'A')).toBeDefined();
+    invalidateContinuations(state.input.url);
+    const fresh = { ...state, generation: beginRead(state.input.url) };
+    expect(issue(state, pos, 'A')).toBeUndefined();
+    expect(issue(fresh, pos, 'A')).toBeDefined();
   }));

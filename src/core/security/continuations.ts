@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
 import { serialize, deserialize } from 'node:v8';
 import { configurationGeneration, getEnvironment } from '../../config/environment';
+import { textBytes } from '../content/textBytes';
 import { ControlError } from '../errors';
 import { checkDeadline, scope } from './budget';
 import { flows, policyVersion } from './policy';
@@ -10,6 +11,7 @@ import type { ReadFromPageInputType } from '../../mcp/schemas';
 import type { ReadPayload, RetrievalInfo } from '../../mcp/results/contract';
 
 export interface PageState {
+  generation: number;
   input: ReadFromPageInputType;
   hash: string;
   payload: ReadPayload;
@@ -45,6 +47,7 @@ function scopeId(session: string) {
   );
 }
 interface Snapshot {
+  generation: number;
   scope: string;
   document: string;
   hash: string;
@@ -54,6 +57,7 @@ interface Snapshot {
   tag: Buffer;
   encrypted: Buffer;
   chunks: number;
+  textBytes: number;
 }
 interface Entry {
   snapshot: Snapshot;
@@ -72,21 +76,59 @@ function expire() {
   for (const [key, { snapshot }] of entries)
     if (snapshot.expires <= now) remove(key, 'cursor_stale');
 }
-export function invalidateContinuations(url?: string, replacementHash?: string) {
-  if (!entries.size) return;
+// A read captures its generation before waiting for the page lock. Generations
+// are never reused, even after a bulk purge or eviction of an idle document.
+let sequence = 0;
+const generations = new Map<string, { id: number; hash?: string }>();
+export function beginRead(url: string) {
+  const document = sha256Hex(normalizeUrl(url));
+  const current = generations.get(document);
+  if (current) return current.id;
+  if (generations.size >= 2048) {
+    const live = new Set([...entries.values()].map(e => e.snapshot.document));
+    for (const key of generations.keys()) {
+      if (live.has(key)) continue;
+      generations.delete(key);
+      break;
+    }
+  }
+  generations.set(document, { id: ++sequence });
+  return sequence;
+}
+export function invalidateContinuations(url?: string, replacementHash?: string, reader?: number) {
   const document =
     url === undefined || !URL.canParse(url) || !/^https?:/i.test(url)
       ? undefined
       : sha256Hex(normalizeUrl(url));
+  const current = document && generations.get(document);
+  if (reader !== undefined && (!current || current.id !== reader)) return reader;
+  if (!document) generations.clear();
+  else if (!replacementHash) generations.delete(document);
+  else if (current) {
+    if (current.hash && current.hash !== replacementHash) current.id = ++sequence;
+    current.hash = replacementHash;
+  }
   for (const [key, { snapshot }] of entries) {
     if (document && document !== snapshot.document) continue;
     if (replacementHash !== snapshot.hash)
       remove(key, replacementHash ? 'cursor_stale' : 'cursor_revoked');
   }
+  return current ? current.id : undefined;
 }
 function seal(state: PageState, session: string): Snapshot | undefined {
+  const ids = new Set<string>();
+  let work = textBytes(state.payload.title);
+  for (const q of state.payload.queries) {
+    for (const chunk of q.results) {
+      ids.add(chunk.id);
+      // Reconstruct repeated strings, but only one extracted chunk per ID.
+      work += textBytes(chunk.text) + textBytes(chunk.sectionPath);
+    }
+  }
+  const { limits } = scope().budget;
+  if (ids.size > limits.chunks || work > limits.textBytes) return;
   const bytes = serialize(state);
-  if (bytes.length > Math.min(16 * 1024 * 1024, scope().budget.limits.textBytes)) return;
+  if (bytes.length > 16 * 1024 * 1024) return;
   const iv = randomBytes(12);
   const owner = scopeId(session);
   const document = sha256Hex(normalizeUrl(state.input.url));
@@ -98,6 +140,9 @@ function seal(state: PageState, session: string): Snapshot | undefined {
     owner,
     document,
     state.hash,
+    state.generation,
+    ids.size,
+    work,
     expires,
     iv.toString('hex'),
   ]);
@@ -105,6 +150,7 @@ function seal(state: PageState, session: string): Snapshot | undefined {
   cipher.setAAD(Buffer.from(binding));
   const encrypted = Buffer.concat([cipher.update(bytes), cipher.final()]);
   return {
+    generation: state.generation,
     scope: owner,
     document,
     hash: state.hash,
@@ -113,7 +159,8 @@ function seal(state: PageState, session: string): Snapshot | undefined {
     iv,
     encrypted,
     tag: cipher.getAuthTag(),
-    chunks: state.payload.queries.reduce((sum, q) => sum + q.results.length, 0),
+    chunks: ids.size,
+    textBytes: work,
   };
 }
 function handle(snapshot: Snapshot, position: Position[]) {
@@ -129,6 +176,14 @@ export function issue(state: PageState, position: Position[], session: string, p
   expire();
   const snapshot = previous ? entries.get(previous)?.snapshot : seal(state, session);
   if (!snapshot || snapshot.scope !== scopeId(session) || snapshot.expires <= Date.now()) return;
+  const current = generations.get(snapshot.document);
+  if (
+    !current ||
+    current.id !== snapshot.generation ||
+    (current.hash && current.hash !== snapshot.hash)
+  )
+    return;
+  current.hash = snapshot.hash;
   const key = handle(snapshot, position);
   if (entries.has(key)) return key;
   const seen = new Set<Snapshot>();
@@ -168,11 +223,16 @@ export function resume(key: string, session: string) {
   const entry = entries.get(key);
   if (!entry) throw new ControlError(retired.get(key) ?? 'invalid_cursor');
   const { snapshot: s, position } = entry;
-  if (!flows().retain || s.scope !== scopeId(session)) throw new ControlError('cursor_revoked');
+  if (
+    generations.get(s.document)?.id !== s.generation ||
+    !flows().retain ||
+    s.scope !== scopeId(session)
+  )
+    throw new ControlError('cursor_revoked');
   if (key !== handle(s, position)) throw new ControlError('invalid_cursor');
   const { budget } = scope();
   budget.charge('chunks', s.chunks);
-  budget.charge('textBytes', s.encrypted.length);
+  budget.charge('textBytes', s.textBytes);
   const decipher = createDecipheriv('aes-256-gcm', encryptionKey, s.iv);
   decipher.setAAD(Buffer.from(s.binding));
   decipher.setAuthTag(s.tag);

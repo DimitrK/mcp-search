@@ -21,7 +21,12 @@ import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId } from '../utils/logger';
 import { getEnvironment } from '../config/environment';
 import { DatabaseError, EmbeddingError } from '../mcp/errors';
-import { invalidateContinuations, resume, type PageState } from '../core/security/continuations';
+import {
+  beginRead,
+  invalidateContinuations,
+  resume,
+  type PageState,
+} from '../core/security/continuations';
 import type { FindPayload, RetrievalInfo } from '../mcp/results/contract';
 import { readPage, findPage } from '../mcp/results/pages';
 import { runTool, failure } from '../mcp/results/publish';
@@ -154,10 +159,11 @@ export async function loadPage(
     const correlationId = generateCorrelationId();
     const log = logger.child({ correlationId });
     // No shared promise, URL key or cached extraction for transient reads.
+    const generation = flows().retain && !input.find ? beginRead(url) : undefined;
     const release = flows().retain ? await acquirePageRead(url, log) : undefined;
     try {
       checkDeadline();
-      return await retrieve(input, url, log, correlationId, context);
+      return await retrieve(input, url, log, correlationId, generation, context);
     } finally {
       release?.();
     }
@@ -225,6 +231,7 @@ async function retrieve(
   url: string,
   log: pino.Logger,
   correlationId: string,
+  generation: number | undefined,
   context?: HandlerContext
 ) {
   const env = getEnvironment();
@@ -290,8 +297,8 @@ async function retrieve(
         warnings.push('raw_fallback');
         note = rawNote;
       }
-      const hash = sha256Hex(extraction.textContent);
-      invalidateContinuations(url, hash);
+      const hash = sha256Hex(JSON.stringify([extraction.markdownContent, metadata.title]));
+      generation = invalidateContinuations(url, hash, generation);
       const page = rememberPageText(url, extraction, metadata);
       if (input.find) return findResponse(input, input.find, page, context);
       const fields = {
@@ -428,6 +435,7 @@ async function retrieve(
             }
           : { method: 'semantic', semanticCoverage: 'complete', lexicalCoverage: 'not_run' };
     const state: PageState = {
+      generation: generation ?? 0,
       input,
       hash: document.content_hash!,
       retrieval,

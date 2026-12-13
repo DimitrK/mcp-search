@@ -26,6 +26,13 @@ beforeAll(async () => {
   await client.connect(b);
   server = createServer((req, res) => {
     hits++;
+    if (req.url === '/anchor' || req.url === '/single') {
+      const href = hits === 1 ? 'before' : 'after';
+      const text = 'alpha beta '.repeat(60);
+      return res
+        .writeHead(200, { 'content-type': 'text/html' })
+        .end(`<article><p>${text}<a href="/${href}">link</a></p></article>`);
+    }
     if (req.url === '/gone') return res.writeHead(404).end();
     res.writeHead(200, { 'content-type': 'text/html', 'content-encoding': 'gzip' }).end(compressed);
   }).listen(0, '127.0.0.1');
@@ -191,4 +198,40 @@ test('partial semantic coverage coexists with full lexical retrieval', async () 
   });
   expect(data.retrieval.totalChunks).toBeGreaterThan(1);
   expect(data.payload.queries[0].results[0].text).toContain('finalNeedle');
+});
+test.each([0, 100])('purge during progress %i prevents late issuance', async progress => {
+  const result = await handleReadFromPage({ url }, log, {
+    async sendProgress(n) {
+      if (n === progress) invalidateContinuations(url + '#alias');
+    },
+  });
+  expect(result.structuredContent.delivery).toMatchObject({
+    outcome: 'truncated',
+    reason: 'continuation_unavailable',
+  });
+  expect(result.structuredContent.delivery.cursor).toBeUndefined();
+  expect((await call({ url })).delivery.cursor).toBeDefined();
+});
+test('href-only replacement invalidates the old Markdown chain', async () => {
+  process.env.MAX_EVIDENCE_TOKENS = '100';
+  const input = { url: url + '/anchor', forceRefresh: true };
+  const old = await call(input);
+  const fresh = await call(input);
+  expect(
+    (await call({ cursor: fresh.delivery.cursor })).payload.queries[0].results[0].text
+  ).toContain('/after');
+  expect(await call({ cursor: old.delivery.cursor })).toMatchObject({
+    payload: null,
+    error: { code: 'cursor_stale' },
+  });
+});
+test('two query occurrences of one extracted chunk resume under MAX_CHUNKS one', async () => {
+  process.env.MAX_CHUNKS = '1';
+  process.env.MAX_EVIDENCE_TOKENS = '100';
+  const first = await call({ url: url + '/single', query: ['alpha', 'beta'] });
+  expect(first.delivery.conditions).toContain('more_available');
+  const next = await call({ cursor: first.delivery.cursor });
+  expect(next.error).toBeUndefined();
+  expect(next.payload.queries[0].results[0].text).toBeTruthy();
+  expect(hits).toBe(1);
 });

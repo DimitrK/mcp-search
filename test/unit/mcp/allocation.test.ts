@@ -4,7 +4,7 @@ import { allocate } from '../../../src/mcp/results/allocation';
 import { readPage } from '../../../src/mcp/results/pages';
 import { record, type Plan } from '../../../src/mcp/results/envelope';
 import { publish, tryPublish, evidence, withinLimits } from '../../../src/mcp/results/publish';
-import type { PageState } from '../../../src/core/security/continuations';
+import { beginRead, type PageState } from '../../../src/core/security/continuations';
 
 function page(scores: number[], size = 4000): PageState {
   const url = 'https://example.com/';
@@ -21,6 +21,7 @@ function page(scores: number[], size = 4000): PageState {
       query: queries.map(q => q.query),
     },
     hash: 'fixture',
+    generation: beginRead(url),
     retrieval: { method: 'semantic', semanticCoverage: 'complete', lexicalCoverage: 'not_run' },
     payload: { sourceId: 's1', title: null, lastCrawled: '2026', url, queries },
   };

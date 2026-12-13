@@ -56,6 +56,7 @@ function page(data: {
   return {
     input: { url, maxResults: 30, forceRefresh: false, includeMetadata: false },
     hash: 'fixture',
+    generation: 0,
     retrieval: {
       method: 'semantic',
       semanticCoverage: 'complete',
