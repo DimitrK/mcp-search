@@ -1,10 +1,10 @@
 # I1b implementation and release checks
 
-The comparison starts at `47beb0b` on `feat/security-i1b` in the dedicated I1b worktree. The design reference is injection-design.md v5.1. The changes do not modify outbound code, the I1a policy, acquisition limits, gate, capability policy or diagnostics. They introduce no durable content store or scanner.
+The comparison starts at `47beb0b` on `feat/security-i1b` in the dedicated I1b worktree. The design reference is injection-design.md v5.2. The changes do not modify outbound code, the I1a policy, acquisition limits, gate, capability policy or diagnostics. They introduce no durable content store or scanner.
 
 ## Release status
 
-**The round 1 candidate passed the frozen §11.1 comparison.** The median paired p95 increase against `47beb0b` was 2.394675%, within the 15% gate. Both revisions completed every task in 12 first-pass calls in every pair. The largest ordinary candidate envelope was 90 estimated tokens. See the [five pairs](i1b-offline.md#round-1-frozen-comparison) and [publication costs](i1b-offline.md#round-1-response-costs). Earlier comparisons, including the previous 32.93% median, remain in the record.
+**Latency remains uncertified. This gate cannot be certified while other work is running on the host.** The [five round 1 pairs](i1b-offline.md#round-1-descriptive-comparison) gave a descriptive median of +2.394675% under a superseded protocol. The shared process, fixed order, missing raw samples and missing control preclude release conclusions. Both revisions completed all twelve tasks in twelve calls in those runs. The largest ordinary candidate envelope was 90 estimated tokens. See the [v5.2 protocol](i1b-offline.md#protocol-for-v52) and [publication costs](i1b-offline.md#round-1-response-costs).
 
 ## Round 1 findings
 

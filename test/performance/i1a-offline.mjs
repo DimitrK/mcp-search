@@ -4,7 +4,9 @@
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
+import { pairedStudy, timings } from './paired.mjs';
 import { join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
@@ -12,37 +14,36 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
 const i1b = process.env.I1B === '1';
-const samples = 1000;
-const warmups = 200;
-const runCount = 5;
-if (process.argv[2] !== '--pair') {
-  const runs = [];
-  for (let run = 1; run <= runCount; run++) {
-    const pair = JSON.parse(
-      execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--pair'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'inherit'],
-      })
-    );
-    runs.push({ run, ...pair });
+const smoke = process.argv.includes('--smoke');
+const samples = smoke ? 5 : 1000;
+const warmups = smoke ? 2 : 200;
+const baseline = i1b ? '47beb0b' : '2f3f6a8';
+const candidate = i1b ? 'i1b' : 'i1a';
+if (process.argv[2] !== '--variant') {
+  const parent = join('test-results', 'offline');
+  await mkdir(parent, { recursive: true });
+  const dir = await mkdtemp(join(parent, candidate + '-'));
+  const save = (file, data) => writeFileSync(join(dir, file), JSON.stringify(data, null, 2));
+  try {
+    const report = pairedStudy(fileURLToPath(import.meta.url), baseline, candidate, smoke, save);
+    if (smoke) {
+      console.log('Smoke completed. Discarding all timings.');
+    } else {
+      save('summary.json', {
+        node: process.version,
+        head: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        samples,
+        warmups,
+        ...report,
+      });
+      console.log(dir, report);
+    }
+    if (!report.nonLatencyOK || (!smoke && report.latency !== 'pass')) process.exitCode = 1;
+  } finally {
+    if (smoke) await rm(dir, { recursive: true, force: true });
   }
-  const medianDeltaP95Percent = runs.map(r => r.deltaP95Percent).sort((a, b) => a - b)[2];
-  console.log(
-    JSON.stringify(
-      {
-        samplesPerVariantPerRun: samples,
-        warmupsPerVariantPerRun: warmups,
-        runs,
-        medianDeltaP95Percent,
-      },
-      null,
-      2
-    )
-  );
-  if (runs.some(r => !r.passedNonLatencyGates) || medianDeltaP95Percent > 15) process.exitCode = 1;
 } else {
   const root = await mkdtemp(join(process.cwd(), '.i1a-study-'));
-  const baseline = i1b ? '47beb0b' : '2f3f6a8';
   const servers = [];
   async function listen(handler) {
     const server = createServer(handler).listen(0, '127.0.0.1');
@@ -223,12 +224,12 @@ if (process.argv[2] !== '--pair') {
       const small = await find('small', 'small');
       outcomes.compact = found(small, 'small') && Buffer.byteLength(JSON.stringify(small)) <= 4096;
       const taskCalls = calls;
-      // 200 unmeasured warm-ups and 1000 serial, already eligible MCP find calls.
+      // Preserve acquisition order, excluding warmups only from the percentile.
       const ms = [];
       for (let i = 0; i < warmups + samples; i++) {
         const time = performance.now();
         const result = await find('literal', 'Needle');
-        if (i >= warmups) ms.push(performance.now() - time);
+        ms.push(performance.now() - time);
         if (!found(result, 'Needle') || pages !== start + 1) throw Error('cache_miss');
       }
       return {
@@ -236,7 +237,8 @@ if (process.argv[2] !== '--pair') {
         offset,
         taskCalls,
         metaTokens,
-        p95ms: ms.sort((a, b) => a - b)[Math.ceil(samples * 0.95) - 1],
+        pid: process.pid,
+        ...timings(ms, warmups),
       };
     } finally {
       await client.close();
@@ -266,23 +268,9 @@ if (process.argv[2] !== '--pair') {
       ALLOW_RETENTION: 'true',
       ALLOW_EMBEDDING_DISCLOSURE: 'true',
     };
-    const old = await measure(baseline);
-    const current = await measure(i1b ? 'i1b' : 'i1a');
-    current.outcomes.literal &&= current.offset === old.offset;
-    const score = result => Object.values(result.outcomes).filter(Boolean).length;
-    const passedNonLatencyGates =
-      score(old) === 12 &&
-      score(current) === 12 &&
-      current.taskCalls <= old.taskCalls * 1.2 &&
-      current.metaTokens <= 100;
-    process.stdout.write(
-      JSON.stringify({
-        old,
-        current,
-        deltaP95Percent: 100 * (current.p95ms / old.p95ms - 1),
-        passedNonLatencyGates,
-      })
-    );
+    const revision = process.argv[3];
+    if (revision !== baseline && revision !== candidate) throw Error('unknown_variant');
+    process.stdout.write(JSON.stringify(await measure(revision)));
   } finally {
     for (const server of servers) {
       server.closeAllConnections();
