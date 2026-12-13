@@ -21,7 +21,8 @@ export function textHeadings(
       block++;
     return block === codeBlocks.length || position < codeBlocks[block].position;
   });
-  const root = typeof source === 'string' ? load(source, {}, false).root()[0] : source;
+  const $ = load(typeof source === 'string' ? source : '', {}, false);
+  const root = typeof source === 'string' ? $.root()[0] : source;
   const stack = [root];
   const result: HeadingInfo[] = [];
   let position = 0;
@@ -36,6 +37,8 @@ export function textHeadings(
     } else if ('children' in node) {
       const heading = headings[result.length];
       if (node.type === 'tag' && node.name === 'h' + heading.level) {
+        // Turndown omits empty headings. Don't assign the next title to their offset.
+        if (!$.text([node]).trim()) continue;
         while (/\s/.test(text.charAt(position))) position++;
         result.push({ ...heading, position });
       }

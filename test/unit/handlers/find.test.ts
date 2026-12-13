@@ -3,6 +3,7 @@ import { handleReadFromPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
 import { fetchUrl } from '../../../src/core/content/httpContentFetcher';
 import { extractContent } from '../../../src/core/content/htmlContentExtractor';
+import { extractWithCheerio } from '../../../src/core/content/extractors/cheerioExtractor';
 import { getDocument } from '../../../src/core/vector/store/documents';
 import { getAllChunksByUrl } from '../../../src/core/vector/store/chunks';
 import { SimilaritySearchManager } from '../../../src/core/similarity/similaritySearchManager';
@@ -76,6 +77,15 @@ test('whole words exclude Unicode letters, marks, digits and underscores on eith
   expect((await find('go', { wholeWord: true })).matches).toMatchObject([
     { text: 'Go', offset: 21 },
     { text: 'go', offset: 25 },
+  ]);
+});
+
+test('whole words allow emoji and exclude supplementary letters on either side', async () => {
+  // U+10400 is a Deseret letter. Both it and the emoji occupy two UTF-16 units.
+  page('😀go go😀 𐐀go go𐐀');
+  expect((await find('go', { wholeWord: true })).matches).toMatchObject([
+    { offset: 2 },
+    { offset: 5 },
   ]);
 });
 
@@ -184,6 +194,29 @@ test('uses the starting section for cross-chunk matches and distinguishes repeat
     { sectionPath: ['Guide', 'Later'] },
   ]);
   expect(fetchUrl).toHaveBeenCalledTimes(1);
+});
+
+test('uses the section at the match start immediately before, on and after a heading', async () => {
+  const html = `<main><h1>Guide</h1><h2></h2>
+    <p>hit</p><h2>Hit list</h2><p>hit</p>
+    <h2>Details</h2><p>hit</p></main>`;
+  jest.mocked(extractContent).mockResolvedValue(await extractWithCheerio(html, { url }));
+  expect((await find('hit')).matches).toMatchObject([
+    { sectionPath: ['Guide'] },
+    { sectionPath: ['Guide', 'Hit list'] },
+    { sectionPath: ['Guide', 'Hit list'] },
+    { sectionPath: ['Guide', 'Details'] },
+  ]);
+});
+
+test('a second h2 closes the first and its children even without an h1', async () => {
+  const html = `<main><h2>First</h2><h3>Child</h3><p>hit</p>
+    <h2>Second</h2><p>hit</p></main>`;
+  jest.mocked(extractContent).mockResolvedValue(await extractWithCheerio(html, { url }));
+  expect((await find('hit')).matches).toMatchObject([
+    { sectionPath: ['First', 'Child'] },
+    { sectionPath: ['Second'] },
+  ]);
 });
 
 test('heading-like code does not change the path of a later real section', async () => {

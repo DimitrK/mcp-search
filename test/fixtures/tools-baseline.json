@@ -108,7 +108,7 @@
                 }
               }
             ],
-            "description": "Optional query/queries for semantic search. With query: returns relevant chunks by similarity score (use specific terms, e.g. \"ZK rollup advantages\"; array of 2-4 variations improves results). Without query: returns ALL chunks in document order."
+            "description": "Optional query/queries for semantic search. With query: returns relevant chunks by similarity score (use specific terms, e.g. \"ZK rollup advantages\"; array of 2-4 variations improves results). Omit both query and find to return all chunks in document order."
           },
           "forceRefresh": {
             "type": "boolean",

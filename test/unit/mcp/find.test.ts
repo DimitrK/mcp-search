@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { mcpServer } from '../../../src/mcp/mcpServer';
+import { ReadFromPageInput } from '../../../src/mcp/schemas';
 
 jest.mock('../../../src/core/content/httpContentFetcher', () => ({ fetchUrl: jest.fn() }));
 jest.mock('../../../src/core/vector/store/documents', () => ({ getDocument: jest.fn() }));
@@ -45,6 +46,26 @@ test('published find is optional and preserves the entire legacy input contract'
       wholeWord: { default: false },
       contextChars: { minimum: 0, maximum: 400, default: 120 },
       maxResults: { minimum: 1, maximum: 100, default: 20 },
+    },
+  });
+});
+
+test('limits supplementary characters to 1024 UTF-16 code units through MCP', async () => {
+  const url = 'https://example.com';
+  const pattern = '😀'.repeat(512);
+  expect(ReadFromPageInput.parse({ url, find: { pattern } }).find?.pattern).toBe(pattern);
+  await expect(
+    client.callTool({ name, arguments: { url, find: { pattern: pattern + '😀' } } })
+  ).rejects.toMatchObject({
+    code: -32602,
+    data: {
+      issues: [
+        {
+          path: ['find', 'pattern'],
+          code: 'out_of_bounds',
+          message: expect.stringContaining('1024 UTF-16 code units'),
+        },
+      ],
     },
   });
 });

@@ -200,8 +200,17 @@ export const ScreenshotInput = z.object({
 
 export type ScreenshotInputType = z.infer<typeof ScreenshotInput>;
 
+const maxPatternUnits = 1024;
+const patternLimitMessage = `Pattern must be at most ${maxPatternUnits} UTF-16 code units`;
+
 const FindInput = z.object({
-  pattern: z.string().max(1024).regex(/\S/).describe('Literal text, up to 1024 UTF-16 code units'),
+  pattern: z
+    .string()
+    // Keep maxLength in the published schema. Zod counts code points, unlike string.length.
+    .max(maxPatternUnits, { error: patternLimitMessage, abort: true })
+    .refine(pattern => pattern.length <= maxPatternUnits, patternLimitMessage)
+    .regex(/\S/)
+    .describe(`Literal text, up to ${maxPatternUnits} UTF-16 code units`),
   caseSensitive: z.boolean().default(false),
   wholeWord: z.boolean().default(false),
   contextChars: z.number().int().min(0).max(400).default(120).describe('Context on each side'),
@@ -214,7 +223,7 @@ const PageInput = z.object({
     .union([z.string(), z.array(z.string())])
     .optional()
     .describe(
-      'Optional query/queries for semantic search. With query: returns relevant chunks by similarity score (use specific terms, e.g. "ZK rollup advantages"; array of 2-4 variations improves results). Without query: returns ALL chunks in document order.'
+      'Optional query/queries for semantic search. With query: returns relevant chunks by similarity score (use specific terms, e.g. "ZK rollup advantages"; array of 2-4 variations improves results). Omit both query and find to return all chunks in document order.'
     ),
   forceRefresh: z
     .boolean()

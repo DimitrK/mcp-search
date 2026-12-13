@@ -884,7 +884,7 @@ interface FindResults {
 }
 ```
 
-Matches follow document order. A miss returns an empty list and a note. Find reuses full text from this process without an HTTP request. Use `forceRefresh` for a new copy. See the [page reading specification](specification.md#webreadfrompage-behavior) for cache and matching rules.
+Matches follow document order. A miss returns an empty list and a note. The extraction snapshot is process-local. If a page is known only to the persistent store, `find` re-fetches it once. Subsequent searches reuse the cached snapshot without an HTTP request while it remains in memory. Use `forceRefresh` for a new copy. See the [page reading specification](specification.md#webreadfrompage-behavior) for cache and matching rules.
 
 ### Tool failures and warnings
 

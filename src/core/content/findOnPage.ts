@@ -1,12 +1,15 @@
 import type { PageText } from './pageTextCache';
 import type { FindInputType, FindPageOutputType } from '../../mcp/schemas';
 
-function wordBefore(text: string, offset: number): boolean {
-  return /[\p{L}\p{M}\p{N}_]$/u.test(text.slice(Math.max(0, offset - 2), offset));
+function wordAt(text: string, offset: number): boolean {
+  const point = text.codePointAt(offset);
+  return point !== undefined && /[\p{L}\p{M}\p{N}_]/u.test(String.fromCodePoint(point));
 }
 
-function wordAfter(text: string, offset: number): boolean {
-  return /^[\p{L}\p{M}\p{N}_]/u.test(text.slice(offset, offset + 2));
+function wordBefore(text: string, offset: number): boolean {
+  // Step back two units only if they form a complete surrogate pair.
+  const pair = text.codePointAt(offset - 2);
+  return wordAt(text, offset - (pair !== undefined && pair > 0xffff ? 2 : 1));
 }
 
 function contextWindow(text: string, start: number, end: number, size: number): string {
@@ -19,7 +22,7 @@ function contextWindow(text: string, start: number, end: number, size: number): 
   let after = text.slice(end, right);
   // Keep the hard cut if there is no word boundary within the allowance.
   if (wordBefore(text, left)) before = before.replace(/^[\p{L}\p{M}\p{N}_]+/u, '') || before;
-  if (wordAfter(text, right)) after = after.replace(/[\p{L}\p{M}\p{N}_]+$/u, '') || after;
+  if (wordAt(text, right)) after = after.replace(/[\p{L}\p{M}\p{N}_]+$/u, '') || after;
   return before.trimStart() + text.slice(start, end) + after.trimEnd();
 }
 
@@ -56,7 +59,7 @@ export function findOnPage({ text, headings }: PageText, options: FindInputType)
     length = prefixes[length - 1];
 
     const start = end - options.pattern.length;
-    if (options.wholeWord && (wordBefore(text, start) || wordAfter(text, end))) continue;
+    if (options.wholeWord && (wordBefore(text, start) || wordAt(text, end))) continue;
     if (start >= previousEnd) {
       totalMatches++;
       if (totalMatches <= options.maxResults) ranges.push({ start, end });
@@ -66,19 +69,22 @@ export function findOnPage({ text, headings }: PageText, options: FindInputType)
     previousEnd = end;
   }
 
-  // The chunker's heading hierarchy at the start of each retained range.
+  // Heading levels can skip numbers, so stack depth is not the heading level.
   let nextHeading = 0;
-  let sectionPath: string[] = [];
+  const ancestors: PageText['headings'] = [];
   const matches: FindPageOutputType['matches'] = ranges.map(({ start, end }) => {
     while (nextHeading < headings.length && headings[nextHeading].position <= start) {
       const heading = headings[nextHeading++];
-      sectionPath = [...sectionPath.slice(0, heading.level - 1), heading.text];
+      while (ancestors.length && ancestors[ancestors.length - 1].level >= heading.level) {
+        ancestors.pop();
+      }
+      ancestors.push(heading);
     }
     return {
       text: text.slice(start, end),
       offset: start,
       context: contextWindow(text, start, end, options.contextChars),
-      sectionPath,
+      sectionPath: ancestors.map(heading => heading.text),
     };
   });
   return {
