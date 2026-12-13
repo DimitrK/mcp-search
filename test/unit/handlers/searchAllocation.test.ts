@@ -250,18 +250,29 @@ function* boundaries(score: number) {
       const alias = () => ({ ...x, refs: [ref('u', 0.7, 'x')] });
       // a + x costs 8 + 6, c + d costs 7 + 7. The earlier query wins
       // the score tie. Each additional query can afford its own winner.
+      const more = 'yz'.slice(0, count - 2);
       const groups = [
         [match('a', 29, score), match('c', 24, 0.96), alias()],
         [x, match('d', 27, score)],
       ];
-      const more = 'yz'.slice(0, count - 2);
-      for (const id of more) groups.push([match(id, 24, score), alias()]);
+      const limits = { sourceTokens: 10 + extra, evidenceTokens: count * (7 + extra) };
       yield {
         kind: 'alias',
-        groups,
-        limits: { sourceTokens: 10 + extra, evidenceTokens: count * (7 + extra) },
+        groups: [...groups, ...[...more].map(id => [match(id, 24, 1), alias()])],
+        limits,
         expected: 'ax' + more,
       };
+      // If the extra queries instead tie with d, caller order gives d
+      // priority. The final query can pay the one-token difference by
+      // using its alias. This exercises a contested source that must win.
+      if (more) {
+        yield {
+          kind: 'contested',
+          groups: [...groups, ...[...more].map(id => [match(id, 24, score), alias()])],
+          limits,
+          expected: count === 3 ? 'adu' : 'adyu',
+        };
+      }
     }
   }
 }
@@ -471,4 +482,14 @@ test('#29 an unused alias cannot displace the winner by hiding another query’s
     limits
   );
   expect([got.ids, got.bytes]).toEqual(['ax', 3148]);
+});
+
+test('#24 a provider tie pays for the other query’s preference even at a lower score', async () => {
+  const a = link('a', 1223, [ref('a')], 0.995);
+  const b = link('b', 1223, [ref('0', 0.99, '🍏'), ref('b')], 0.995);
+  const c = link('c', 24, [], 0.5);
+  const groups = [[a, b], [c]];
+  const tight = await reversed(groups, { sourceTokens: 308, evidenceTokens: 314 });
+  const loose = await reversed(groups, { sourceTokens: 308, evidenceTokens: 315 });
+  expect([tight.ids, loose.ids]).toEqual(['a', '0b']);
 });
