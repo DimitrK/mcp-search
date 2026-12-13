@@ -2040,3 +2040,60 @@ test('browser-initiated navigation spends a spare page before transport', async 
   });
   expect(hits).toEqual(['/first', '/second']);
 });
+
+test.each([1, 2])('semantic retry counts submissions with %i query slots', async slots =>
+  withStore(async settings => {
+    const received: string[][] = [];
+    const endpoint = await fixture(async (req, res) => {
+      let payload = '';
+      for await (const chunk of req) payload += chunk;
+      received.push(JSON.parse(payload).input);
+      if (received.length === 1) return res.writeHead(503).end('{}');
+      res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+    });
+    configure({ ...settings, EMBEDDING_SERVER_URL: endpoint, MAX_QUERIES: String(slots) });
+    await authorizeEndpoints();
+    const url = 'https://example.test/record';
+    await replaceChunksForUrl(url, [{ id: 'one', text: 'indexed', tokens: 1, embedding: [1, 0] }], {
+      embeddingConfig: { modelName: original.EMBEDDING_MODEL_NAME!, dimension: 2 },
+    });
+    const service = new EmbeddingIntegrationService(embedder(endpoint));
+    await withCall(async () => {
+      const result = service.searchSimilar(url, 'needle', 1);
+      if (slots === 1) await expect(result).rejects.toThrow('limit_exceeded');
+      else await expect(result).resolves.toMatchObject([{ id: 'one' }]);
+      expect(received).toEqual(Array(slots).fill(['needle']));
+      expect(scope().budget.used).toMatchObject({ queries: slots, embeddingInputs: slots });
+    });
+  })
+);
+
+test('transient retry charges only the query prefix of a mixed batch', async () => {
+  let hits = 0;
+  const endpoint = await fixture(async (req, res) => {
+    let payload = '';
+    for await (const chunk of req) payload += chunk;
+    hits++;
+    if (hits === 1) return res.writeHead(503).end('{}');
+    res.end(
+      JSON.stringify({
+        data: JSON.parse(payload).input.map((_: string, index: number) => ({
+          index,
+          embedding: [1, 0],
+        })),
+      })
+    );
+  });
+  const url = await fixture(
+    (_req, res) => res.end('<article>' + 'needle '.repeat(22) + '</article>'),
+    true
+  );
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, MAX_QUERIES: '2' });
+  await authorizeEndpoints();
+  await withCall(async () => {
+    const response = body(await handleReadFromPage({ url, query: 'needle' }, logger));
+    expect(response.queries[0].results[0].score).toBe(1);
+    expect(hits).toBe(2);
+    expect(scope().budget.used).toMatchObject({ queries: 2, embeddingInputs: 4 });
+  });
+});

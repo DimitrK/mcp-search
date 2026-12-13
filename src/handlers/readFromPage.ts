@@ -160,7 +160,7 @@ async function rankTransient(
     batchSize: env.EMBEDDING_BATCH_SIZE,
   });
   try {
-    const vectors = await provider.embed([...queries, ...chunks.map(c => c.text)]);
+    const vectors = await provider.embed([...queries, ...chunks.map(c => c.text)], queries.length);
     const dot = (a: number[], b: number[]) => a.reduce((sum, n, i) => sum + n * b[i], 0);
     return queries.map((query, i) => {
       const q = vectors[i];

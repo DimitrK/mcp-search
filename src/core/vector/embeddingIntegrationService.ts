@@ -138,7 +138,7 @@ export class EmbeddingIntegrationService {
           const document = await getDocument(url);
           requireIndex();
           if (!eligibleRecord(key, document?.content_hash)) return [];
-          const queryEmbeddings = await this.embeddingProvider.embed([queryText]);
+          const queryEmbeddings = await this.embeddingProvider.embed([queryText], 1);
           if (!eligibleRecord(key, document?.content_hash)) return [];
           queryEmbedding = queryEmbeddings[0];
 

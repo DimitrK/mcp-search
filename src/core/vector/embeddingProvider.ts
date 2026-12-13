@@ -5,9 +5,10 @@ export abstract class EmbeddingProvider {
   /**
    * Generate embeddings for an array of texts
    * @param texts Array of text strings to embed
+   * @param queryCount Leading query inputs already charged for the first attempt
    * @returns Promise resolving to array of embedding vectors (numbers[][])
    */
-  abstract embed(texts: string[]): Promise<number[][]>;
+  abstract embed(texts: string[], queryCount?: number): Promise<number[][]>;
 
   /**
    * Get the dimension of embeddings produced by this provider

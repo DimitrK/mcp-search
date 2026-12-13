@@ -74,7 +74,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   /**
    * Generate embeddings for an array of texts using batching
    */
-  async embed(texts: string[]): Promise<number[][]> {
+  async embed(texts: string[], queryCount = 0): Promise<number[][]> {
     if (texts.length === 0) {
       return [];
     }
@@ -85,7 +85,9 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
       const log = createChildLogger(generateCorrelationId());
       const results: number[][] = [];
       for (const batch of this.createBatches(texts)) {
-        const batchResult = await withTiming(log, 'embedding.batch', () => this.embedBatch(batch));
+        const batchResult = await withTiming(log, 'embedding.batch', () =>
+          this.embedBatch(batch, Math.min(batch.length, Math.max(0, queryCount - results.length)))
+        );
         // Retained vector arrays share the text reservation with other payloads.
         // Subsequent batches replace the two adjoining brackets with one comma.
         const bytes = Buffer.byteLength(JSON.stringify(batchResult)) - (results.length ? 1 : 0);
@@ -112,26 +114,35 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   /**
    * Process a single batch of texts
    */
-  private async embedBatch(texts: string[]): Promise<number[][]> {
+  private async embedBatch(texts: string[], queries: number): Promise<number[][]> {
     const requestBody: EmbeddingRequest = {
       model: this.modelName,
       input: texts,
     };
 
-    const response = await this.makeRequest(requestBody);
+    const response = await this.makeRequest(requestBody, queries);
     return this.processResponse(response, texts.length);
   }
 
   /**
    * Make HTTP request to embedding API with retry logic
    */
-  private async makeRequest(body: EmbeddingRequest, isRetry = false): Promise<EmbeddingResponse> {
+  private async makeRequest(
+    body: EmbeddingRequest,
+    queries: number,
+    isRetry = false
+  ): Promise<EmbeddingResponse> {
     try {
       // Preserve time for lexical fallback even if the embedding service stalls.
       const { end, page, budget } = scope();
       const reserve = page ? Math.min(500, Math.ceil(budget.limits.pageMs / 4)) : 0;
       const available = Math.floor(end - performance.now()) - reserve;
       if (available <= 0) throw new EmbeddingError('timeout');
+      if (isRetry) {
+        // A retry sends these queries again. Check both balances before either debit.
+        requireLimit(body.input.length <= budget.remaining('embeddingInputs'));
+        budget.charge('queries', queries);
+      }
       const response = await serviceRequest(
         embeddingUrl(this.serverUrl),
         {
@@ -146,7 +157,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
         const backoff = 500 + Math.random() * 1000;
         if (performance.now() + backoff >= end - reserve) throw new EmbeddingError('timeout');
         await delay(backoff);
-        return this.makeRequest(body, true);
+        return this.makeRequest(body, queries, true);
       }
       if (response.statusCode < 200 || response.statusCode >= 300)
         throw new EmbeddingError('HTTP ' + response.statusCode, 'http');

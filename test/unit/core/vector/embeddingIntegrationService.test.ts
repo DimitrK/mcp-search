@@ -255,7 +255,7 @@ describe('EmbeddingIntegrationService', () => {
       const results = await service!.searchSimilar(url, queryText, limit);
 
       // Assert
-      expect(mockEmbeddingProvider.embed).toHaveBeenCalledWith([queryText]);
+      expect(mockEmbeddingProvider.embed).toHaveBeenCalledWith([queryText], 1);
       expect(mockedSimilaritySearch).toHaveBeenCalledWith(url, queryEmbedding, limit, 3);
       expect(results).toEqual(mockResults);
     });
