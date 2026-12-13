@@ -10,7 +10,8 @@ import { scope, withCall } from '../../src/core/security/budget';
 import { authorizeEndpoints } from '../../src/core/security/policy';
 import * as addresses from '../../src/core/security/publicHttpUrl';
 import { replaceChunksForUrl, similaritySearch } from '../../src/core/vector/store/chunks';
-import { promisifyRun } from '../../src/core/vector/store/connection';
+import { promisifyAll, promisifyRun } from '../../src/core/vector/store/connection';
+import { unitVector } from '../../src/core/vector/validateVector';
 import { getDocument } from '../../src/core/vector/store/documents';
 import { ensureEmbeddingConfigOnConnection } from '../../src/core/vector/store/meta';
 import { closeGlobalPool, getPool } from '../../src/core/vector/store/pool';
@@ -412,9 +413,9 @@ test.each([
     expect(needle).toMatchObject({ query: 'needle', ...hybrid });
     expect(needle.warnings).toBeUndefined();
     expect(contested.warnings).toEqual(['embedding_unavailable']);
-    expect(posts).toEqual(sibling === 1
-      ? ['needle', 'needle', 'sibling']
-      : ['sibling', 'needle', 'needle']);
+    expect(posts).toEqual(
+      sibling === 1 ? ['needle', 'needle', 'sibling'] : ['sibling', 'needle', 'needle']
+    );
   }
 });
 
@@ -605,6 +606,37 @@ test.each(['google', 'tavily'])(
 );
 
 describe.each(routes)('%s unit cosine (#56)', route => {
+  test.each([
+    { doc: [5, 7], query: [5, 7], threshold: '1', score: 1 },
+    { doc: [4, 3], query: [1, 0], threshold: '0.8', score: 0.7999999928474427 },
+  ])('exact FLOAT roundtrip at threshold $threshold', async ({ doc, query, threshold, score }) => {
+    const { read, replies, url } = await fixture(route, { SIMILARITY_THRESHOLD: threshold }, doc);
+    replies.set('synonym', [query]);
+    const result = await read(['synonym']);
+    if (route !== 'transient') {
+      const actual = await (
+        await getPool()
+      ).withConnection(conn =>
+        promisifyAll(conn, 'SELECT embedding[1] AS x, embedding[2] AS y FROM chunks')
+      );
+      const rows = await similaritySearch(url, query, 1);
+      const [x, y] = unitVector(doc);
+      expect(actual).toEqual([{ x, y }]);
+      expect(rows[0].score).toBe(score);
+    }
+    expect(result.queries[0]).toMatchObject(
+      score === 1
+        ? { outcome: 'semantic_match', method: 'semantic', results: [{ score: 1 }] }
+        : miss
+    );
+    expect(result.warnings).toBeUndefined();
+  });
+  test('oblique roundtrip score before filtering', async () => {
+    const { read, replies } = await fixture(route, {}, [4, 3]);
+    replies.set('synonym', [[1, 0]]);
+    expect((await read(['synonym'])).queries[0].results[0].score).toBe(0.7999999928474427);
+  });
+
   test.each([
     { scale: 'FLOAT subnormal', vector: [8e-46, 7e-46, 7e-46, 7e-46] },
     { scale: 'roundoff', vector: [1, 1, 1, 1, 1] },

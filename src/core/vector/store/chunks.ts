@@ -155,7 +155,8 @@ async function writeChunkBatches(
         const embedding =
           !ordered && chunk.embedding.every(n => n === 0)
             ? 'NULL'
-            : `[${unitVector(chunk.embedding, embeddingDim).join(', ')}]::FLOAT[${embeddingDim}]`;
+            : // Direct DECIMAL -> FLOAT conversion can move a unit component by one ULP.
+              `[${unitVector(chunk.embedding, embeddingDim).join(', ')}]::DOUBLE[${embeddingDim}]::FLOAT[${embeddingDim}]`;
         return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, ${embedding}${timestamp})`;
       })
       .join(', ');

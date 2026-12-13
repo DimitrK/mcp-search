@@ -1725,7 +1725,9 @@ test.each([
 ])('completed provider payloads remain charged for later batches ($one, $two)', async sizes => {
   const endpoint = await fixture((req, res) => {
     const query = new URL(req.url!, 'http://localhost').searchParams.get('q');
-    res.end(JSON.stringify({ items: [], message: 'x'.repeat(query === 'one' ? sizes.one : sizes.two) }));
+    res.end(
+      JSON.stringify({ items: [], message: 'x'.repeat(query === 'one' ? sizes.one : sizes.two) })
+    );
   });
   configure({
     ALLOW_SEARCH_DISCLOSURE: 'true',
@@ -1734,7 +1736,10 @@ test.each([
     CONCURRENCY: '1',
   });
   await authorizeEndpoints();
-  for (const query of [['one', 'two'], ['two', 'one']] as const) {
+  for (const query of [
+    ['one', 'two'],
+    ['two', 'one'],
+  ] as const) {
     await withCall(async () => {
       const result = body(await handleWebSearch({ query, enableSimilaritySearch: false }, logger));
       expect(result.error?.code).toBe(sizes.bytes ? undefined : 'all_queries_failed');
