@@ -7,7 +7,7 @@ import { fetchUrl } from '../../../src/core/content/httpContentFetcher';
 import { SimilaritySearchManager } from '../../../src/core/similarity/similaritySearchManager';
 import { EmbeddingServiceError } from '../../../src/core/similarity/types';
 import { EmbeddingError, TimeoutError } from '../../../src/mcp/errors';
-import { extractContent } from '../../../src/core/content/htmlContentExtractor';
+import { extractWithReadability } from '../../../src/core/content/extractors/readabilityExtractor';
 import { getAllChunksByUrl } from '../../../src/core/vector/store/chunks';
 import { upsertDocument, type DocumentRow } from '../../../src/core/vector/store/documents';
 import type { StoreWithEmbeddingsOptions } from '../../../src/core/vector/embeddingIntegrationService';
@@ -25,8 +25,8 @@ jest.mock('../../../src/core/content/httpContentFetcher', () => ({
   }),
 }));
 
-jest.mock('../../../src/core/content/htmlContentExtractor', () => ({
-  extractContent: jest.fn().mockResolvedValue({
+jest.mock('../../../src/core/content/extractors/readabilityExtractor', () => ({
+  extractWithReadability: jest.fn().mockResolvedValue({
     title: 'Test Page',
     textContent: 'Test content for embedding',
     markdownContent: '# Test\n\nContent',
@@ -117,7 +117,7 @@ describe('Read From Page Handler', () => {
   });
 
   test('8 browser rendered document supplies runtime JSON-LD, title and lang', async () => {
-    const mocked = extractContent as jest.MockedFunction<typeof extractContent>;
+    const mocked = extractWithReadability as jest.MockedFunction<typeof extractWithReadability>;
     mocked.mockResolvedValueOnce({
       title: 'Extractor title',
       textContent: 'long rendered content',
@@ -487,7 +487,7 @@ describe('Read From Page Handler', () => {
   });
 
   test('Raw fallback keeps its note and metadata.truncated null', async () => {
-    jest.mocked(extractContent).mockResolvedValueOnce({
+    jest.mocked(extractWithReadability).mockResolvedValueOnce({
       title: 'Raw title',
       textContent: 'Raw text content',
       markdownContent: 'Raw text content',

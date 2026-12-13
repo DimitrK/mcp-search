@@ -6,6 +6,7 @@ const GLOBAL_KEY = '__MPC_SEARCH__DUCKDB_POOL__';
 type PoolEntry = {
   deployment: ReturnType<typeof getEnvironment>;
   ready: Promise<DuckDbPool>;
+  pool?: DuckDbPool;
 };
 const pools = globalThis as typeof globalThis & { [GLOBAL_KEY]?: PoolEntry };
 
@@ -272,10 +273,11 @@ export async function getPool(opts?: { correlationId?: string }): Promise<DuckDb
     }
     return pool;
   })();
-  const entry = { deployment, ready };
+  const entry: PoolEntry = { deployment, ready };
   pools[GLOBAL_KEY] = entry;
   try {
-    return await ready;
+    entry.pool = await ready;
+    return entry.pool;
   } catch (error) {
     if (pools[GLOBAL_KEY] === entry) delete pools[GLOBAL_KEY];
     throw error;
@@ -285,6 +287,8 @@ export async function getPool(opts?: { correlationId?: string }): Promise<DuckDb
 export async function closeGlobalPool(): Promise<void> {
   const entry = pools[GLOBAL_KEY];
   if (!entry) return;
-  await (await entry.ready).close();
+  // A ready pool must stop granting leases synchronously on shutdown.
+  const pool = entry.pool ?? (await entry.ready);
+  await pool.close();
   if (pools[GLOBAL_KEY] === entry) delete pools[GLOBAL_KEY];
 }
