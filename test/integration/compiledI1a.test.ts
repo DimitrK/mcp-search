@@ -207,3 +207,54 @@ test.each(['run-fetch-once', 'run-extract-content'])(
     ).toEqual([]);
   }
 );
+
+test.each(['thread', 'process'])(
+  '%s worker smoke preserves a pre-existing smoke table',
+  async mode => {
+    const data = await mkdtemp(join(root, 'configured-'));
+    const temp = await mkdtemp(join(root, 'smoke-'));
+    const options = {
+      cwd: root,
+      env: {
+        ...process.env,
+        ...approved,
+        DATA_DIR: data,
+        TMPDIR: temp,
+        TEMP: temp,
+        JEST_WORKER_ID: '',
+        VECTOR_DB_MODE: mode,
+      },
+    };
+    const read = async (seed = false) => {
+      const { stdout } = await run(
+        process.execPath,
+        [
+          '-e',
+          `
+      import {dbAll, dbRun, closeDb} from './dist/core/vector/store/worker/db-client.js';
+      try {
+        if (${seed}) {
+          await dbRun('CREATE TABLE __smoke(n INTEGER)');
+          await dbRun('INSERT INTO __smoke VALUES (77)');
+        }
+        const exists = await dbAll("SELECT table_name FROM information_schema.tables WHERE table_name = '__smoke'");
+        console.log(JSON.stringify(exists.length ? await dbAll('SELECT n FROM __smoke') : []));
+      } finally { await closeDb(); }
+    `,
+        ],
+        options
+      );
+      return JSON.parse(stdout.trim().split('\n').at(-1)!);
+    };
+    expect(await read(true)).toEqual([{ n: 77 }]);
+    const { stdout } = await run(process.execPath, ['scripts/test-db-worker.mjs', mode], options);
+    expect(stdout).toContain('n: 42');
+    expect(await read()).toEqual([{ n: 77 }]);
+    expect(stdout).not.toContain('n: 77');
+    expect(
+      (await (await import('node:fs/promises')).readdir(temp)).filter(name =>
+        name.startsWith('mcp-search-')
+      )
+    ).toEqual([]);
+  }
+);
