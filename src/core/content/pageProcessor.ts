@@ -6,7 +6,7 @@ import { extractContent } from './htmlContentExtractor';
 import { renderSpa, convertRendered, getVisibleHtmlTextLength } from './extractors/spaExtractor';
 import { extractMetadata } from './metadata';
 import { semanticChunker } from './chunker';
-import { checkDeadline, requireLimit, scope, track } from '../security/budget';
+import { type PageToken, checkDeadline, requireLimit, scope, track } from '../security/budget';
 import { ControlError, BrowserFailureError } from '../errors';
 import { ExtractionError } from '../../mcp/errors';
 import type { ExtractionResult } from './types/extraction';
@@ -48,9 +48,12 @@ type Reply =
 // DOM parsers and synchronous regular expressions can't observe AbortSignal.
 // Use a disposable worker for large or structurally dense inputs. It has no
 // endpoint credentials, shared page state or browser authority.
-async function isolated(job: Job): Promise<Processed>;
-async function isolated(job: SpaJob): Promise<ExtractionResult>;
-async function isolated(job: Job | SpaJob): Promise<Processed | ExtractionResult> {
+async function isolated(job: Job, token?: PageToken): Promise<Processed>;
+async function isolated(job: SpaJob, token?: PageToken): Promise<ExtractionResult>;
+async function isolated(
+  job: Job | SpaJob,
+  token?: PageToken
+): Promise<Processed | ExtractionResult> {
   const { signal } = scope();
   const source = import.meta.url.endsWith('.ts');
   const path = source
@@ -77,7 +80,7 @@ async function isolated(job: Job | SpaJob): Promise<Processed | ExtractionResult
       worker.on('message', (message: Reply) => {
         if (signal.aborted) return;
         if (message.kind === 'render') {
-          track(renderSpa(job.html, { url: job.url }, message.visible))
+          track(renderSpa(job.html, { url: job.url }, message.visible, token))
             .then(
               result => worker.postMessage(result),
               error => {
@@ -122,14 +125,20 @@ if (parentPort && workerData?.type === 'process_page') {
   );
 }
 
-export async function prepareSpa(html: string, url: string) {
+export async function prepareSpa(html: string, url: string, token?: PageToken) {
   checkDeadline();
-  const extraction = await isolated({ html, url, spa: true });
+  const extraction = await isolated({ html, url, spa: true }, token);
   scope().budget.charge('textBytes', textBytes(extraction));
   return extraction;
 }
 
-export async function preparePage(html: string, url: string, find: boolean, maxTokens: number) {
+export async function preparePage(
+  html: string,
+  url: string,
+  find: boolean,
+  maxTokens: number,
+  token?: PageToken
+) {
   checkDeadline();
   const { budget } = scope();
   const job = {
@@ -153,7 +162,7 @@ export async function preparePage(html: string, url: string, find: boolean, maxT
       ? processPage(job, async () => {
           throw new BrowserFailureError();
         })
-      : isolated(job)
+      : isolated(job, token)
   ).catch(error => {
     // A worker that hits a cap cannot report exact partial work. Don't spend
     // the same allowance again on subsequent enrichment pages.

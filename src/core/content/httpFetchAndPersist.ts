@@ -21,7 +21,7 @@ export async function fetchAndPersistDocument(
   inputUrl: string,
   correlationId?: string
 ): Promise<PersistResult> {
-  return withPage(async () => {
+  return withPage(async token => {
     const url = normalizeUrl(inputUrl);
     const cid = correlationId ?? generateCorrelationId();
     const key = 'http:' + url;
@@ -34,7 +34,7 @@ export async function fetchAndPersistDocument(
         etag: existing?.etag,
         lastModified: existing?.last_modified,
       },
-      true
+      token
     );
 
     const nowIso = new Date().toISOString();

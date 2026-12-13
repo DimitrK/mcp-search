@@ -1,10 +1,23 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { BrowserContext, Page } from 'playwright';
+import { BlockedAddressError } from './publicHttpUrl';
+import { UrlInputError } from '../errors';
 import { Client } from 'undici';
 import type { LookupFunction } from 'node:net';
 import { Writable, Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
 import { ControlError, HttpStatusError } from '../errors';
-import { browserRequest, checkDeadline, requireLimit, scope, withRequest } from './budget';
+import {
+  browserRequest,
+  track,
+  withAcquisition,
+  type PageToken,
+  checkDeadline,
+  requireLimit,
+  scope,
+  withRequest,
+} from './budget';
 import {
   publicDestination,
   serviceDestination,
@@ -107,7 +120,18 @@ async function exchange({
   });
 }
 
-export async function publicRequest(url: URL, headers: Record<string, string>, browser = false) {
+export async function publicRequest(
+  url: URL,
+  headers: Record<string, string>,
+  page?: PageToken,
+  timeoutMs?: number
+) {
+  return withAcquisition('http', url.href, page, () =>
+    withRequest(() => followRedirects(url, headers, false), timeoutMs)
+  );
+}
+
+async function followRedirects(url: URL, headers: Record<string, string>, browser: boolean) {
   for (let hop = 0; ; hop++) {
     if (browser && hop > 0) browserRequest();
     const response = await exchange({
@@ -143,4 +167,112 @@ export function serviceRequest(
     const text = response.bytes.toString('utf8');
     return { ...response, body: { json: async (): Promise<unknown> => JSON.parse(text) } };
   }, timeoutMs);
+}
+// Playwright callbacks may run on its transport's async context. Capture the
+// invocation explicitly so a late callback can only see its own spent budget.
+export async function guardBrowserRoutes(context: BrowserContext, userAgent: string) {
+  const { budget } = scope();
+  let failure: unknown;
+  let redirect: URL | undefined;
+  context.on('page', page => {
+    // One untrusted tab per operation. The image decoder runs in a separate context.
+    if (context.pages().length > 1) {
+      failure = new ControlError('limit_exceeded');
+      void page.close().catch(() => {});
+    }
+  });
+  const check = () => {
+    checkDeadline();
+    if (failure) throw failure;
+  };
+  await context.routeWebSocket(
+    '**/*',
+    AsyncLocalStorage.bind(socket =>
+      track(
+        (async () => {
+          try {
+            browserRequest();
+            failure = new BlockedAddressError();
+          } catch (error) {
+            failure = error;
+          }
+          await socket.close().catch(() => {});
+        })()
+      )
+    )
+  );
+  const lanes = Array.from({ length: budget.limits.concurrency }, () => Promise.resolve());
+  let next = 0;
+  await context.route(
+    '**/*',
+    AsyncLocalStorage.bind(route =>
+      track(
+        (async () => {
+          try {
+            check();
+            browserRequest();
+            const request = route.request();
+            if (request.method() !== 'GET') return await route.abort();
+            const lane = next++ % lanes.length;
+            const task = lanes[lane].then(async () => {
+              check();
+              const response = await followRedirects(
+                new URL(request.url()),
+                {
+                  'user-agent': request.headers()['user-agent'] ?? userAgent,
+                  accept: request.headers().accept ?? '*/*',
+                  'accept-encoding': 'gzip, br, deflate',
+                },
+                true
+              );
+              check();
+              if (request.isNavigationRequest() && request.url() !== response.url.href) {
+                // Never install redirected content under the starting origin. Chromium
+                // may bypass routing on a native redirect, so initiate a new navigation.
+                if (request.frame().parentFrame() === null) redirect = response.url;
+                return route.abort();
+              }
+              const headers: Record<string, string> = {};
+              for (const key of [
+                'content-type',
+                'content-security-policy',
+                'access-control-allow-origin',
+                'x-content-type-options',
+                'cross-origin-resource-policy',
+              ]) {
+                const value = response.headers[key];
+                if (typeof value === 'string') headers[key] = value;
+              }
+              await route.fulfill({ status: response.statusCode, headers, body: response.bytes });
+            });
+            lanes[lane] = task.catch(() => {});
+            await task;
+          } catch (error) {
+            if (
+              error instanceof ControlError ||
+              error instanceof BlockedAddressError ||
+              error instanceof UrlInputError
+            )
+              failure = error;
+            await route.abort().catch(() => {});
+          }
+        })()
+      )
+    )
+  );
+  return Object.assign(check, {
+    async navigate(page: Page, url: string, timeout: number) {
+      const go = (target: string) => page.goto(target, { waitUntil: 'domcontentloaded', timeout });
+      redirect = undefined;
+      try {
+        return await go(url);
+      } catch (error) {
+        check();
+        const target = redirect as URL | undefined;
+        if (!target) throw error;
+        if (!target.hash) target.hash = new URL(url).hash;
+        return go(target.href);
+      }
+    },
+  });
 }

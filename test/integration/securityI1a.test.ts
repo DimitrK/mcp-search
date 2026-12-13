@@ -1313,3 +1313,34 @@ test('raw worker IPC has only a bounded code for failing SQL', async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('a boolean cannot join two HTTP acquisitions to one page', async () => {
+  const hits: string[] = [];
+  const base = await fixture((req, res) => {
+    hits.push(req.url!);
+    res.end('ok');
+  }, true);
+  const acquire = (path: string) => fetchUrl(base + path, {}, true as never);
+  await withCall(
+    () =>
+      withPage(async () => {
+        await Promise.allSettled([acquire('/first'), acquire('/second')]);
+        expect(hits.length).toBeLessThanOrEqual(1);
+      }),
+    undefined,
+    { pages: 1 }
+  );
+});
+
+test('a valid page token cannot be replayed for another acquisition', async () => {
+  const hits: string[] = [];
+  const base = await fixture((req, res) => {
+    hits.push(req.url!);
+    res.end('ok');
+  }, true);
+  await withPage(async token => {
+    await fetchUrl(base + '/one', {}, token);
+    await expect(fetchUrl(base + '/one', {}, token)).rejects.toThrow('limit_exceeded');
+  });
+  expect(hits).toEqual(['/one']);
+});

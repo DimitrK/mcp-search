@@ -205,16 +205,45 @@ export async function withCall<T>(
   const budget = new Budget(reductions);
   return timed(budget, budget.limits.callMs, work, signal);
 }
-export function withPage<T>(work: () => Promise<T>, join = false) {
+export type PageToken = symbol;
+const units = new WeakMap<
+  NonNullable<Scope['page']>,
+  {
+    token: PageToken;
+    url?: string;
+    http?: boolean;
+    render?: boolean;
+  }
+>();
+
+export function withPage<T>(work: (token: PageToken) => Promise<T>) {
   return withCall(async () => {
-    const { budget, signal, page } = scope();
-    if (page && join) return work();
+    const { budget, signal } = scope();
     budget.charge('pages');
+    const page = { requests: 0 };
+    const token = Symbol();
+    units.set(page, { token });
     return budget.slot(
-      () => timed(budget, budget.limits.pageMs, work, signal, { requests: 0 }),
+      () => timed(budget, budget.limits.pageMs, () => work(token), signal, page),
       true
     );
   });
+}
+// A page permits one acquisition and one browser fallback at the same URL.
+// Consume the stage synchronously so concurrent attempts cannot replay it.
+export function withAcquisition<T>(
+  stage: 'http' | 'render',
+  url: string,
+  token: PageToken | undefined,
+  work: () => Promise<T>
+) {
+  if (token === undefined) return withPage(work);
+  const { page } = scope();
+  const unit = page && units.get(page);
+  requireLimit(!!unit && unit.token === token && !unit[stage] && (!unit.url || unit.url === url));
+  unit.url = url;
+  unit[stage] = true;
+  return work();
 }
 export function withRequest<T>(work: () => Promise<T>, timeoutMs?: number) {
   const { budget, signal, page } = scope();

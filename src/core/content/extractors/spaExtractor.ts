@@ -1,5 +1,11 @@
 import type { Page as SpaPage } from 'playwright';
-import { withPage, scope, requireLimit } from '../../security/budget';
+import {
+  type PageToken,
+  withAcquisition,
+  withPage,
+  scope,
+  requireLimit,
+} from '../../security/budget';
 import { withBrowser } from '../../security/capabilities';
 import { ControlError } from '../../errors';
 import { assertPublicHttpUrl } from '../../security/publicHttpUrl';
@@ -365,9 +371,9 @@ export async function extractWithSpa(
   html: string,
   options: ExtractorOptions
 ): Promise<ExtractionResult> {
-  return withPage(async () => {
+  return withPage(async token => {
     const { prepareSpa } = await import('../pageProcessor');
-    return prepareSpa(html, options.url);
+    return prepareSpa(html, options.url, token);
   });
 }
 
@@ -394,11 +400,12 @@ export function convertRendered(
 export async function renderSpa(
   html: string,
   options: ExtractorOptions,
-  visibleTextLength: number
+  visibleTextLength: number,
+  token?: PageToken
 ) {
   const logger = createChildLogger(options.correlationId || 'unknown');
 
-  return withPage(async () => {
+  return withAcquisition('render', new URL(options.url).href, token, async () => {
     assertPublicHttpUrl(options.url);
     try {
       return await withBrowser(async browser => {
@@ -571,5 +578,5 @@ export async function renderSpa(
         throw error;
       throw new BrowserFailureError();
     }
-  }, true);
+  });
 }

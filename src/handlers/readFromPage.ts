@@ -1,5 +1,5 @@
 import { textBytes } from '../core/content/textBytes';
-import { withPage, scope, checkDeadline } from '../core/security/budget';
+import { type PageToken, withPage, scope, checkDeadline } from '../core/security/budget';
 import { flows, admitRecord, eligibleRecord, hasDecision } from '../core/security/policy';
 import { createEmbeddingProvider } from '../core/vector/embeddingProvider';
 import { assertPublicHttpUrl } from '../core/security/publicHttpUrl';
@@ -95,7 +95,7 @@ export async function handleReadFromPage(
   context?: HandlerContext
 ): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
   const input = ReadFromPageInput.parse(args);
-  return withPage(async () => {
+  return withPage(async token => {
     const { budget } = scope();
     budget.queries(input.query);
     let url: string;
@@ -125,7 +125,7 @@ export async function handleReadFromPage(
     const release = flows().retain ? await acquirePageRead(url, log) : undefined;
     try {
       checkDeadline();
-      return await retrieve(input, url, log, correlationId, context);
+      return await retrieve(input, url, log, correlationId, token, context);
     } finally {
       release?.();
     }
@@ -184,6 +184,7 @@ async function retrieve(
   url: string,
   log: pino.Logger,
   correlationId: string,
+  token: PageToken,
   context?: HandlerContext
 ) {
   const env = getEnvironment();
@@ -216,7 +217,7 @@ async function retrieve(
       : null;
   const existing = eligibleRecord(key, stored?.content_hash) ? stored : null;
   await context?.sendProgress(10, 100, 'page_fetch');
-  const response = await fetchUrl(url, existing?.etag ? { etag: existing.etag } : {}, true);
+  const response = await fetchUrl(url, existing?.etag ? { etag: existing.etag } : {}, token);
   checkDeadline();
   let document: DocumentRow;
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
@@ -242,7 +243,8 @@ async function retrieve(
         response.bodyText,
         url,
         !!input.find,
-        env.EMBEDDING_TOKENS_SIZE
+        env.EMBEDDING_TOKENS_SIZE,
+        token
       );
       if (extraction.extractionMethod === 'raw') {
         warnings.push('raw_fallback');
