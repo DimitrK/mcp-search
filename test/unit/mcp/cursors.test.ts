@@ -103,3 +103,28 @@ test('global handle quota', () =>
     for (let i = 0; i < 1024; i++) expect(issue(state, pos, String(i % 8))).toBeDefined();
     expect(issue(state, pos, 'new')).toBeUndefined();
   }));
+test('retention permission is necessary at issuance', async () => {
+  process.env.ALLOW_RETENTION = 'false';
+  clearEnvironmentCache();
+  try {
+    await withCall(async () => expect(issue(state, pos, 'A')).toBeUndefined());
+  } finally {
+    process.env.ALLOW_RETENTION = 'true';
+  }
+});
+test('per-scope byte quota is independent of handle count', () =>
+  withCall(async () => {
+    const large = structuredClone(state);
+    large.payload.queries[0].results[0].text = 'x'.repeat(9 * 1024 * 1024);
+    expect(issue(large, pos, 'A')).toBeDefined();
+    expect(issue(large, pos, 'A')).toBeUndefined();
+    expect(issue(large, pos, 'B')).toBeDefined();
+  }));
+test('global byte quota across scopes', () =>
+  withCall(async () => {
+    const large = structuredClone(state);
+    large.payload.queries[0].results[0].text = 'x'.repeat(11 * 1024 * 1024);
+    expect(issue(large, pos, 'A')).toBeDefined();
+    expect(issue(large, pos, 'B')).toBeDefined();
+    expect(issue(large, pos, 'C')).toBeUndefined();
+  }));

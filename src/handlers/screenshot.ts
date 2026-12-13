@@ -1,16 +1,11 @@
 import { withBrowser, capabilityState } from '../core/security/capabilities';
-import { withPage, scope, requireLimit } from '../core/security/budget';
+import { withPage, scope } from '../core/security/budget';
 import { ControlError } from '../core/errors';
 import { TimeoutError } from '../mcp/errors';
 import type pino from 'pino';
 import type { Page } from 'playwright';
 import { ScreenshotInput } from '../mcp/schemas';
-import {
-  BrowserFailureError,
-  toolErrorResult,
-  UrlInputError,
-  type ToolResult,
-} from '../core/errors';
+import { BrowserFailureError, UrlInputError } from '../core/errors';
 import {
   guardBrowserContext,
   browserContextOptions,
@@ -34,13 +29,8 @@ interface ScreenshotMetadata {
   warnings: string[];
 }
 
-interface ScreenshotSuccess {
-  [key: string]: unknown;
-  content: [
-    { type: 'text'; text: string },
-    { type: 'image'; mimeType: 'image/jpeg'; data: string },
-  ];
-}
+import { runTool, publish, failure } from '../mcp/results/publish';
+import { eligible, record } from '../mcp/results/envelope';
 
 async function settle(page: Page): Promise<void> {
   const started = Date.now();
@@ -132,95 +122,107 @@ async function captureClip(
   }
 }
 
-export async function handleScreenshot(
-  args: unknown,
-  logger: pino.Logger
-): Promise<ScreenshotSuccess | ToolResult> {
+export async function handleScreenshot(args: unknown, logger: pino.Logger) {
   const input = ScreenshotInput.parse(args);
-  if (!capabilityState().capabilities.screenshots)
-    return toolErrorResult(undefined, { code: 'capability_unavailable' });
-  try {
-    const requestedUrl = assertPublicHttpUrl(input.url);
-    return await withPage(() =>
-      withBrowser(async (browser): Promise<ScreenshotSuccess> => {
-        const viewport =
-          input.capture === 'viewport'
-            ? fitDimensions(input.width, input.height)
-            : { width: input.width, height: 800 };
-        const context = await browser.newContext(browserContextOptions(viewport, true));
-        await installBrowserInitScript(context);
-        const check = await guardBrowserContext(context);
-        const page = await context.newPage();
-        try {
-          await check.navigate(page, requestedUrl, 12000);
-        } finally {
+  return runTool(async () => {
+    const source = record('s1');
+    if (!eligible(source)) return failure(null, { code: 'disclosure_denied' });
+    if (!capabilityState().capabilities.screenshots)
+      return failure(undefined, { code: 'capability_unavailable' });
+    try {
+      const requestedUrl = assertPublicHttpUrl(input.url);
+      return await withPage(() =>
+        withBrowser(async browser => {
+          const viewport =
+            input.capture === 'viewport'
+              ? fitDimensions(input.width, input.height)
+              : { width: input.width, height: 800 };
+          const context = await browser.newContext(browserContextOptions(viewport, true));
+          await installBrowserInitScript(context);
+          const check = await guardBrowserContext(context);
+          const page = await context.newPage();
+          try {
+            await check.navigate(page, requestedUrl, 12000);
+          } finally {
+            check();
+          }
+          await settle(page);
           check();
-        }
-        await settle(page);
-        check();
-        const warnings = input.dismissOverlays ? await dismissConsentOverlay(page) : [];
-        let captured = await frame(page, input.capture, input.quality);
-        // Keep image processing independent of the captured document's CSP and scripts.
-        const decoderPage = await browser.newPage();
-        let encoded = await processScreenshot(
-          decoderPage,
-          captured.image,
-          captured.width,
-          captured.height,
-          input.quality
-        );
-        if (encoded.luminanceStddev < 3) {
-          await page.waitForTimeout(1000);
-          captured = await frame(page, input.capture, input.quality);
-          encoded = await processScreenshot(
+          const warnings = input.dismissOverlays ? await dismissConsentOverlay(page) : [];
+          let captured = await frame(page, input.capture, input.quality);
+          // Keep image processing independent of the captured document's CSP and scripts.
+          const decoderPage = await browser.newPage();
+          let encoded = await processScreenshot(
             decoderPage,
             captured.image,
             captured.width,
             captured.height,
             input.quality
           );
-          if (encoded.luminanceStddev < 3) warnings.push('possibly_blank');
-        }
-        check();
-        const downscaled =
-          encoded.downscaled ||
-          ('downscaled' in captured && captured.downscaled === true) ||
-          (input.capture === 'viewport' &&
-            (viewport.width < input.width || viewport.height < input.height));
-        if (downscaled) warnings.push('downscaled');
-        scope().budget.image(encoded.width * encoded.height, encoded.bytes);
-        const finalUrl = assertPublicHttpUrl(page.url());
-        const metadata: ScreenshotMetadata = {
-          url: finalUrl,
-          ...(finalUrl !== requestedUrl && { requestedUrl }),
-          capture: input.capture,
-          width: encoded.width,
-          height: encoded.height,
-          bytes: encoded.bytes,
-          truncated: captured.truncated,
-          ...(downscaled && { downscaled: true }),
-          warnings,
-        };
-        const text = JSON.stringify(metadata);
-        requireLimit(Buffer.byteLength(text) <= 24 * 1024);
-        return {
-          content: [
-            { type: 'text', text },
-            { type: 'image', mimeType: 'image/jpeg', data: encoded.data },
-          ],
-        };
-      })
-    );
-  } catch (cause) {
-    logger.warn({ reason: 'screenshot_failed' });
-    if (cause instanceof TimeoutError || (cause instanceof Error && cause.name === 'TimeoutError'))
-      return toolErrorResult(cause, { code: 'timeout' });
-    return toolErrorResult(
-      cause instanceof ControlError ||
-        cause instanceof UrlInputError ||
-        cause instanceof BlockedAddressError
-        ? cause
-        : new BrowserFailureError()
-    );
-  }
+          if (encoded.luminanceStddev < 3) {
+            await page.waitForTimeout(1000);
+            captured = await frame(page, input.capture, input.quality);
+            encoded = await processScreenshot(
+              decoderPage,
+              captured.image,
+              captured.width,
+              captured.height,
+              input.quality
+            );
+            if (encoded.luminanceStddev < 3) warnings.push('possibly_blank');
+          }
+          check();
+          const downscaled =
+            encoded.downscaled ||
+            ('downscaled' in captured && captured.downscaled === true) ||
+            (input.capture === 'viewport' &&
+              (viewport.width < input.width || viewport.height < input.height));
+          if (downscaled) warnings.push('downscaled');
+          scope().budget.image(encoded.width * encoded.height, encoded.bytes);
+          const finalUrl = assertPublicHttpUrl(page.url());
+          const metadata: ScreenshotMetadata = {
+            url: finalUrl,
+            ...(finalUrl !== requestedUrl && { requestedUrl }),
+            capture: input.capture,
+            width: encoded.width,
+            height: encoded.height,
+            bytes: encoded.bytes,
+            truncated: captured.truncated,
+            ...(downscaled && { downscaled: true }),
+            warnings,
+          };
+          return publish(
+            {
+              sources: [source],
+              truncated: metadata.truncated,
+              payload: {
+                ...metadata,
+                sourceId: source.sourceId,
+                warnings: metadata.warnings as (
+                  | 'consent_overlay_hidden'
+                  | 'downscaled'
+                  | 'possibly_blank'
+                )[],
+              },
+            },
+            encoded.data
+          );
+        })
+      );
+    } catch (cause) {
+      logger.warn({ reason: 'screenshot_failed' });
+      if (
+        cause instanceof TimeoutError ||
+        (cause instanceof Error && cause.name === 'TimeoutError')
+      )
+        return failure(cause, { code: 'timeout' });
+      return failure(
+        cause instanceof ControlError ||
+          cause instanceof UrlInputError ||
+          cause instanceof BlockedAddressError
+          ? cause
+          : new BrowserFailureError()
+      );
+    }
+  });
 }

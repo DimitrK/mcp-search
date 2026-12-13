@@ -1,6 +1,6 @@
 import { checkDeadline } from '../security/budget';
 import type { PageText } from './pageTextCache';
-import type { FindInputType, FindPageOutputType } from '../../mcp/schemas';
+import type { FindInputType } from '../../mcp/schemas';
 
 function wordAt(text: string, offset: number): boolean {
   const point = text.codePointAt(offset);
@@ -49,20 +49,8 @@ export function findOnPage({ text, headings }: PageText, options: FindInputType)
   const ranges: { start: number; end: number }[] = [];
   let totalMatches = 0;
   let previousEnd = 0;
-  let end = 0;
-  let length = 0;
-  let checkpoint = 0;
-  for (const char of text) {
-    if ((checkpoint++ & 4095) === 0) checkDeadline();
-    const current = key(char);
-    end += char.length;
-    while (length && current !== pattern[length]) length = prefixes[length - 1];
-    if (current === pattern[length]) length++;
-    if (length !== pattern.length) continue;
-    length = prefixes[length - 1];
-
-    const start = end - options.pattern.length;
-    if (options.wholeWord && (wordBefore(text, start) || wordAt(text, end))) continue;
+  const match = (start: number, end: number) => {
+    if (options.wholeWord && (wordBefore(text, start) || wordAt(text, end))) return;
     if (start >= previousEnd) {
       totalMatches++;
       if (totalMatches <= options.maxResults) ranges.push({ start, end });
@@ -70,12 +58,40 @@ export function findOnPage({ text, headings }: PageText, options: FindInputType)
       ranges[totalMatches - 1].end = end;
     }
     previousEnd = end;
+  };
+
+  // For short ASCII literals in small pages native search avoids a JS
+  // callback per code point. A case expansion would shift the UTF-16 offsets,
+  // so retain KMP whenever folding changes length, or for non-ASCII literals.
+  const short = text.length <= 4096 && /^[\x00-\x7F]{1,32}$/.test(options.pattern);
+  const folded = short && !options.caseSensitive ? text.toLowerCase() : text;
+  if (short && folded.length === text.length) {
+    checkDeadline();
+    const needle = pattern.join('');
+    for (let i = folded.indexOf(needle); i !== -1; i = folded.indexOf(needle, i + 1))
+      match(i, i + needle.length);
+  } else {
+    let end = 0;
+    let length = 0;
+    let checkpoint = 0;
+    for (const char of text) {
+      if ((checkpoint++ & 4095) === 0) checkDeadline();
+      const current = key(char);
+      end += char.length;
+      while (length && current !== pattern[length]) length = prefixes[length - 1];
+      if (current === pattern[length]) length++;
+      if (length !== pattern.length) continue;
+      length = prefixes[length - 1];
+
+      const start = end - options.pattern.length;
+      match(start, end);
+    }
   }
 
   // Heading levels can skip numbers, so stack depth is not the heading level.
   let nextHeading = 0;
   const ancestors: PageText['headings'] = [];
-  const matches: FindPageOutputType['matches'] = ranges.map(({ start, end }) => {
+  const matches = ranges.map(({ start, end }) => {
     while (nextHeading < headings.length && headings[nextHeading].position <= start) {
       const heading = headings[nextHeading++];
       while (ancestors.length && ancestors[ancestors.length - 1].level >= heading.level) {

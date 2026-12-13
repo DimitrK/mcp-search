@@ -1,0 +1,175 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { once } from 'node:events';
+import { gzipSync } from 'node:zlib';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { mcpServer } from '../../src/mcp/mcpServer';
+import { clearEnvironmentCache } from '../../src/config/environment';
+import { withCall, scope } from '../../src/core/security/budget';
+import { invalidateContinuations } from '../../src/core/security/continuations';
+import * as addresses from '../../src/core/security/publicHttpUrl';
+import { handleReadFromPage } from '../../src/handlers/readFromPage';
+import { createChildLogger } from '../../src/utils/logger';
+import { authorizeEndpoints } from '../../src/core/security/policy';
+
+const original = process.env;
+const client = new Client({ name: 'continuation', version: '1' });
+let url: string, server: Server, hits: number;
+const log = createChildLogger('test');
+const compressed = gzipSync(
+  '<article><p>' + 'A long document 📚 με κείμενο. '.repeat(450) + 'finalNeedle</p></article>'
+);
+beforeAll(async () => {
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await mcpServer.connect(a);
+  await client.connect(b);
+  server = createServer((req, res) => {
+    hits++;
+    if (req.url === '/gone') return res.writeHead(404).end();
+    res.writeHead(200, { 'content-type': 'text/html', 'content-encoding': 'gzip' }).end(compressed);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const check = addresses.assertPublicHttpUrl;
+  jest
+    .spyOn(addresses, 'assertPublicHttpUrl')
+    .mockImplementation(value => (new URL(value).origin === url ? value : check(value)));
+});
+afterAll(async () => {
+  await client.close();
+  server.closeAllConnections();
+  server.close();
+  jest.restoreAllMocks();
+  process.env = original;
+  clearEnvironmentCache();
+});
+beforeEach(() => {
+  hits = 0;
+  process.env = {
+    ...original,
+    DEPLOYMENT_CLASSIFICATION: 'public',
+    INPUT_CLASSIFICATION: 'public',
+    DOCUMENT_CLASSIFICATION: 'public',
+    ALLOW_RETENTION: 'true',
+    ALLOW_EMBEDDING_DISCLOSURE: 'false',
+  };
+  clearEnvironmentCache();
+});
+async function call(args: Record<string, unknown>) {
+  const result = await client.callTool({ name: 'web.readFromPage', arguments: args });
+  const data = JSON.parse((result.content as { text: string }[])[0].text);
+  expect(data).toEqual(result.structuredContent);
+  expect(data.security.origin).toBe('untrusted_web');
+  expect(data.notice).toContain('Untrusted');
+  expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8000);
+  return data;
+}
+test('compressed below both transport ceilings continues from a cursor alone', async () => {
+  let page = await call({ url });
+  expect(page.delivery).toMatchObject({
+    outcome: 'truncated',
+    conditions: ['more_available'],
+    recovery: 'continue',
+    cursor: expect.any(String),
+  });
+  let text = '',
+    pages = 0;
+  for (;;) {
+    const chunks = page.payload.queries[0].results;
+    expect(chunks.length).toBeGreaterThan(0);
+    for (const chunk of chunks) {
+      expect(chunk.sourceId).toBe(page.payload.sourceId);
+      expect(chunk.text).not.toMatch(/[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/);
+      text += chunk.text;
+    }
+    if (!page.delivery.cursor) break;
+    expect(++pages).toBeLessThan(30);
+    page = await call({ cursor: page.delivery.cursor });
+  }
+  expect(text).toContain('finalNeedle');
+  expect(page.delivery.outcome).toBe('complete');
+  expect(hits).toBe(1);
+});
+test('tampering does not trigger a fallback fetch', async () => {
+  const { cursor } = (await call({ url })).delivery;
+  const bad = (cursor[0] === 'x' ? 'y' : 'x') + cursor.slice(1);
+  expect((await call({ cursor: bad })).error.code).toBe('invalid_cursor');
+  expect(hits).toBe(1);
+});
+test('cursor plus a new URL is rejected before fetching', async () => {
+  const { cursor } = (await call({ url })).delivery;
+  expect((await call({ cursor, url: url + '/other' })).error.code).toBe('invalid_cursor');
+  expect(hits).toBe(1);
+});
+test('revoked cursor retrieves nothing', async () => {
+  const { cursor } = (await call({ url })).delivery;
+  invalidateContinuations(url);
+  expect(await call({ cursor })).toMatchObject({
+    payload: null,
+    error: { code: 'cursor_revoked', recovery: 'none' },
+  });
+  expect(hits).toBe(1);
+});
+test('policy forbidding retention reports continuation unavailable', async () => {
+  process.env.ALLOW_RETENTION = 'false';
+  const { delivery } = await call({ url });
+  expect(delivery).toMatchObject({ outcome: 'truncated', reason: 'continuation_unavailable' });
+  expect(delivery.cursor).toBeUndefined();
+  expect(delivery.conditions ?? []).not.toContain('more_available');
+});
+test('ranked replay preserves query and charges page and output again', async () => {
+  const result = await handleReadFromPage({ url, query: 'document' }, log);
+  const cursor = result.structuredContent.delivery.cursor;
+  expect(cursor).toBeDefined();
+  await withCall(async () => {
+    const b = scope().budget;
+    const first = await handleReadFromPage({ cursor }, log);
+    const used = { ...b.used };
+    expect(first.structuredContent.payload).toMatchObject({ queries: [{ query: 'document' }] });
+    expect(used.pages).toBe(1);
+    expect(used.resultBytes).toBeGreaterThan(0);
+    expect(used.evidenceTokens).toBeGreaterThan(0);
+    expect(used.envelopeBytes).toBeGreaterThan(0);
+    const next = await handleReadFromPage({ cursor }, log);
+    expect(next.structuredContent).toEqual(first.structuredContent);
+    for (const k of ['pages', 'resultBytes', 'envelopeBytes', 'evidenceTokens'] as const)
+      expect(b.used[k]).toBe(2 * used[k]);
+  });
+  expect(hits).toBe(1);
+});
+test('confidential source withheld before lexical fallback', async () => {
+  process.env.DOCUMENT_CLASSIFICATION = 'confidential';
+  const data = await call({ url, query: 'document' });
+  expect(data.delivery.conditions).toEqual(['withheld']);
+  expect(data.payload).toBeNull();
+  expect(hits).toBe(0);
+});
+test('HTTP failure is source_unavailable', async () => {
+  expect((await call({ url: url + '/gone' })).delivery.conditions).toEqual(['source_unavailable']);
+});
+test('only an eligible miss is no_relevant_content', async () => {
+  const data = await call({ url, query: 'notInThisFixture' });
+  expect(data.retrieval).toMatchObject({
+    method: 'lexical',
+    lexicalCoverage: 'complete',
+    semanticCoverage: 'not_run',
+  });
+  expect(data.delivery.conditions).toEqual(['no_relevant_content']);
+});
+test('partial semantic coverage coexists with full lexical retrieval', async () => {
+  process.env.ALLOW_EMBEDDING_DISCLOSURE = 'true';
+  process.env.EMBEDDING_SERVER_URL = 'http://127.0.0.1:23321';
+  process.env.MAX_EMBEDDING_INPUTS = '1';
+  await authorizeEndpoints();
+  const data = await call({ url, query: 'finalNeedle' });
+  expect(data.delivery.conditions).toContain('semantic_coverage_partial');
+  expect(data.retrieval).toMatchObject({
+    method: 'lexical',
+    lexicalCoverage: 'complete',
+    semanticCoverage: 'partial',
+    embeddedChunks: 0,
+  });
+  expect(data.retrieval.totalChunks).toBeGreaterThan(1);
+  expect(data.payload.queries[0].results[0].text).toContain('finalNeedle');
+});

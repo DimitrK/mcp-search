@@ -1,0 +1,152 @@
+import { withCall, scope } from '../../../src/core/security/budget';
+import { clearEnvironmentCache } from '../../../src/config/environment';
+import { allocate } from '../../../src/mcp/results/allocation';
+import { readPage } from '../../../src/mcp/results/pages';
+import { record, type Plan } from '../../../src/mcp/results/envelope';
+import { publish, evidence, withinLimits } from '../../../src/mcp/results/publish';
+import type { PageState } from '../../../src/core/security/continuations';
+
+function page(scores: number[], size = 4000): PageState {
+  const url = 'https://example.com/';
+  const queries = scores.map((score, i) => ({
+    query: String(i),
+    results: [{ sourceId: 's1', id: 'same', text: 'a'.repeat(size), score }],
+  }));
+  return {
+    input: {
+      url,
+      includeMetadata: false,
+      maxResults: 1,
+      forceRefresh: false,
+      query: queries.map(q => q.query),
+    },
+    hash: 'fixture',
+    retrieval: { method: 'semantic', semanticCoverage: 'complete', lexicalCoverage: 'not_run' },
+    payload: { sourceId: 's1', title: null, lastCrawled: '2026', url, queries },
+  };
+}
+function run(state: PageState) {
+  const result = readPage(state, 'A');
+  const body = JSON.parse(result.content[0].text);
+  expect(body).toEqual(result.structuredContent);
+  return body.payload.queries.map((q: { results: { text: string }[] }) =>
+    Buffer.byteLength(q.results[0]?.text ?? '')
+  );
+}
+afterEach(() => {
+  delete process.env.MAX_EVIDENCE_TOKENS;
+  clearEnvironmentCache();
+});
+test('floor survives competition from the first query', () =>
+  withCall(async () => {
+    expect(run(page([0.96, 0.64]))[1]).toBe(400);
+  }));
+test('score wins remaining capacity even in second position', () =>
+  withCall(async () => {
+    const [first, second] = run(page([0.64, 0.96]));
+    expect(second).toBeGreaterThan(first);
+  }));
+test('short evidence never padded', () =>
+  withCall(async () => {
+    expect(run(page([0.64], 7))).toEqual([7]);
+  }));
+test('duplicate evidence across queries shares one source cap', () => {
+  const cost = evidence(page([1, 1], 1601).payload);
+  expect(cost.peak).toBe(801);
+  expect(withinLimits(1, 1, 1, cost.tokens, cost.peak)).toBe(false);
+});
+test.each([3199, 3200, 3201])('actual source boundary at %i bytes', size => {
+  const cost = evidence(page([1], size).payload);
+  expect(withinLimits(1, 1, 1, cost.tokens, cost.peak)).toBe(size <= 3200);
+});
+test.each([1999, 2000, 2001])('serialized response boundary at %i tokens', target =>
+  withCall(async () => {
+    const state = page([1], 1);
+    const result = readPage(state, 'A');
+    const remaining = target * 4 - Buffer.byteLength(JSON.stringify(result));
+    const q = state.payload.queries[0];
+    q.results[0].text = 'a'.repeat(1 + Math.floor(remaining / 2));
+    const output = readPage(state, 'A');
+    expect(output.structuredContent.delivery.outcome).toBe(
+      target <= 2000 ? 'complete' : 'truncated'
+    );
+    if (target <= 2000)
+      expect(Math.ceil(Buffer.byteLength(JSON.stringify(output)) / 4)).toBe(target);
+  })
+);
+test('configured evidence allowance beats the preference', async () => {
+  process.env.MAX_EVIDENCE_TOKENS = '42';
+  clearEnvironmentCache();
+  await withCall(async () => expect(run(page([1]))).toEqual([168]));
+});
+test('mandatory escaped overhead reduces the pool', () =>
+  withCall(async () => {
+    const state = page([1]);
+    state.payload.queries[0].query = '"'.repeat(500);
+    const n = run(state)[0];
+    expect(n).toBeLessThan(3200);
+    expect(n).toBeGreaterThan(0);
+    expect(scope().budget.used.resultTextBytes).toBeLessThanOrEqual(8000);
+    expect(scope().budget.used.resultTextBytes).toBeGreaterThan(7998);
+  }));
+test('failed inspection never enters selection', () =>
+  withCall(async () => {
+    const set = jest.fn();
+    allocate({ payload: null, sources: [record('s1', 'inspection_failed')] }, [
+      [{ sourceId: 's1', score: 1, text: 'withheld', set }],
+    ]);
+    expect(set).not.toHaveBeenCalled();
+  }));
+test('duplicate titles and snippets count even without enrichment', () => {
+  const item = { sourceId: 's1', link: 'https://example.org/', title: 'abc', snippet: 'defgh' };
+  expect(
+    evidence({ queries: [{ query: 'q', result: { provider: 'google', items: [item, item] } }] })
+  ).toEqual({ peak: 4, tokens: 4 });
+});
+test('coexisting method coverage and delivery conditions survive both channels', () =>
+  withCall(async () => {
+    const state = page([1], 4);
+    const plan: Plan = {
+      payload: state.payload,
+      sources: [record('s1'), record('s2', 'classification_deferred')],
+      truncated: true,
+      cursor: 'a'.repeat(43),
+      retrieval: {
+        method: 'hybrid',
+        semanticCoverage: 'partial',
+        lexicalCoverage: 'complete',
+        totalChunks: 186,
+        embeddedChunks: 30,
+      },
+    };
+    const result = publish(plan);
+    const body = JSON.parse(result.content[0].text);
+    expect(body).toEqual(result.structuredContent);
+    expect(body.retrieval).toEqual(plan.retrieval);
+    expect(body.delivery.conditions).toEqual(
+      expect.arrayContaining(['more_available', 'withheld', 'semantic_coverage_partial'])
+    );
+  }));
+test('image bytes count only against the serialized limit', () =>
+  withCall(async () => {
+    const jpeg = Buffer.alloc(12000).toString('base64');
+    const result = publish(
+      {
+        sources: [record('s1')],
+        payload: {
+          sourceId: 's1',
+          url: 'https://example.org',
+          capture: 'viewport',
+          width: 320,
+          height: 240,
+          bytes: 12000,
+          truncated: false,
+          warnings: [],
+        },
+      },
+      jpeg
+    );
+    expect(scope().budget.used.resultBytes).toBe(Buffer.byteLength(JSON.stringify(result)));
+    expect(scope().budget.used.resultTextBytes).toBe(scope().budget.used.resultBytes - jpeg.length);
+    expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+  }));

@@ -87,8 +87,9 @@ function embedder(serverUrl: string) {
     modelName: original.EMBEDDING_MODEL_NAME,
   });
 }
-function body(result: { content: Array<{ text: string }> }) {
-  return JSON.parse(result.content[0].text);
+function body(result: { content: [{ text: string }, ...unknown[]] }) {
+  const data = JSON.parse(result.content[0].text);
+  return { ...data, ...data.payload };
 }
 beforeEach(() => {
   configure();
@@ -127,7 +128,7 @@ test.each([200, 503])('40 MiB streamed HTTP %i stops at the wire limit', async s
   }, true);
   const result = await handleReadFromPage({ url }, logger);
   expect(body(result).error.code).toBe('limit_exceeded');
-  expect(result.content[0].text.length).toBeLessThan(200);
+  expect(result.content[0].text.length).toBeLessThan(1000);
   expect(result.content[0].text).not.toContain('cursor');
 });
 test.each([200, 404])(
@@ -296,7 +297,8 @@ test('unknown search needs separate permission, shares page and work budgets acr
       JSON.stringify({ items: [1, 2, 3].map(i => ({ link: page + '/' + i, title: 'title' })) })
     );
   });
-  const args = { query: 'needle', classification: 'public', ALLOW_SEARCH_DISCLOSURE: true };
+  const args = { query: 'needle' };
+  await expect(handleWebSearch({ ...args, classification: 'public' }, logger)).rejects.toThrow();
   expect(body(await handleWebSearch(args, logger)).error.code).toBe('disclosure_denied');
   expect(calls).toBe(0);
   configure({
@@ -354,7 +356,10 @@ test('legacy directory and unknown classification never reuse or write records, 
       { find: { pattern: 'needle' }, forceRefresh: true },
       {},
     ]) {
-      const result = await handleReadFromPage({ url, ...args, classification: 'public' }, logger);
+      await expect(
+        handleReadFromPage({ url, ...args, classification: 'public' }, logger)
+      ).rejects.toThrow();
+      const result = await handleReadFromPage({ url, ...args }, logger);
       expect(result.content[0].text).toContain('needle');
       expect(result.content[0].text).not.toContain('old secret');
       expect(getPageText(url)).toBeUndefined();

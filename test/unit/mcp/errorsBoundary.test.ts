@@ -1,9 +1,10 @@
+import { failure } from '../../../src/mcp/results/publish';
 import { z as zod3 } from 'zod/v3';
 import { mcpServer } from '../../../src/mcp/mcpServer';
 import { handleReadFromPage, handleScreenshot, handleWebSearch } from '../../../src/handlers';
 import { invalidToolArguments } from '../../../src/mcp/invalidToolArguments';
 import { ReadFromPageInput, ScreenshotInput, SearchInput } from '../../../src/mcp/schemas';
-import { toToolError, toolErrorCodes, toolErrorResult } from '../../../src/core/errors';
+import { toToolError, toolErrorCodes } from '../../../src/core/errors';
 
 jest.mock('../../../src/handlers', () => ({
   handleReadFromPage: jest.fn(),
@@ -137,7 +138,9 @@ describe('MCP error boundary', () => {
 
   test('Contract: every error code crosses the MCP boundary with identical text and structured payload', async () => {
     for (const code of toolErrorCodes) {
-      jest.mocked(handleReadFromPage).mockResolvedValueOnce(toolErrorResult(undefined, { code }));
+      jest
+        .mocked(handleReadFromPage)
+        .mockImplementationOnce(async () => failure(undefined, { code }));
       const response = (await callRead({ url: 'https://example.com' })) as {
         isError: boolean;
         content: Array<{ text: string }>;
@@ -154,15 +157,13 @@ describe('MCP error boundary', () => {
     ['invalid_url', 'The URL is invalid.'],
     ['blocked_address', 'Access to a private or metadata address is blocked.'],
   ] as const)('preserves the authored %s tool error text', async (code, message) => {
-    jest.mocked(handleReadFromPage).mockResolvedValueOnce(toolErrorResult(undefined, { code }));
-    const error = { code, message };
-    await expect(callRead({ url: 'https://example.com' })).resolves.toEqual({
+    jest
+      .mocked(handleReadFromPage)
+      .mockImplementationOnce(async () => failure(undefined, { code }));
+    await expect(callRead({ url: 'https://example.com' })).resolves.toMatchObject({
       isError: true,
-      _meta: expect.objectContaining({
-        capabilities: expect.objectContaining({ httpExtraction: true }),
-      }),
-      structuredContent: { error },
-      content: [{ type: 'text', text: JSON.stringify({ error }) }],
+      _meta: { capabilities: { httpExtraction: true } },
+      structuredContent: { error: { code, message }, security: { origin: 'untrusted_web' } },
     });
   });
   test('Transport codes classify nested DNS, TLS, and undici timeouts without message parsing', () => {

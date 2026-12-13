@@ -70,13 +70,13 @@ const fixtures: Record<string, string> = {
 type Result = Awaited<ReturnType<typeof handleScreenshot>>;
 function success(result: Result) {
   expect('isError' in result).toBe(false);
-  expect(result).not.toHaveProperty('structuredContent');
+  expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
   expect(result.content[0].type).toBe('text');
   const image = result.content[1];
   expect(image?.type).toBe('image');
   if (!image || image.type !== 'image') throw new Error('Missing image');
   expect(image.mimeType).toBe('image/jpeg');
-  const metadata = JSON.parse(result.content[0].text) as {
+  const metadata = JSON.parse(result.content[0].text).payload as {
     url: string;
     requestedUrl?: string;
     capture: string;
@@ -206,7 +206,7 @@ browserDescribe('screenshot browser lane', () => {
   const capture = (name: string, extra: Record<string, unknown> = {}) =>
     handleScreenshot({ url: `${fixtureBase}/${name}`, ...extra }, logger);
 
-  it('returns text then a 1280x800 JPEG with matching metadata and no structuredContent', async () => {
+  it('returns text then a 1280x800 JPEG with matching metadata and structuredContent', async () => {
     const { metadata, data } = success(await capture('css'));
     const pixels = await decode(data);
     expect([metadata.width, metadata.height]).toEqual([1280, 800]);

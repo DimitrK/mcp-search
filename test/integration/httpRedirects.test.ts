@@ -1,3 +1,4 @@
+import { runTool, failure } from '../../src/mcp/results/publish';
 import dns from 'node:dns';
 import { once } from 'node:events';
 import { createServer, type RequestListener, type Server } from 'node:http';
@@ -6,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import { fetchUrl } from '../../src/core/content/httpContentFetcher';
-import { toolErrorResult } from '../../src/core/errors';
+
 import * as addresses from '../../src/core/security/publicHttpUrl';
 import { TimeoutError } from '../../src/mcp/errors';
 
@@ -191,7 +192,7 @@ async function expectRedirectHttpError(url: string, status: number) {
   try {
     await fetchUrl(url);
   } catch (cause) {
-    const result = toolErrorResult(cause);
+    const result = await runTool(async () => failure(cause));
     expect(result.isError).toBe(true);
     expect(result.structuredContent.error).toMatchObject({ code: 'http_error', status });
     expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);

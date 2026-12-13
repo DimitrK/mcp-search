@@ -1,10 +1,10 @@
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import { handleWebSearch } from '../../../src/handlers/webSearch';
-import { handleReadFromPage } from '../../../src/handlers/readFromPage';
+import { loadPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
 import { createSearchProviderFromEnvironment } from '../../../src/core/search/searchProviderFactory';
-import { HttpStatusError, toToolError, toolErrorResult } from '../../../src/core/errors';
-import { GoogleSearchResultFullType } from '../../../src/mcp/schemas';
+import { HttpStatusError, toToolError } from '../../../src/core/errors';
+
 import type {
   SearchProvider,
   SearchProviderResponse,
@@ -39,10 +39,40 @@ jest.mock('../../../src/config/environment', () => ({
 const MockedCreateSearchProvider = createSearchProviderFromEnvironment as jest.MockedFunction<
   typeof createSearchProviderFromEnvironment
 >;
-const MockedHandleReadFromPage = handleReadFromPage as jest.MockedFunction<
-  typeof handleReadFromPage
->;
+const mockLoadPage = loadPage as jest.MockedFunction<typeof loadPage>;
 
+function page(data: {
+  queries: {
+    query?: string;
+    results: { id: string; text: string; score?: number; sectionPath?: string[] }[];
+  }[];
+  lastCrawled: string;
+  url?: string;
+  title?: string;
+  metadata?: unknown;
+  note?: string;
+}) {
+  const url = data.url ?? 'https://example.com';
+  return {
+    input: { url, maxResults: 30, forceRefresh: false, includeMetadata: false },
+    hash: 'fixture',
+    retrieval: {
+      method: 'semantic',
+      semanticCoverage: 'complete',
+      lexicalCoverage: 'not_run',
+    } as const,
+    payload: {
+      ...data,
+      url,
+      sourceId: 's1',
+      title: data.title ?? null,
+      queries: data.queries.map(q => ({
+        query: q.query ?? '',
+        results: q.results.map(c => ({ ...c, sourceId: 's1' })),
+      })),
+    },
+  };
+}
 function mockProviderResponse(
   query: string,
   result: Record<string, unknown>
@@ -74,25 +104,20 @@ describe('Web Search Handler', () => {
     };
     MockedCreateSearchProvider.mockReturnValue(mockSearchProvider);
 
-    // Default: handleReadFromPage returns empty results (no chunks found)
-    MockedHandleReadFromPage.mockResolvedValue({
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            url: 'https://example.com',
-            title: 'Test Page',
-            lastCrawled: new Date().toISOString(),
-            queries: [
-              {
-                query: 'test query',
-                results: [],
-              },
-            ],
-          }),
-        },
-      ],
-    });
+    // Default: loadPage returns empty results (no chunks found)
+    mockLoadPage.mockResolvedValue(
+      page({
+        url: 'https://example.com',
+        title: 'Test Page',
+        lastCrawled: new Date().toISOString(),
+        queries: [
+          {
+            query: 'test query',
+            results: [],
+          },
+        ],
+      })
+    );
   });
 
   test('omitted minimal returns full results just like explicit false', async () => {
@@ -114,15 +139,24 @@ describe('Web Search Handler', () => {
     const minimal = await handleWebSearch({ ...args, minimal: true }, mockLogger);
 
     expect(omitted).toEqual(full);
-    expect(JSON.parse(omitted.content[0].text)).toEqual({
-      queries: [{ query: 'test', result: { provider: 'google', raw, items: [{ ...item, raw }] } }],
+    const clean = { sourceId: 's1', ...item };
+    expect(omitted.structuredContent.payload).toEqual({
+      queries: [{ query: 'test', result: { provider: 'google', items: [clean] } }],
     });
-    expect(JSON.parse(minimal.content[0].text)).toEqual({
-      queries: [{ query: 'test', result: { provider: 'google', items: [item] } }],
+    expect(minimal.structuredContent.payload).toEqual({
+      queries: [
+        {
+          query: 'test',
+          result: {
+            provider: 'google',
+            items: [{ sourceId: 's1', title: item.title, link: item.link, snippet: item.snippet }],
+          },
+        },
+      ],
     });
   });
 
-  test('11 includeMetadata joins crawled URL even without chunks and minimal wins', async () => {
+  test('11 provider and page metadata stay internal in all modes', async () => {
     const metadata = {
       title: 'Article',
       siteName: null,
@@ -156,39 +190,34 @@ describe('Web Search Handler', () => {
         ],
       })
     );
-    MockedHandleReadFromPage.mockResolvedValue({
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            url: 'https://example.com',
-            title: 'Article',
-            metadata,
-            lastCrawled: '2026-03-04T00:00:00Z',
-            queries: [{ query: 'test', results: [] }],
-          }),
-        },
-      ],
-    });
+    mockLoadPage.mockResolvedValue(
+      page({
+        url: 'https://example.com',
+        title: 'Article',
+        metadata,
+        lastCrawled: '2026-03-04T00:00:00Z',
+        queries: [{ query: 'test', results: [] }],
+      })
+    );
     const withMetadata = JSON.parse(
       (await handleWebSearch({ query: 'test', minimal: false, includeMetadata: true }, mockLogger))
         .content[0].text
-    );
-    expect(withMetadata.queries[0].result.items[0].metadata).toEqual(metadata);
+    ).payload;
+    expect(withMetadata.queries[0].result.items[0]).not.toHaveProperty('metadata');
     const without = JSON.parse(
       (await handleWebSearch({ query: 'test', minimal: false, includeMetadata: false }, mockLogger))
         .content[0].text
-    );
+    ).payload;
     expect(without.queries[0].result.items[0]).not.toHaveProperty('metadata');
     const minimal = JSON.parse(
       (await handleWebSearch({ query: 'test', minimal: true, includeMetadata: true }, mockLogger))
         .content[0].text
-    );
+    ).payload;
     expect(minimal.queries[0].result.items[0]).not.toHaveProperty('metadata');
   });
 
   test('should call configured search provider and return formatted results for a single query', async () => {
-    const mockGoogleResult: GoogleSearchResultFullType = {
+    const mockGoogleResult: SearchProviderResult = {
       provider: 'google',
       kind: 'customsearch#search',
       items: [
@@ -211,7 +240,7 @@ describe('Web Search Handler', () => {
       resultsPerQuery: 7,
     });
 
-    const parsedResult = JSON.parse(result.content[0].text);
+    const parsedResult = JSON.parse(result.content[0].text).payload;
     expect(parsedResult.queries).toHaveLength(1);
     expect(parsedResult.queries[0].query).toBe('test');
     expect(parsedResult.queries[0].result.items).toHaveLength(1);
@@ -257,13 +286,13 @@ describe('Web Search Handler', () => {
     const input = { query: ['q1', 'q2'], resultsPerQuery: 10, minimal: true };
     const result = await handleWebSearch(input, mockLogger);
 
-    const parsedResult = JSON.parse(result.content[0].text);
+    const parsedResult = JSON.parse(result.content[0].text).payload;
     expect(parsedResult.queries).toHaveLength(2);
     expect(parsedResult.queries[0].query).toBe('q1');
     expect(parsedResult.queries[1].query).toBe('q2');
   });
 
-  test('should preserve provider metadata in minimal mode', async () => {
+  test('only allowlisted provider fields survive', async () => {
     mockSearchProvider = {
       name: 'tavily',
       displayName: 'Tavily Search',
@@ -303,18 +332,18 @@ describe('Web Search Handler', () => {
       mockLogger
     );
 
-    const parsedResult = JSON.parse(result.content[0].text);
+    const parsedResult = JSON.parse(result.content[0].text).payload;
     const providerResult = parsedResult.queries[0].result;
 
     expect(providerResult.provider).toBe('tavily');
-    expect(providerResult.answer).toBe('Concise answer');
-    expect(providerResult.responseTime).toBe(1.67);
+    expect(providerResult.answer).toBeUndefined();
+    expect(providerResult.responseTime).toBeUndefined();
     expect(providerResult.items[0].score).toBe(0.92);
-    expect(providerResult.items[0].favicon).toBe('https://example.com/favicon.ico');
+    expect(providerResult.items[0].favicon).toBeUndefined();
   });
 
   test('should perform similarity search when enabled and Google results contain URLs', async () => {
-    const mockGoogleResult: GoogleSearchResultFullType = {
+    const mockGoogleResult: SearchProviderResult = {
       provider: 'google',
       items: [
         {
@@ -330,38 +359,33 @@ describe('Web Search Handler', () => {
     mockSearchProvider.search.mockResolvedValue(mockSearchResult);
 
     // Mock readFromPage to return chunks
-    MockedHandleReadFromPage.mockResolvedValue({
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            url: 'https://example.com/page1',
-            title: 'Page 1',
-            lastCrawled: new Date().toISOString(),
-            queries: [
+    mockLoadPage.mockResolvedValue(
+      page({
+        url: 'https://example.com/page1',
+        title: 'Page 1',
+        lastCrawled: new Date().toISOString(),
+        queries: [
+          {
+            query: 'test query',
+            results: [
               {
-                query: 'test query',
-                results: [
-                  {
-                    id: 'chunk1',
-                    text: 'Relevant content chunk',
-                    score: 0.8,
-                    sectionPath: ['Introduction'],
-                  },
-                ],
+                id: 'chunk1',
+                text: 'Relevant content chunk',
+                score: 0.8,
+                sectionPath: ['Introduction'],
               },
             ],
-          }),
-        },
-      ],
-    });
+          },
+        ],
+      })
+    );
 
     const input = { query: 'test query', resultsPerQuery: 5, enableSimilaritySearch: true };
     const result = await handleWebSearch(input, mockLogger);
 
     // Verify readFromPage was called with correct parameters
-    expect(MockedHandleReadFromPage).toHaveBeenCalled();
-    const callArgs = MockedHandleReadFromPage.mock.calls[0];
+    expect(mockLoadPage).toHaveBeenCalled();
+    const callArgs = mockLoadPage.mock.calls[0];
     expect(callArgs[0]).toMatchObject({
       url: 'https://example.com/page1',
       query: 'test query',
@@ -369,7 +393,7 @@ describe('Web Search Handler', () => {
     });
 
     // Verify results include similarity matches
-    const parsedResult = JSON.parse(result.content[0].text);
+    const parsedResult = JSON.parse(result.content[0].text).payload;
     const googleResult = parsedResult.queries[0].result;
 
     expect(googleResult.items).toHaveLength(1);
@@ -381,7 +405,7 @@ describe('Web Search Handler', () => {
   });
 
   test('should skip similarity search when embedding service fails to initialize', async () => {
-    const mockGoogleResult: GoogleSearchResultFullType = {
+    const mockGoogleResult: SearchProviderResult = {
       provider: 'google',
       items: [
         {
@@ -397,30 +421,25 @@ describe('Web Search Handler', () => {
     mockSearchProvider.search.mockResolvedValue(mockSearchResult);
 
     // Mock readFromPage to fail gracefully (returns content without chunks)
-    MockedHandleReadFromPage.mockResolvedValue({
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            url: 'https://example.com',
-            title: 'Test',
-            lastCrawled: new Date().toISOString(),
-            queries: [
-              {
-                query: 'test query',
-                results: [],
-              },
-            ],
-            note: 'Embedding service unavailable; returning content without semantic search',
-          }),
-        },
-      ],
-    });
+    mockLoadPage.mockResolvedValue(
+      page({
+        url: 'https://example.com',
+        title: 'Test',
+        lastCrawled: new Date().toISOString(),
+        queries: [
+          {
+            query: 'test query',
+            results: [],
+          },
+        ],
+        note: 'Embedding service unavailable; returning content without semantic search',
+      })
+    );
 
     const input = { query: 'test query', resultsPerQuery: 5, enableSimilaritySearch: true };
     const result = await handleWebSearch(input, mockLogger);
 
-    const parsedResult = JSON.parse(result.content[0].text);
+    const parsedResult = JSON.parse(result.content[0].text).payload;
     const googleResult = parsedResult.queries[0].result;
 
     expect(googleResult.items).toHaveLength(1);
@@ -428,7 +447,7 @@ describe('Web Search Handler', () => {
   });
 
   test('should skip similarity search when explicitly disabled', async () => {
-    const mockGoogleResult: GoogleSearchResultFullType = {
+    const mockGoogleResult: SearchProviderResult = {
       provider: 'google',
       items: [
         {
@@ -447,14 +466,14 @@ describe('Web Search Handler', () => {
     const result = await handleWebSearch(input, mockLogger);
 
     // Verify readFromPage was NOT called
-    expect(MockedHandleReadFromPage).not.toHaveBeenCalled();
+    expect(mockLoadPage).not.toHaveBeenCalled();
 
-    const parsedResult = JSON.parse(result.content[0].text);
+    const parsedResult = JSON.parse(result.content[0].text).payload;
     expect(parsedResult.queries).toHaveLength(1);
   });
 
   test('should handle similarity search failures gracefully', async () => {
-    const mockGoogleResult: GoogleSearchResultFullType = {
+    const mockGoogleResult: SearchProviderResult = {
       provider: 'google',
       items: [
         {
@@ -470,12 +489,12 @@ describe('Web Search Handler', () => {
     mockSearchProvider.search.mockResolvedValue(mockSearchResult);
 
     // Mock readFromPage to throw an error
-    MockedHandleReadFromPage.mockRejectedValue(new Error('Network error'));
+    mockLoadPage.mockRejectedValue(new Error('Network error'));
 
     const input = { query: 'test query', resultsPerQuery: 5, enableSimilaritySearch: true };
     const result = await handleWebSearch(input, mockLogger);
 
-    const parsedResult = JSON.parse(result.content[0].text);
+    const parsedResult = JSON.parse(result.content[0].text).payload;
     const googleResult = parsedResult.queries[0].result;
 
     expect(googleResult.items).toHaveLength(1);
@@ -483,7 +502,7 @@ describe('Web Search Handler', () => {
   });
 
   test('should filter results by similarity threshold', async () => {
-    const mockGoogleResult: GoogleSearchResultFullType = {
+    const mockGoogleResult: SearchProviderResult = {
       provider: 'google',
       items: [
         {
@@ -499,36 +518,31 @@ describe('Web Search Handler', () => {
     mockSearchProvider.search.mockResolvedValue(mockSearchResult);
 
     // Mock readFromPage to return high-score chunks
-    MockedHandleReadFromPage.mockResolvedValue({
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            url: 'https://example.com/page1',
-            title: 'Page 1',
-            lastCrawled: new Date().toISOString(),
-            queries: [
+    mockLoadPage.mockResolvedValue(
+      page({
+        url: 'https://example.com/page1',
+        title: 'Page 1',
+        lastCrawled: new Date().toISOString(),
+        queries: [
+          {
+            query: 'test query',
+            results: [
               {
-                query: 'test query',
-                results: [
-                  {
-                    id: 'chunk1',
-                    text: 'Highly relevant chunk',
-                    score: 0.95,
-                    sectionPath: ['Section 1'],
-                  },
-                ],
+                id: 'chunk1',
+                text: 'Highly relevant chunk',
+                score: 0.95,
+                sectionPath: ['Section 1'],
               },
             ],
-          }),
-        },
-      ],
-    });
+          },
+        ],
+      })
+    );
 
     const input = { query: 'test query', resultsPerQuery: 5, enableSimilaritySearch: true };
     const result = await handleWebSearch(input, mockLogger);
 
-    const parsedResult = JSON.parse(result.content[0].text);
+    const parsedResult = JSON.parse(result.content[0].text).payload;
     const googleResult = parsedResult.queries[0].result;
 
     expect(googleResult.items).toHaveLength(1);
@@ -550,7 +564,7 @@ describe('Web Search Handler', () => {
   });
 
   test('should crawl and index URLs not in database before similarity search', async () => {
-    const mockGoogleResult: GoogleSearchResultFullType = {
+    const mockGoogleResult: SearchProviderResult = {
       provider: 'google',
       items: [
         {
@@ -573,43 +587,36 @@ describe('Web Search Handler', () => {
     mockSearchProvider.search.mockResolvedValue(mockSearchResult);
 
     // Mock readFromPage to return chunks for both URLs
-    MockedHandleReadFromPage.mockImplementation(async (args: unknown) => {
+    mockLoadPage.mockImplementation(async (args: unknown) => {
       const parsedArgs = args as { url: string; query: string };
-      return {
-        content: [
+      return page({
+        url: parsedArgs.url,
+        title: `Page for ${parsedArgs.url}`,
+        lastCrawled: new Date().toISOString(),
+        queries: [
           {
-            type: 'text',
-            text: JSON.stringify({
-              url: parsedArgs.url,
-              title: `Page for ${parsedArgs.url}`,
-              lastCrawled: new Date().toISOString(),
-              queries: [
-                {
-                  query: parsedArgs.query,
-                  results: [
-                    {
-                      id: 'chunk1',
-                      text: 'Relevant content chunk',
-                      score: 0.8,
-                      sectionPath: ['Introduction'],
-                    },
-                  ],
-                },
-              ],
-            }),
+            query: parsedArgs.query,
+            results: [
+              {
+                id: 'chunk1',
+                text: 'Relevant content chunk',
+                score: 0.8,
+                sectionPath: ['Introduction'],
+              },
+            ],
           },
         ],
-      };
+      });
     });
 
     const input = { query: 'test query', resultsPerQuery: 5, enableSimilaritySearch: true };
     const result = await handleWebSearch(input, mockLogger);
 
     // Verify readFromPage was called for both URLs
-    expect(MockedHandleReadFromPage).toHaveBeenCalledTimes(2);
+    expect(mockLoadPage).toHaveBeenCalledTimes(2);
 
     // Verify results include similarity matches for both URLs
-    const parsedResult = JSON.parse(result.content[0].text);
+    const parsedResult = JSON.parse(result.content[0].text).payload;
     const googleResult = parsedResult.queries[0].result;
 
     expect(googleResult.items).toHaveLength(2);
@@ -618,7 +625,7 @@ describe('Web Search Handler', () => {
   });
 
   test('should return all relevant chunks above threshold (not limited to 3)', async () => {
-    const mockGoogleResult: GoogleSearchResultFullType = {
+    const mockGoogleResult: SearchProviderResult = {
       provider: 'google',
       items: [
         {
@@ -642,31 +649,26 @@ describe('Web Search Handler', () => {
       sectionPath: [`Section ${i + 1}`],
     }));
 
-    MockedHandleReadFromPage.mockResolvedValue({
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            url: 'https://example.com/article',
-            title: 'Test Article',
-            lastCrawled: new Date().toISOString(),
-            queries: [
-              {
-                query: 'test query',
-                results: manyChunks,
-              },
-            ],
-          }),
-        },
-      ],
-    });
+    mockLoadPage.mockResolvedValue(
+      page({
+        url: 'https://example.com/article',
+        title: 'Test Article',
+        lastCrawled: new Date().toISOString(),
+        queries: [
+          {
+            query: 'test query',
+            results: manyChunks,
+          },
+        ],
+      })
+    );
 
     const input = { query: 'test query', resultsPerQuery: 5, enableSimilaritySearch: true };
     const result = await handleWebSearch(input, mockLogger);
 
     // Verify readFromPage was called with higher maxResults (30 instead of 3)
-    expect(MockedHandleReadFromPage).toHaveBeenCalled();
-    const callArgs = MockedHandleReadFromPage.mock.calls[0];
+    expect(mockLoadPage).toHaveBeenCalled();
+    const callArgs = mockLoadPage.mock.calls[0];
     expect(callArgs[0]).toMatchObject({
       url: 'https://example.com/article',
       query: 'test query',
@@ -674,7 +676,7 @@ describe('Web Search Handler', () => {
     });
 
     // Verify all 15 chunks are returned (not just 3)
-    const parsedResult = JSON.parse(result.content[0].text);
+    const parsedResult = JSON.parse(result.content[0].text).payload;
     const googleResult = parsedResult.queries[0].result;
 
     expect(googleResult.items).toHaveLength(1);
@@ -701,25 +703,19 @@ describe('Web Search Handler', () => {
     mockSearchProvider.search.mockResolvedValue(
       mockProviderResponse('test', { items: threeItems })
     );
-    MockedHandleReadFromPage.mockImplementation(async (args: unknown) => {
+    mockLoadPage.mockImplementation(async (args: unknown) => {
       const url = (args as { url: string }).url;
-      if (url.endsWith('/2')) return toolErrorResult(new HttpStatusError(404));
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({ queries: [{ results: [] }], lastCrawled: '2026-01-01' }),
-          },
-        ],
-      };
+      if (url.endsWith('/2')) throw new HttpStatusError(404);
+      return page({ queries: [{ results: [] }], lastCrawled: '2026-01-01' });
     });
     const result = await handleWebSearch({ query: 'test', minimal: false }, mockLogger);
-    const items = JSON.parse(result.content[0].text).queries[0].result.items;
+    const items = JSON.parse(result.content[0].text).payload.queries[0].result.items;
     expect(result).not.toHaveProperty('isError');
     expect(items).toHaveLength(3);
+    expect(items[1]).not.toHaveProperty('providerField');
     expect(items[1]).toMatchObject({
       title: 'Title 2',
-      providerField: 'field-2',
+
       error: { code: 'not_found', status: 404 },
     });
     expect(items[0]).not.toHaveProperty('error');
@@ -734,11 +730,11 @@ describe('Web Search Handler', () => {
       ],
     });
     const result = await handleWebSearch({ query: ['q1', 'q2'] }, mockLogger);
-    const payload = JSON.parse(result.content[0].text);
+    const payload = JSON.parse(result.content[0].text).payload;
     expect(result).toHaveProperty('isError', true);
-    expect(payload.error.code).toBe('all_queries_failed');
+    expect(result.structuredContent.error?.code).toBe('all_queries_failed');
     expect(payload.queries.map((q: { query: string }) => q.query)).toEqual(['q1', 'q2']);
-    expect(payload).toEqual((result as { structuredContent: unknown }).structuredContent);
+    expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
   });
 
   test('12. One failed query keeps its error while a successful query keeps results', async () => {
@@ -752,7 +748,7 @@ describe('Web Search Handler', () => {
       { query: ['q1', 'q2'], enableSimilaritySearch: false },
       mockLogger
     );
-    const payload = JSON.parse(result.content[0].text);
+    const payload = JSON.parse(result.content[0].text).payload;
     expect(result).not.toHaveProperty('isError');
     expect(payload.queries[0].error.code).toBe('rate_limited');
     expect(payload.queries[1].result.items).toHaveLength(3);
@@ -762,9 +758,9 @@ describe('Web Search Handler', () => {
     mockSearchProvider.search.mockResolvedValue(
       mockProviderResponse('test', { items: threeItems })
     );
-    MockedHandleReadFromPage.mockResolvedValue(toolErrorResult(new HttpStatusError(503)));
+    mockLoadPage.mockRejectedValue(new HttpStatusError(503));
     const result = await handleWebSearch({ query: 'test' }, mockLogger);
-    const items = JSON.parse(result.content[0].text).queries[0].result.items;
+    const items = JSON.parse(result.content[0].text).payload.queries[0].result.items;
     expect(result).not.toHaveProperty('isError');
     expect(items).toHaveLength(3);
     expect(
@@ -776,22 +772,78 @@ describe('Web Search Handler', () => {
     mockSearchProvider.search.mockResolvedValue(
       mockProviderResponse('test', { items: threeItems.slice(0, 1) })
     );
-    MockedHandleReadFromPage.mockResolvedValue(
-      toolErrorResult(new HttpStatusError(429, false, 30000))
-    );
+    mockLoadPage.mockRejectedValue(new HttpStatusError(429, false, 30000));
     const result = await handleWebSearch({ query: 'test', minimal: true }, mockLogger);
-    const error = JSON.parse(result.content[0].text).queries[0].result.items[0].error;
-    expect(error).toEqual({ code: 'rate_limited', status: 429, retryAfterMs: 30000 });
+    const error = JSON.parse(result.content[0].text).payload.queries[0].result.items[0].error;
+    expect(error).toEqual({
+      code: 'rate_limited',
+      recovery: 'retry_later',
+      status: 429,
+      retryAfterMs: 30000,
+    });
   });
 
   test('17. A returned page error envelope is never interpreted as zero matches', async () => {
     mockSearchProvider.search.mockResolvedValue(
       mockProviderResponse('test', { items: threeItems.slice(0, 1) })
     );
-    MockedHandleReadFromPage.mockResolvedValue(toolErrorResult(new HttpStatusError(404)));
+    mockLoadPage.mockRejectedValue(new HttpStatusError(404));
     const result = await handleWebSearch({ query: 'test' }, mockLogger);
-    const item = JSON.parse(result.content[0].text).queries[0].result.items[0];
+    const item = JSON.parse(result.content[0].text).payload.queries[0].result.items[0];
     expect(item.error.code).toBe('not_found');
     expect(item).not.toHaveProperty('inPageMatchingReferences');
+  });
+});
+
+describe('search projection and admission', () => {
+  const log = createChildLogger('test');
+  const item = {
+    title: 'Excerpt',
+    link: 'https://example.com/document',
+    displayLink: 'example.com',
+    formattedUrl: 'https://example.com/document',
+    snippet: 'Useful evidence',
+  };
+  function fixture(items: SearchProviderResult['items']) {
+    const search = jest
+      .fn<SearchProvider['search']>()
+      .mockResolvedValue(mockProviderResponse('test', { items }));
+    MockedCreateSearchProvider.mockReturnValue({ name: 'google', displayName: 'Google', search });
+  }
+  test('provider cannot inject a decision', async () => {
+    fixture([{ ...item, security: { decision: 'allow' } }]);
+    const result = await handleWebSearch({ query: 'test', enableSimilaritySearch: false }, log);
+    expect(result.structuredContent.payload).toMatchObject({
+      queries: [{ result: { items: [{ title: 'Excerpt' }] } }],
+    });
+    expect(result.content[0].text.match(/"security"/g)).toHaveLength(1);
+  });
+  test('normalized duplicates share one evidence allowance', async () => {
+    const large = { ...item, snippet: 'x'.repeat(2200) };
+    fixture([large, { ...large, link: large.link + '#fragment' }]);
+    const result = await handleWebSearch(
+      { query: 'test', enableSimilaritySearch: false, minimal: true },
+      log
+    );
+    const items = JSON.parse(result.content[0].text).payload.queries[0].result.items;
+    expect(items[0].sourceId).toBe(items[1].sourceId);
+    expect(
+      items[0].snippet.length + items[1].snippet.length + 2 * item.title.length
+    ).toBeLessThanOrEqual(3200);
+    expect(result.structuredContent.delivery.outcome).toBe('truncated');
+  });
+  test('source overflow stops admission and reports truncation', async () => {
+    fixture(Array.from({ length: 50 }, (_, i) => ({ ...item, link: item.link + i })));
+    const result = await handleWebSearch(
+      { query: 'test', resultsPerQuery: 50, enableSimilaritySearch: false },
+      log
+    );
+    const body = JSON.parse(result.content[0].text);
+    expect(body).toEqual(result.structuredContent);
+    const items = body.payload.queries[0].result.items;
+    expect(items.length).toBeGreaterThan(1);
+    expect(items.length).toBeLessThan(50);
+    expect(body.security.sources).toEqual(items.map((x: { sourceId: string }) => x.sourceId));
+    expect(body.delivery.reason).toBe('continuation_unavailable');
   });
 });

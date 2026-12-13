@@ -43,8 +43,9 @@ describe('tools/list schema parity', () => {
 });
 
 describe('runtime tool input parity', () => {
-  test('search applies runtime defaults and strips unknown keys', () => {
-    expect(SearchInput.parse({ query: 'example', unknown: 'ignored' })).toStrictEqual({
+  test('search applies runtime defaults and rejects unknown keys', () => {
+    expect(SearchInput.safeParse({ query: 'example', unknown: 'ignored' }).success).toBe(false);
+    expect(SearchInput.parse({ query: 'example' })).toStrictEqual({
       query: 'example',
       resultsPerQuery: 5,
       includeMetadata: false,
@@ -62,7 +63,8 @@ describe('runtime tool input parity', () => {
 
   test('page reads apply omitted defaults and preserve an explicit false', () => {
     const url = 'https://example.com/read-tool-parity';
-    expect(ReadFromPageInput.parse({ url, unknown: true })).toStrictEqual({
+    expect(ReadFromPageInput.safeParse({ url, unknown: true }).success).toBe(false);
+    expect(ReadFromPageInput.parse({ url })).toStrictEqual({
       url,
       forceRefresh: false,
       maxResults: 8,
@@ -73,7 +75,8 @@ describe('runtime tool input parity', () => {
 
   test('screenshots apply omitted defaults and preserve an explicit false', () => {
     const url = 'https://example.com/screenshot-tool-parity';
-    expect(ScreenshotInput.parse({ url, unknown: true })).toStrictEqual({
+    expect(ScreenshotInput.safeParse({ url, unknown: true }).success).toBe(false);
+    expect(ScreenshotInput.parse({ url })).toStrictEqual({
       url,
       capture: 'viewport',
       width: 1280,

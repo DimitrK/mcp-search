@@ -1,3 +1,4 @@
+import { urlString } from '../../utils/urlString';
 import { z } from 'zod';
 import { recovery, toolErrorCodes, toToolError, warningCodes } from '../../core/errors';
 import { policyVersion } from '../../core/security/policy';
@@ -114,12 +115,12 @@ export const Chunk = z.strictObject({
 });
 const readBase = {
   sourceId: id,
-  url: z.string(),
+  url: urlString(),
   title: z.string().nullable(),
   warnings: z.array(z.enum(warningCodes)).optional(),
   note: z.string().optional(),
 };
-const read = z.strictObject({
+export const read = z.strictObject({
   ...readBase,
   lastCrawled: z.string(),
   queries: z.array(
@@ -144,9 +145,9 @@ const find = z.strictObject({
     })
   ),
 });
-const item = z.strictObject({
+export const item = z.strictObject({
   sourceId: id,
-  link: z.string(),
+  link: urlString(),
   title: z.string(),
   snippet: z.string(),
   displayLink: z.string().optional(),
@@ -177,7 +178,7 @@ const search = z.strictObject({
 });
 const screenshot = z.strictObject({
   sourceId: id,
-  url: z.string(),
+  url: urlString(),
   requestedUrl: z.string().optional(),
   capture: z.enum(['viewport', 'content', 'fullPage']),
   width: count,

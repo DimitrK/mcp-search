@@ -143,7 +143,12 @@ export function fits(plan: Plan) {
 }
 
 export function publish(plan: Plan, jpeg?: string): Published {
-  trimFindings(plan);
+  const output = tryPublish(plan, jpeg);
+  requireLimit(!!output);
+  return output;
+}
+export function tryPublish(plan: Plan, jpeg?: string) {
+  if (plan.sources.some(s => s.findings?.length)) trimFindings(plan);
   let image: Image | undefined;
   if (jpeg !== undefined) {
     image = imageBlock.parse({ type: 'image', mimeType: 'image/jpeg', data: jpeg });
@@ -154,7 +159,7 @@ export function publish(plan: Plan, jpeg?: string): Published {
     );
   }
   const { output, bytes, total, textBytes, cost, ok } = assemble(plan, true, image);
-  requireLimit(ok);
+  if (!ok) return;
   const { budget } = scope();
   budget.meter('resultBytes', total);
   budget.meter('resultTextBytes', textBytes);

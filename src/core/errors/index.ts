@@ -81,12 +81,6 @@ export interface ToolErrorContext {
   retryAfterMs?: number;
   authMarker?: boolean;
 }
-export interface ToolResult {
-  isError: true;
-  content: [{ type: 'text'; text: string }];
-  structuredContent: { error: ToolError; queries?: unknown[] };
-}
-
 export class ControlError extends Error {
   constructor(
     public readonly reason:
@@ -222,19 +216,6 @@ export function toToolError(cause: unknown, ctx: ToolErrorContext = {}): ToolErr
     recovery: recovery[code],
     ...(status !== undefined && { status }),
     ...(retryAfterMs !== undefined && retryAfterMs > 0 && { retryAfterMs }),
-  };
-}
-
-export function toolErrorResult(
-  cause: unknown,
-  ctx: ToolErrorContext = {},
-  queries?: unknown[]
-): ToolResult {
-  const payload = { error: toToolError(cause, ctx), ...(queries && { queries }) };
-  return {
-    isError: true,
-    content: [{ type: 'text', text: JSON.stringify(payload) }],
-    structuredContent: payload,
   };
 }
 

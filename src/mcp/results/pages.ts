@@ -1,0 +1,100 @@
+import { issue, type PageState, type Position } from '../../core/security/continuations';
+import { flows } from '../../core/security/policy';
+import { allocate, type Offer } from './allocation';
+import type { FindPayload, ReadPayload } from './contract';
+import { record, type Plan } from './envelope';
+import { fits, publish, tryPublish } from './publish';
+
+export function findPage(payload: FindPayload) {
+  const plan: Plan = {
+    sources: [record('s1')],
+    payload,
+    retrieval: { method: 'literal', lexicalCoverage: 'complete', semanticCoverage: 'not_run' },
+    truncated: payload.truncated,
+    conditions: payload.totalMatches ? [] : ['no_relevant_content'],
+  };
+  const full = tryPublish(plan);
+  if (full) return full;
+  plan.truncated = payload.truncated = true;
+  const matches = payload.matches;
+  payload.matches = [];
+  if (!fits(plan)) payload.title = null;
+  for (const match of matches) {
+    payload.matches.push(match);
+    if (!fits(plan)) {
+      payload.matches.pop();
+      break;
+    }
+  }
+  return publish(plan);
+}
+export function readPage(
+  state: PageState,
+  session: string,
+  position?: Position[],
+  previous?: string
+) {
+  const { payload: original, retrieval } = state;
+  const positions = position ?? original.queries.map(() => ({ index: 0, offset: 0 }));
+  const payload: ReadPayload = {
+    ...original,
+    queries: original.queries.map((q, i) => {
+      const { index, offset } = positions[i];
+      const results = q.results.slice(index);
+      if (offset) results[0] = { ...results[0], text: results[0].text.slice(offset) };
+      return { ...q, results };
+    }),
+  };
+  const plan: Plan = {
+    sources: [record('s1')],
+    payload,
+    retrieval,
+    conditions: payload.queries.some(q => q.outcome) ? ['no_relevant_content'] : [],
+  };
+  // Avoid serializing a large document just to discover that it cannot fit.
+  const small = payload.queries.every(
+    q => q.results.length <= 40 && q.results.every(c => c.text.length <= 3200)
+  );
+  if (small) {
+    const full = tryPublish(plan);
+    if (full) return full;
+  }
+  plan.truncated = true;
+  if (flows().retain) plan.cursor = 'x'.repeat(43);
+  const groups = payload.queries.map(q => {
+    const chunks = q.results;
+    q.results = [];
+    return chunks.map(
+      (c, index): Offer => ({
+        sourceId: c.sourceId,
+        text: c.text,
+        score: c.score ?? 0,
+        set(value) {
+          if (!value) q.results.splice(index, 1);
+          else q.results[index] = { ...c, text: value };
+        },
+      })
+    );
+  });
+  if (!fits(plan) || (payload.title?.length ?? 0) > 256) payload.title = null;
+  const lengths = allocate(plan, groups);
+  let progress = false,
+    more = false;
+  for (const [i, group] of groups.entries()) {
+    const pos = positions[i];
+    for (const offer of group) {
+      const n = lengths.get(offer) ?? 0;
+      if (n) progress = true;
+      if (n < offer.text.length) {
+        pos.offset += n;
+        more = true;
+        break;
+      }
+      pos.index++;
+      pos.offset = 0;
+    }
+  }
+  plan.cursor =
+    more && progress && plan.cursor ? issue(state, positions, session, previous) : undefined;
+  return publish(plan);
+}

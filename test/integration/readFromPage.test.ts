@@ -27,9 +27,9 @@ jest.mock('../../src/core/security/fetchGuard', () => ({
 
 // Helper to parse MCP content format
 function parseReadFromPageResult(result: {
-  content: { type: 'text'; text: string }[];
+  content: [{ type: 'text'; text: string }, ...unknown[]];
 }): ReadFromPageOutputType {
-  return JSON.parse(result.content[0].text) as ReadFromPageOutputType;
+  return JSON.parse(result.content[0].text).payload as ReadFromPageOutputType;
 }
 
 function htmlToArrayBuffer(html: string): ArrayBuffer {
@@ -281,7 +281,7 @@ describe('readFromPage Integration', () => {
         const input = { url: testUrl, includeMetadata: true };
         mockClientRequest.mockResolvedValueOnce(versionedPage('old'));
         const initial = parseReadFromPageResult(await handleReadFromPage(input, logger));
-        expect(initial).toMatchObject({ title: 'title-old', metadata: { title: 'title-old' } });
+        expect(initial).toMatchObject({ title: 'title-old' });
         expect(initial.queries[0].results[0]?.text).toContain('body-old');
         const before = await getDocument(normalizedTestUrl);
         expect(before?.etag).toBe('"old"');
@@ -309,12 +309,12 @@ describe('readFromPage Integration', () => {
           expect(requestEtag(mockClientRequest.mock.calls[2][0])).toBe('"old"');
           expect(cached).toMatchObject({
             title: initial.title,
-            metadata: initial.metadata,
+
             queries: initial.queries,
           });
           expect(cached.warnings).toBeUndefined();
           expect(await getDocument(normalizedTestUrl)).toEqual(before);
-          expect(degraded).toMatchObject({ title: 'title-new', metadata: { title: 'title-new' } });
+          expect(degraded).toMatchObject({ title: 'title-new' });
           expect(degraded.queries[0].results[0]?.text).toContain('body-new');
         } finally {
           fault.mockRestore();
@@ -385,7 +385,6 @@ describe('readFromPage Integration', () => {
           );
           expect(readResult).toMatchObject({
             title: 'title-old',
-            metadata: { title: 'title-old' },
           });
           expect(readResult.queries).toHaveLength(query?.length ?? 1);
           for (const result of readResult.queries) {
@@ -394,7 +393,6 @@ describe('readFromPage Integration', () => {
           }
           expect(refreshedResult).toMatchObject({
             title: 'title-new',
-            metadata: { title: 'title-new' },
           });
           expect(refreshedResult.queries[0].results[0]?.text).toContain('body-new');
         } finally {

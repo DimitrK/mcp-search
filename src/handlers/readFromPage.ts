@@ -7,11 +7,10 @@ import type pino from 'pino';
 import { getPageText, rememberPageText, type PageText } from '../core/content/pageTextCache';
 import { findOnPage } from '../core/content/findOnPage';
 import {
+  ContinuationInput,
   ReadFromPageInput,
   type FindInputType,
-  type FindPageOutputType,
   type ReadFromPageInputType,
-  type ReadFromPageOutputType,
   type RelevantChunkType,
 } from '../mcp/schemas';
 import { fetchUrl } from '../core/content/httpContentFetcher';
@@ -22,7 +21,12 @@ import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId } from '../utils/logger';
 import { getEnvironment } from '../config/environment';
 import { DatabaseError, EmbeddingError } from '../mcp/errors';
-import { toolErrorResult, UrlInputError, type WarningCode, type ToolResult } from '../core/errors';
+import { invalidateContinuations, resume, type PageState } from '../core/security/continuations';
+import type { FindPayload, RetrievalInfo } from '../mcp/results/contract';
+import { readPage, findPage } from '../mcp/results/pages';
+import { runTool, failure } from '../mcp/results/publish';
+import { classification } from '../mcp/results/envelope';
+import { ControlError, toToolError, UrlInputError, type WarningCode } from '../core/errors';
 import { sha256Hex } from '../utils/contentHash';
 import { SimilaritySearchManager } from '../core/similarity/similaritySearchManager';
 import { RelevantChunkMapper } from '../core/similarity/mappers/relevantChunkMapper';
@@ -78,24 +82,51 @@ async function findResponse(
 ) {
   const result = findOnPage(page, find);
   scope().budget.charge('textBytes', textBytes(result.matches));
-  const response: FindPageOutputType = {
+  const response: FindPayload = {
+    sourceId: 's1',
     url: input.url,
     title: page.metadata.title,
-    ...(input.includeMetadata && { metadata: page.metadata }),
+
     ...(page.raw && { warnings: ['raw_fallback'], note: page.note }),
     ...result,
+    matches: result.matches.map(m => ({ ...m, sourceId: 's1' })),
   };
   await context?.sendProgress(100, 100, 'completed');
-  return { content: [{ type: 'text' as const, text: JSON.stringify(response) }] };
+  return response;
 }
 
 export async function handleReadFromPage(
   args: unknown,
   logger: pino.Logger,
   context?: HandlerContext
-): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
+) {
+  const session = context?.session ?? 'direct';
+  if (args && typeof args === 'object' && 'cursor' in args) {
+    const parsed = ContinuationInput.safeParse(args);
+    return runTool(async () => {
+      if (!parsed.success) return failure(null, { code: 'invalid_cursor' });
+      return withPage(async () => {
+        const { state, position } = resume(parsed.data.cursor, session);
+        assertPublicHttpUrl(normalizeUrl(state.input.url));
+        return readPage(state, session, position, parsed.data.cursor);
+      });
+    });
+  }
   const input = ReadFromPageInput.parse(args);
+  return runTool(async () => {
+    const page = await loadPage(input, logger, context);
+    return 'matches' in page ? findPage(page) : readPage(page, session);
+  });
+}
+
+// Enrichment consumes typed, eligible evidence under the enclosing call's budget.
+export async function loadPage(
+  input: ReadFromPageInputType,
+  logger: pino.Logger,
+  context?: HandlerContext
+): Promise<PageState | FindPayload> {
   return withPage(async () => {
+    if (classification() === 'confidential') throw new ControlError('disclosure_denied');
     const { budget } = scope();
     budget.queries(input.query);
     let url: string;
@@ -129,10 +160,10 @@ export async function handleReadFromPage(
     } finally {
       release?.();
     }
-  }).catch(error => toolErrorResult(error));
+  });
 }
 
-type Matches = ReadFromPageOutputType['queries'];
+type Matches = { query: string; results: RelevantChunkType[] }[];
 
 function lexical(chunks: RelevantChunkType[], queries: string[], max: number): Matches {
   if (!queries.length) return [{ query: '', results: chunks }];
@@ -179,6 +210,15 @@ async function rankTransient(
   }
 }
 
+// DuckDB returns TIMESTAMP as a microsecond value object, including over IPC.
+function crawlTime(value: unknown) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && 'micros' in value && typeof value.micros === 'bigint')
+    return new Date(Number(value.micros / 1000n)).toISOString();
+  if (value instanceof Date) return value.toISOString();
+  if (value == null) return new Date().toISOString();
+  throw new DatabaseError('invalid_timestamp');
+}
 async function retrieve(
   input: ReadFromPageInputType,
   url: string,
@@ -222,6 +262,7 @@ async function retrieve(
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let results: Matches | undefined;
   let manager: SimilaritySearchManager | null = null;
+  let partial: RetrievalInfo | undefined;
   try {
     if (response.notModified) {
       if (!existing?.etag || !eligibleRecord(key, existing.content_hash))
@@ -248,6 +289,8 @@ async function retrieve(
         warnings.push('raw_fallback');
         note = extraction.note;
       }
+      const hash = sha256Hex(extraction.textContent);
+      invalidateContinuations(url, hash);
       const page = rememberPageText(url, extraction, metadata);
       if (input.find) return findResponse(input, input.find, page, context);
       const fields = {
@@ -255,7 +298,7 @@ async function retrieve(
         metadata,
         etag: response.etag,
         last_modified: response.lastModified,
-        content_hash: sha256Hex(extraction.textContent),
+        content_hash: hash,
       };
       document = { ...fields, url, last_crawled: new Date().toISOString() };
       const local = chunks.map(({ id, text, sectionPath }) => ({
@@ -286,7 +329,47 @@ async function retrieve(
             checkDeadline();
             degraded();
           }
-        } else if (queries.length) degraded();
+        } else if (queries.length) {
+          if (policy.embed && chunks.length) {
+            // Score over the entire eligible document before choosing the
+            // subset to embed. Never persist an incomplete index.
+            const capacity = Math.max(0, budget.remaining('embeddingInputs') - queries.length);
+            const exact = lexical(local, queries, input.maxResults);
+            partial = {
+              method: 'lexical',
+              semanticCoverage: 'partial',
+              lexicalCoverage: 'complete',
+              totalChunks: chunks.length,
+              embeddedChunks: 0,
+            };
+            results = exact;
+            if (capacity) {
+              const relevant = new Set(exact.flatMap(q => q.results.map(c => c.id)));
+              const candidates = [...local]
+                .sort((a, b) => Number(relevant.has(b.id)) - Number(relevant.has(a.id)))
+                .slice(0, capacity);
+              try {
+                const semantic = await rankTransient(candidates, queries, input.maxResults);
+                partial.method = 'hybrid';
+                partial.embeddedChunks = candidates.length;
+                results = exact.map(({ query, results }, i) => {
+                  const linked = new Map(semantic[i].results.map(c => [c.id, c]));
+                  const matches = results.map(c => linked.get(c.id) ?? c);
+                  const known = new Set(matches.map(c => c.id));
+                  return {
+                    query,
+                    results: matches
+                      .concat(semantic[i].results.filter(c => !known.has(c.id)))
+                      .slice(0, input.maxResults),
+                  };
+                });
+              } catch {
+                checkDeadline();
+                degraded();
+              }
+            } else degraded();
+          } else degraded();
+        }
         results ??= lexical(local, queries, input.maxResults);
       }
     }
@@ -329,26 +412,46 @@ async function retrieve(
     for (const entry of results)
       for (const chunk of entry.results)
         budget.charge('textBytes', textBytes(chunk.text) + textBytes(chunk.sectionPath));
-    const payload: ReadFromPageOutputType = {
-      url: input.url,
-      title: document.metadata ? document.metadata.title : document.title ?? null,
-      ...(input.includeMetadata && { metadata: document.metadata ?? null }),
-      lastCrawled: document.last_crawled ?? new Date().toISOString(),
-      queries: results,
-      note,
-      ...(warnings.length && { warnings }),
+    const degradedSearch = warnings.includes('embedding_unavailable');
+    const retrieval: RetrievalInfo = !queries.length
+      ? { method: 'document', semanticCoverage: 'not_run', lexicalCoverage: 'not_run' }
+      : partial?.method === 'hybrid'
+        ? partial
+        : degradedSearch
+          ? {
+              ...partial,
+              method: 'lexical',
+              lexicalCoverage: 'complete',
+              semanticCoverage: partial ? 'partial' : policy.embed ? 'failed' : 'not_run',
+              error: toToolError(null, { code: 'embedding_unavailable' }),
+            }
+          : { method: 'semantic', semanticCoverage: 'complete', lexicalCoverage: 'not_run' };
+    const state: PageState = {
+      input,
+      hash: document.content_hash!,
+      retrieval,
+      payload: {
+        sourceId: 's1',
+        url: input.url,
+        title: document.metadata ? document.metadata.title : document.title ?? null,
+        lastCrawled: crawlTime(document.last_crawled),
+        queries: results.map(({ query, results }) => ({
+          query,
+          ...(query && !results.length && { outcome: 'no_relevant_content' as const }),
+          results: results.map(({ id, text, score, sectionPath }) => ({
+            sourceId: 's1',
+            id,
+            text,
+            ...(score !== undefined && { score }),
+            ...(sectionPath && { sectionPath }),
+          })),
+        })),
+        ...(note && { note }),
+        ...(warnings.length && { warnings }),
+      },
     };
     await context?.sendProgress(100, 100, 'completed');
-    return {
-      content: [
-        {
-          type: 'text' as const,
-          text: JSON.stringify(payload, (_key, value) =>
-            typeof value === 'bigint' ? value.toString() : value
-          ),
-        },
-      ],
-    };
+    return state;
   } finally {
     await manager?.close();
   }

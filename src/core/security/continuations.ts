@@ -31,7 +31,7 @@ export function sessionFor(transport?: object, sessionId?: string) {
     id = randomBytes(16).toString('hex');
     sessions.set(transport, id);
   }
-  return sha256Hex(JSON.stringify([id, sessionId]));
+  return sessionId === undefined ? id : sha256Hex(JSON.stringify([id, sessionId]));
 }
 function scopeId(session: string) {
   return sha256Hex(

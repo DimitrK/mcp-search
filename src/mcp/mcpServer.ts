@@ -1,7 +1,8 @@
 import { capabilityState, retryBrowserProbe } from '../core/security/capabilities';
 import { withCall, checkDeadline } from '../core/security/budget';
 import { flows } from '../core/security/policy';
-import { toolErrorResult } from '../core/errors';
+import { sessionFor } from '../core/security/continuations';
+import { failure, isPublished } from './results/publish';
 import { TimeoutError } from './errors';
 import { z, ZodError } from 'zod';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
@@ -12,13 +13,14 @@ import { APP_NAME, APP_VERSION, MCP_TOOL_DESCRIPTIONS } from '../config/constant
 import { generateCorrelationId, createChildLogger, withTiming } from '../utils/logger';
 
 import { invalidToolArguments } from './invalidToolArguments';
-import { SearchInput, ReadFromPageInput, ScreenshotInput } from './schemas';
+import { SearchInput, ReadFromPageInput, ContinuationInput, ScreenshotInput } from './schemas';
 import { handleWebSearch, handleReadFromPage, handleScreenshot } from '../handlers/index';
 
 /**
  * Context passed to handlers for progress notifications
  */
 export interface HandlerContext {
+  session?: string;
   progressToken?: string | number;
   sendProgress: (progress: number, total?: number, message?: string) => Promise<void>;
 }
@@ -49,7 +51,6 @@ function toolInputSchema(schema: z.ZodObject): z.core.JSONSchema.JSONSchema {
       if (description !== undefined) jsonSchema.description = description;
     },
   });
-  // Keep the published schemas closed while the runtime validators strip unknown keys.
   return { ...inputSchema, additionalProperties: false, $schema };
 }
 
@@ -72,7 +73,10 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: 'web.readFromPage',
         description: MCP_TOOL_DESCRIPTIONS.READ_FROM_PAGE,
-        inputSchema: toolInputSchema(ReadFromPageInput),
+        inputSchema: {
+          type: 'object',
+          oneOf: [toolInputSchema(ReadFromPageInput), toolInputSchema(ContinuationInput)],
+        },
       },
       {
         name: 'web.screenshot',
@@ -100,6 +104,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 
     // Create progress notification sender
     const context: HandlerContext = {
+      session: sessionFor(mcpServer.transport, extra?.sessionId),
       progressToken,
       sendProgress: async (progress: number, total?: number, message?: string) => {
         checkDeadline();
@@ -122,7 +127,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       switch (request.params.name) {
         case 'web.search':
           SearchInput.parse(request.params.arguments);
-          if (!flows().search) return toolErrorResult(undefined, { code: 'disclosure_denied' });
+          if (!flows().search) return failure(undefined, { code: 'disclosure_denied' });
           return await withTiming(childLogger, 'tool:web.search', async () =>
             handleWebSearch(request.params.arguments, childLogger, context)
           );
@@ -135,24 +140,24 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
         case 'web.screenshot':
           ScreenshotInput.parse(request.params.arguments);
           if (!capabilityState().capabilities.screenshots)
-            return toolErrorResult(undefined, { code: 'capability_unavailable' });
+            return failure(undefined, { code: 'capability_unavailable' });
           return await withTiming(childLogger, 'tool:web.screenshot', async () =>
             handleScreenshot(request.params.arguments, childLogger)
           );
 
         default:
-          throw new McpError(ErrorCode.MethodNotFound, 'unknown_tool');
+          throw new McpError(ErrorCode.MethodNotFound, 'unknown_tool', { recovery: 'none' });
       }
     }, extra?.signal);
-    return { ...result, _meta: capabilityState() };
+    if (!isPublished(result)) return withCall(async () => failure(undefined));
+    return result;
   } catch (error) {
     childLogger.error({ error, tool: request.params.name }, 'Tool call failed');
     if (error instanceof ZodError) {
       throw invalidToolArguments(error.issues, request.params.arguments);
     }
-    if (error instanceof TimeoutError)
-      return { ...toolErrorResult(error), _meta: capabilityState() };
+    if (error instanceof TimeoutError) return withCall(async () => failure(error));
     if (error instanceof McpError && error.code === ErrorCode.MethodNotFound) throw error;
-    throw new McpError(ErrorCode.InternalError, 'internal_error');
+    return withCall(async () => failure(error));
   }
 });
