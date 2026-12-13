@@ -45,6 +45,7 @@ test.each([
   ['provider_credential', 'slack_token', 'xoxp-1234567890-1234567890-1234567890-' + 'a'.repeat(32)],
   ['provider_credential', 'google_api_key', 'AIza' + '9a_A-'.repeat(7)],
   ['auth_token', 'jwt', jwt],
+  ['auth_token', 'jwt', 'sessionid.' + jwt],
   ['auth_token', 'signed_session', 'connect.sid=s:' + 'b'.repeat(32) + '.' + 'c'.repeat(43)],
 ])('denies %s / %s (fixture %#) even in documentation', (type, code, value) => {
   expect(detectSecrets(value)).toEqual([{ type, code, confidence: 'high' }]);

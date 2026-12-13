@@ -13,7 +13,7 @@ function forms(value: string): Set<string> {
     const normalized = decoded.normalize('NFKC').replace(/\p{Cf}|\\(?=[_-])/gu, '');
     variants.add(normalized);
     if (normalized.includes('+')) variants.add(normalized.replace(/\+/g, ' '));
-    if (!normalized.includes('%')) break;
+    if (pass === 2 || !normalized.includes('%')) break;
     decoded = unescape(normalized);
     if (decoded === normalized) break;
   }

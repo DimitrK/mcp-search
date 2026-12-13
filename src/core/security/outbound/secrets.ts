@@ -33,7 +33,7 @@ function jsonObject(segment: string): Record<string, unknown> | undefined {
 
 function containsJwt(text: string): boolean {
   // Bound decoding work and require both JOSE metadata and a claims object.
-  const compact = /(?<![\w-])([\w-]{8,4096})\.([\w-]{3,65536})\.[\w-]{8,2048}(?![\w-])/g;
+  const compact = /(?<![\w-])([\w-]{8,4096})\.(?=([\w-]{3,65536})\.[\w-]{8,2048}(?![\w-]))/g;
   for (const [, header, claims] of text.matchAll(compact)) {
     const alg = jsonObject(header)?.alg;
     if (typeof alg === 'string' && alg && alg !== 'none' && jsonObject(claims)) return true;
