@@ -427,9 +427,10 @@ describe('readFromPage Integration', () => {
             sendProgress: refreshProgress,
           });
           expect(refreshLog.mock.calls.map(([line]) => JSON.parse(line))).toContainEqual(
-            expect.objectContaining({ reason: 'page_wait' })
+            expect.objectContaining({ reason: 'page_wait', correlationId: expect.stringMatching(/^mcp-[a-f0-9-]{36}$/) })
           );
           expect(JSON.stringify(refreshLog.mock.calls)).not.toContain(normalizedTestUrl);
+          expect(refreshProgress).not.toHaveBeenCalled();
           gate.resume();
           const [readResult, refreshedResult] = (await Promise.all([reader, refresh])).map(
             parseReadFromPageResult
