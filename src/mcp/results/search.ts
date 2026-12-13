@@ -74,26 +74,6 @@ function first(text: string) {
   return String.fromCodePoint(text.codePointAt(0)!);
 }
 
-// Higher-scoring provider fields are paid before the first reference can
-// distinguish tied providers. Include the real framing and first code point.
-function tieReference(base: SearchPlan, link: SearchLink) {
-  const { item } = link;
-  const refs = item.inPageMatchingReferences?.relevantChunks ?? [];
-  const fields = new Map<Field, string>();
-  for (const ref of [...refs].sort(rank)) {
-    if (!ref.text) continue;
-    if (rank(item, ref) < 0) {
-      if (item.title.length + item.snippet.length > 4 * effectiveLimits().sourceTokens) break;
-      fields.set('title', item.title);
-      fields.set('snippet', item.snippet);
-    }
-    fields.set(ref, first(ref.text));
-    if (fits(project(base, new Map([[link, fields]])).plan)) return ref;
-    fields.delete(ref);
-  }
-  return undefined;
-}
-
 function byLink(a: SearchLink, b: SearchLink) {
   return (
     compare(a.item.link, b.item.link) ||
@@ -140,51 +120,149 @@ function opening(o: Candidate) {
   return new Map([[o.field, first(o.text)]]);
 }
 
-function affordableOffers(base: SearchPlan, offers: Candidate[]) {
-  const ranked = offers.filter(o => {
+// A reservation is possible if one real opening for each missing query
+// fits alongside the actual winners. Try cheap openings first, backtracking
+// when a shared source, framing or rounding makes a combination impossible.
+function canComplete(base: SearchPlan, selected: Selection, groups: Candidate[][]) {
+  const represented = new Set([...selected.keys()].map(link => link.group));
+  const missing = groups.filter(group => !represented.has(group[0].link.group));
+  const trial = new Map(selected);
+  function visit(index: number): boolean {
     checkDeadline();
-    return o.text && fits(project(base, new Map([[o.link, opening(o)]])).plan);
-  });
-  const links = new Set(ranked.map(o => o.link));
-  const tie = new Map([...links].map(link => [link, tieReference(base, link)]));
-  return ranked.sort((a, b) => {
-    const order = rank(a, b, a.link.group - b.link.group);
-    if (order) return order;
-    if (a.id === undefined) {
-      const left = tie.get(a.link),
-        right = tie.get(b.link);
-      const refOrder = left && right ? rank(left, right) : Number(!!right) - Number(!!left);
-      if (refOrder) return refOrder;
+    if (!fits(project(base, trial).plan)) return false;
+    if (index === missing.length) return true;
+    for (const o of missing[index]) {
+      trial.set(o.link, opening(o));
+      if (visit(index + 1)) return true;
+      trial.delete(o.link);
     }
-    return byLink(a.link, b.link);
-  });
+    return false;
+  }
+  return visit(0);
 }
 
-// At the first shared byte protect only a real, affordable fallback.
-// Never preassign a contested source to one of its possible queries.
-function preferenceOpenings(groups: Candidate[][]) {
+// A plain one-byte provider field is already the smallest possible
+// opening on that link in both evidence and serialized bytes. This only
+// reduces equivalent feasibility probes, never the ranked offer list.
+function openings(group: Candidate[]) {
+  const cheapest = new Map<SearchLink, Candidate>();
+  for (const o of group) {
+    // One byte plus the two JSON quotes.
+    if (o.id === undefined && Buffer.byteLength(JSON.stringify(first(o.text))) === 3)
+      cheapest.set(o.link, o);
+  }
+  return group
+    .filter(o => !cheapest.has(o.link) || cheapest.get(o.link) === o)
+    .sort((a, b) => Buffer.byteLength(a.link.item.link) - Buffer.byteLength(b.link.item.link));
+}
+
+function preferenceOpenings(base: SearchPlan, groups: Candidate[][]) {
   if (groups.length < 2) return [];
-  const shared = new Set<string>();
-  const owners = new Map<string, number>();
-  for (const {
-    link: { group },
-    sourceId,
-  } of groups.flat()) {
-    if (owners.has(sourceId) && owners.get(sourceId) !== group) shared.add(sourceId);
-    owners.set(sourceId, group);
+  const empty: Selection = new Map();
+  const choices = groups
+    .map(openings)
+    .filter(group => group.length && canComplete(base, empty, [group]))
+    .sort((a, b) => a.length - b.length);
+  return choices.length > 1 && canComplete(base, empty, choices) ? choices : [];
+}
+
+function preceding(
+  ranked: Candidate[],
+  index: number,
+  { lengths, reserved }: ReturnType<typeof allocateOffers>
+) {
+  const held: Selection = new Map();
+  for (const [i, o] of ranked.entries()) {
+    // Earlier offers keep their measured prefixes. Other queries also
+    // retain their share of the preference, even at a lower score.
+    if (i >= index && o.link.group === ranked[index].link.group) continue;
+    const size = (i < index ? lengths : reserved).get(o);
+    if (!size) continue;
+    if (!held.has(o.link)) held.set(o.link, new Map());
+    held.get(o.link)!.set(o.field, o.text.slice(0, size));
   }
-  const minima: Candidate[] = [];
-  for (const group of groups) {
-    const choices = group
-      .filter(o => !shared.has(o.sourceId))
-      .sort(
-        (a, b) =>
-          Buffer.byteLength(a.link.item.link) - Buffer.byteLength(b.link.item.link) ||
-          Number(a.id !== undefined) - Number(b.id !== undefined)
-      );
-    if (choices.length) minima.push(choices[0]);
+  return held;
+}
+
+// A tied provider can use a reference only if its opening fits with the
+// higher-ranked prefixes and the link's own preceding fields. The reference
+// order comes from the same complete ranking used for allocation.
+function tieWinner(base: SearchPlan, held: Selection, links: Set<SearchLink>, refs: Candidate[]) {
+  for (const o of refs) {
+    const { link, field } = o;
+    if (!links.has(link)) continue;
+    checkDeadline();
+    const fields = new Map(held.get(link));
+    if (fields.has(field)) return link;
+    if (rank(link.item, o) < 0) {
+      const { title, snippet } = link.item;
+      if (title.length + snippet.length > 4 * effectiveLimits().sourceTokens) continue;
+      fields.set('title', title);
+      fields.set('snippet', snippet);
+    }
+    fields.set(field, first(o.text));
+    const trial = new Map(held);
+    trial.set(link, fields);
+    if (fits(project(base, trial).plan)) return link;
   }
-  return minima;
+  return undefined;
+}
+
+function allocateRanked(
+  base: SearchPlan,
+  links: SearchLink[],
+  offers: Candidate[],
+  selected: Selection
+) {
+  const ranked = offers
+    .filter(o => o.text)
+    .sort((a, b) => rank(a, b, a.link.group - b.link.group) || byLink(a.link, b.link));
+  const groups = () => base.payload.queries.map((_, i) => ranked.filter(o => o.link.group === i));
+  const choices = preferenceOpenings(base, groups());
+  const sources = links.map(link => link.source);
+  const allocate = () => {
+    selected.clear();
+    return allocateOffers(groups(), sources, preference =>
+      preference && choices.length
+        ? canComplete(base, selected, choices)
+        : fits(project(base, selected).plan)
+    );
+  };
+
+  // Measure actual prefixes first. Resolve tied providers in rank order,
+  // remeasuring after a change so later ties also pay for earlier winners.
+  let allocation = allocate();
+  const refs = ranked.filter(o => o.id !== undefined);
+  if (!refs.length) return allocation.lengths;
+  for (let i = 0; i < ranked.length; i++) {
+    const head = ranked[i];
+    if (
+      head.id !== undefined ||
+      (i > 0 && ranked[i - 1].link === head.link && ranked[i - 1].id === undefined)
+    )
+      continue;
+    let end = i + 1;
+    while (
+      end < ranked.length &&
+      ranked[end].link.group === head.link.group &&
+      !rank(head, ranked[end])
+    )
+      end++;
+    const tied = ranked.slice(i, end);
+    const pool = new Set(tied.map(o => o.link));
+    if (pool.size < 2) continue;
+    const held = preceding(ranked, i, allocation);
+    const winner = tieWinner(base, held, pool, refs);
+    if (!winner || winner === head.link) continue;
+    ranked.splice(
+      i,
+      tied.length,
+      ...tied.filter(o => o.link === winner),
+      ...tied.filter(o => o.link !== winner)
+    );
+    allocation = allocate();
+  }
+  return allocation.lengths;
 }
 
 export function selectSearch(
@@ -195,32 +273,14 @@ export function selectSearch(
   const links = candidates.filter(l => eligible(l.source));
   const selected: Selection = new Map();
   const offers = offersFor(links, selected);
-  const ranked = affordableOffers(base, offers);
-  const groups = base.payload.queries.map((_, i) => ranked.filter(o => o.link.group === i));
-  const minima = preferenceOpenings(groups);
-  const accepts = (preference: boolean) => {
-    const trial = new Map(selected);
-    if (preference) {
-      const represented = new Set([...selected.keys()].map(link => link.group));
-      for (const o of minima) {
-        if (!represented.has(o.link.group)) trial.set(o.link, opening(o));
-      }
-    }
-    return fits(project(base, trial).plan);
-  };
-  if (minima.length < 2 || !accepts(true)) minima.length = 0;
-  const lengths = allocateOffers(
-    groups,
-    links.map(l => l.source),
-    accepts
-  );
+  const lengths = allocateRanked(base, links, offers, selected);
   // Only after filling evidence may an empty item report a URL, miss or error.
   const remaining = links
     .filter(link => !selected.has(link))
     .sort((a, b) => rank(a.item, b.item, a.group - b.group) || byLink(a, b));
   for (const link of remaining) {
     selected.set(link, new Map());
-    if (!accepts(false)) {
+    if (!fits(project(base, selected).plan)) {
       selected.delete(link);
       omitted = true;
     }

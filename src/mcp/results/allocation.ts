@@ -105,7 +105,7 @@ function reserve(groups: Offer[][], allowed: Set<string>, fitsPreference: () => 
 }
 
 export function allocate(plan: Plan, groups: Offer[][]) {
-  return allocateOffers(groups, plan.sources, () => fits(plan));
+  return allocateOffers(groups, plan.sources, () => fits(plan)).lengths;
 }
 
 export function allocateOffers(
@@ -115,10 +115,12 @@ export function allocateOffers(
 ) {
   const allowed = new Set(sources.filter(eligible).map(s => s.sourceId));
   // A single search query has no competing floor. Grow in rank order directly.
-  const lengths =
+  const reserved =
     groups.length === 1 && groups[0][0]?.searchField
       ? new Map<Offer, number>()
       : reserve(groups, allowed, () => accepts(true));
+  // Search tie trials need to distinguish protected text from score growth.
+  const lengths = new Map(reserved);
   const allowance = effectiveLimits().sourceTokens * 4;
   const grow = (offer: Offer) => {
     checkDeadline();
@@ -147,5 +149,5 @@ export function allocateOffers(
     grow(offer);
     if (!offer.searchField && lengths.get(offer) !== offer.text.length) queue.length = 0;
   }
-  return lengths;
+  return { lengths, reserved };
 }
