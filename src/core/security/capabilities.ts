@@ -3,7 +3,7 @@ import type { Browser } from 'playwright';
 import { getEnvironment, type Environment } from '../../config/environment';
 import { BrowserFailureError, ControlError } from '../errors';
 import { flows, pinned } from './policy';
-import { checkDeadline, scope, onCancel } from './budget';
+import { checkDeadline, scope, onCancel, track, boundedCleanup, CleanupError } from './budget';
 
 type BrowserStatus = 'sandbox_unverified' | 'browser_missing' | 'verified' | 'probe_pending';
 const status = new WeakMap<Environment, BrowserStatus>();
@@ -90,16 +90,23 @@ export async function probeBrowser() {
   if (previous && previous !== 'probe_pending') return;
   if (probing.has(env)) return probing.get(env);
   const probe = (async () => {
-    let browser: Browser | undefined;
     try {
-      browser = await launch();
-      await assertSandbox(browser);
+      const browser = await launch();
+      try {
+        await assertSandbox(browser);
+      } finally {
+        await boundedCleanup(() => browser.close());
+      }
       status.set(env, 'verified');
       if (env === getEnvironment()) await capabilityChanged();
     } catch (error) {
-      status.set(env, permanentFailure(error) ?? 'probe_pending');
+      status.set(
+        env,
+        error instanceof CleanupError
+          ? 'sandbox_unverified'
+          : permanentFailure(error) ?? 'probe_pending'
+      );
     } finally {
-      await browser?.close().catch(() => {});
       probing.delete(env);
     }
   })();
@@ -118,12 +125,24 @@ export async function withBrowser<T>(work: (browser: Browser) => Promise<T>) {
     throw new ControlError('capability_unavailable');
   checkDeadline();
 
+  const env = getEnvironment();
   let closing: Promise<void> | undefined;
-  const close = () => (closing ??= launching.then(browser => browser.close()).catch(() => {}));
+  const close = () =>
+    (closing ??= track(
+      boundedCleanup(() =>
+        launching.then(
+          browser => browser.close(),
+          () => undefined
+        )
+      ).catch(error => {
+        status.set(env, 'sandbox_unverified');
+        if (getEnvironment() === env) void capabilityChanged();
+        throw error;
+      })
+    ));
   const launching = launch(Math.max(1, Math.min(10000, scope().end - performance.now())));
   const detach = onCancel(close);
   try {
-    const env = getEnvironment();
     let browser: Browser;
     try {
       browser = await launching;
@@ -142,7 +161,10 @@ export async function withBrowser<T>(work: (browser: Browser) => Promise<T>) {
     }
     return await work(browser);
   } finally {
-    await close();
-    detach();
+    try {
+      await close();
+    } finally {
+      detach();
+    }
   }
 }

@@ -28,6 +28,7 @@ import {
   Budget,
   browserRequest,
   withAcquisition,
+  onCancel,
 } from '../../src/core/security/budget';
 import { capabilityState, probeBrowser, withBrowser } from '../../src/core/security/capabilities';
 import * as addresses from '../../src/core/security/publicHttpUrl';
@@ -2208,3 +2209,74 @@ test.each(['brave', 'embedding'] as const)(
     await expect(withCall(read)).rejects.toThrow(/^HTTP 200$/);
   }
 );
+
+test('cleanup barrier reports a stalled release within a fixed grace period', async () => {
+  let finish!: () => void;
+  const release = new Promise<void>(resolve => {
+    finish = resolve;
+  });
+  const call = withCall(async () => {
+    onCancel(() => release);
+  });
+  try {
+    await expect(Promise.race([call, wait(800)])).rejects.toThrow('cleanup_failed');
+  } finally {
+    finish();
+    await call.catch(() => {});
+  }
+});
+
+test.each(['pending', 'rejected'])(
+  'a %s browser close reports failed termination on cancellation',
+  async kind => {
+    const b = fakeBrowser(
+      jest
+        .fn()
+        .mockResolvedValue(
+          'Seccomp-BPF sandbox Yes\nPID namespaces Yes\nYou are adequately sandboxed.'
+        )
+    );
+    jest.mocked(chromium.launch).mockResolvedValue(b);
+    await probeBrowser();
+    const close = jest.spyOn(b, 'close').mockImplementation(async () => {
+      if (kind === 'rejected') throw new Error('secretMarker');
+      await new Promise(() => {});
+    });
+    const call = withCall(
+      () => withPage(() => withBrowser(() => new Promise(() => {}))),
+      undefined,
+      { pageMs: 30 }
+    );
+    await expect(Promise.race([call, wait(800)])).rejects.toThrow('cleanup_failed');
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(capabilityState().capabilities.browserExtraction).toBe(false);
+  }
+);
+
+test('a rejected browser close cannot return a successful result', async () => {
+  const b = fakeBrowser(
+    jest
+      .fn()
+      .mockResolvedValue(
+        'Seccomp-BPF sandbox Yes\nPID namespaces Yes\nYou are adequately sandboxed.'
+      )
+  );
+  jest.mocked(chromium.launch).mockResolvedValue(b);
+  await probeBrowser();
+  jest.spyOn(b, 'close').mockRejectedValue(new Error('secretMarker'));
+  await expect(withPage(() => withBrowser(async () => 42))).rejects.toThrow('cleanup_failed');
+});
+
+test('probe cannot publish browser capability when close rejects', async () => {
+  const b = fakeBrowser(
+    jest
+      .fn()
+      .mockResolvedValue(
+        'Seccomp-BPF sandbox Yes\nPID namespaces Yes\nYou are adequately sandboxed.'
+      )
+  );
+  jest.mocked(chromium.launch).mockResolvedValue(b);
+  jest.spyOn(b, 'close').mockRejectedValue(new Error('secretMarker'));
+  await probeBrowser();
+  expect(capabilityState().capabilities.browserExtraction).toBe(false);
+});

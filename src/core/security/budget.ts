@@ -94,6 +94,7 @@ interface Scope {
   signal: AbortSignal;
   end: number;
   pending?: Set<Promise<unknown>>;
+  cleanupFailed?: boolean;
   page?: { requests: number };
 }
 const scopes = new AsyncLocalStorage<Scope>();
@@ -106,13 +107,39 @@ export function currentSignal() {
   return scopes.getStore()?.signal;
 }
 
+export class CleanupError extends Error {
+  constructor() {
+    super('cleanup_failed');
+  }
+}
+
+// One grace period for the entire drain, including nested cancellation.
+export async function boundedCleanup(release: () => Promise<unknown>) {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new CleanupError()), 700);
+      }),
+      release(),
+    ]);
+  } catch {
+    throw new CleanupError();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Register transport callbacks that outlive the operation that scheduled them.
 export function track<T>(operation: Promise<T>) {
   const current = scope();
   const pending = (current.pending ??= new Set());
   pending.add(operation);
   const remove = () => pending.delete(operation);
-  operation.then(remove, remove);
+  operation.then(remove, error => {
+    if (error instanceof CleanupError) current.cleanupFailed = true;
+    remove();
+  });
   return operation;
 }
 // Register the actual release operation in its owning scope, even when
@@ -121,7 +148,15 @@ export function onCancel(release: () => Promise<unknown>) {
   const signal = currentSignal();
   if (!signal) return () => {};
   const cancel = AsyncLocalStorage.bind(() => {
-    track(release());
+    track(
+      (async () => {
+        try {
+          await release();
+        } catch {
+          throw new CleanupError();
+        }
+      })()
+    );
   });
   signal.addEventListener('abort', cancel, { once: true });
   if (signal.aborted) cancel();
@@ -192,7 +227,12 @@ async function runTimed<T>(
     controller.abort(completed);
     // Detached application callbacks may never settle. Wait for their resources
     // and nested scopes, including releases registered during cancellation.
-    while (current.pending?.size) await Promise.allSettled([...current.pending]);
+    if (current.pending?.size) {
+      await boundedCleanup(async () => {
+        while (current.pending?.size) await Promise.allSettled([...current.pending]);
+      });
+    }
+    if (current.cleanupFailed) throw new CleanupError();
   }
 }
 export async function withCall<T>(
