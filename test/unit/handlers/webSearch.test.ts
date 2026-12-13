@@ -1146,6 +1146,7 @@ describe('search projection and admission', () => {
   type LinkFixture = {
     a: Match[];
     b: Match[];
+    expectedOutcome?: 'truncated' | 'complete';
     linkBytes?: number;
     limits?: { evidenceTokens?: number; resultTokens?: number; sourceTokens?: number };
     minimal?: boolean;
@@ -1173,11 +1174,17 @@ describe('search projection and admission', () => {
     const result = await withCall(run, undefined, limits);
     const body = JSON.parse(result.content[0].text);
     expect(body).toEqual(result.structuredContent);
-    expect(body.delivery).toMatchObject({
-      outcome: 'truncated',
-      budgetTruncated: true,
-      reason: 'continuation_unavailable',
-    });
+    if (fixture.expectedOutcome === 'complete') {
+      expect(body.delivery.outcome).toBe('complete');
+      expect(body.delivery).not.toHaveProperty('budgetTruncated');
+      expect(body.delivery).not.toHaveProperty('reason');
+    } else {
+      expect(body.delivery).toMatchObject({
+        outcome: 'truncated',
+        budgetTruncated: true,
+        reason: 'continuation_unavailable',
+      });
+    }
     const serialized = JSON.stringify(result);
     const returned = body.payload.queries[0].result.items;
     expect(returned).toMatchObject([
@@ -1191,7 +1198,7 @@ describe('search projection and admission', () => {
     const displays = returned.filter(
       (entry: typeof item) => entry.displayLink || entry.formattedUrl
     );
-    return { serialized, chunks, bytes, displays };
+    return { serialized, chunks, bytes, displays, returned };
   }
 
   async function bothOrders(fixture: LinkFixture, bytes: number, expected: Match[]) {
@@ -1233,11 +1240,40 @@ describe('search projection and admission', () => {
       await bothOrders({ ...tied, b: [apple, later], limits }, 7444, [hit]);
     });
 
-    test('#26 b beats a lower score sharing the open container on a', async () => {
-      const second = { ...later, score: 0.98 };
-      const third = { ...hit, id: 'c'.repeat(64), score: 0.97 };
-      await bothOrders({ a: [hit, third], b: [second], minimal: true }, 7872, [hit, second]);
-    });
+    test.each<[number, 'truncated' | 'complete', number]>([
+      [1968, 'truncated', 7872],
+      [1991, 'truncated', 7872],
+      [1992, 'complete', 7968],
+      [2000, 'complete', 7968],
+    ])(
+      '#26 b beats a lower score sharing the open container on a at %i tokens (%s, %i bytes)',
+      async (resultTokens, expectedOutcome, bytes) => {
+        const second = { ...later, score: 0.98 };
+        const third = { ...hit, id: 'c'.repeat(64), score: 0.97 };
+        const a = expectedOutcome === 'complete' ? [hit, third] : [hit];
+        const { returned } = await bothOrders(
+          {
+            a: [hit, third],
+            b: [second],
+            minimal: true,
+            limits: { resultTokens },
+            expectedOutcome,
+          },
+          bytes,
+          [...a, second]
+        );
+        expect(returned).toMatchObject([
+          {
+            link: expect.stringContaining('/doca'),
+            inPageMatchingReferences: { relevantChunks: a },
+          },
+          {
+            link: expect.stringContaining('/docb'),
+            inPageMatchingReferences: { relevantChunks: [second] },
+          },
+        ]);
+      }
+    );
 
     test('#27 display fields follow the best retained reference with default minimal', async () => {
       const { displays } = await bothOrders(headed, 3756, [headed.a[0], later]);

@@ -105,15 +105,19 @@ function byLink(a: SearchLink, b: SearchLink) {
 }
 
 // Compare all mandatory hits before any optional path or label.
-// Only copies of the same field key compete for an occurrence.
-function byCopy(a: SearchLink, b: SearchLink) {
-  const left = a.item.inPageMatchingReferences?.relevantChunks ?? [];
-  const right = b.item.inPageMatchingReferences?.relevantChunks ?? [];
+function byMandatoryHits(left: Reference[], right: Reference[]) {
   for (let i = 0; i < Math.min(left.length, right.length); i++) {
     const order = rankEvidence(left[i], right[i]);
     if (order) return order;
   }
-  return right.length - left.length || byLink(a, b);
+  return right.length - left.length;
+}
+
+// Only copies of the same field key compete for an occurrence.
+function byCopy(a: SearchLink, b: SearchLink) {
+  const left = a.item.inPageMatchingReferences?.relevantChunks ?? [];
+  const right = b.item.inPageMatchingReferences?.relevantChunks ?? [];
+  return byMandatoryHits(left, right) || byLink(a, b);
 }
 
 function orderedFields(links: SearchLink[], queries: string[]): Candidate[] {
@@ -474,13 +478,15 @@ function display(
       if (indices.length === 1) continue;
       const copies = indices
         .map(i => result.items[i])
-        .sort(
-          (a, b) =>
-            rank(
-              a.inPageMatchingReferences?.relevantChunks[0] ?? a,
-              b.inPageMatchingReferences?.relevantChunks[0] ?? b
-            ) || compare(JSON.stringify(a), JSON.stringify(b))
-        );
+        .sort((a, b) => {
+          const left = a.inPageMatchingReferences?.relevantChunks;
+          const right = b.inPageMatchingReferences?.relevantChunks;
+          return (
+            (left && right && byMandatoryHits(left, right)) ||
+            rank(left?.[0] ?? a, right?.[0] ?? b) ||
+            compare(JSON.stringify(a), JSON.stringify(b))
+          );
+        });
       indices.forEach((index, i) => {
         result.items[index] = copies[i];
       });

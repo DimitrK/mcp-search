@@ -1312,6 +1312,35 @@ describe('physical provider copies', () => {
     }
   });
 
+  test.each(['b', 'c'])(
+    '#60 duplicate rows keep mandatory order when headings fit, aa on %s',
+    async first => {
+      const group = ['b', 'c'].map(id =>
+        link(
+          'A',
+          24,
+          [
+            { ...ref('a'), sectionPath: [id === first ? 'aa' : 'zz'] },
+            ref(id, id === 'b' ? 0.98 : 0.97),
+          ],
+          0.995
+        )
+      );
+      for (const entries of [group, group.map(e => ({ ...e, refs: [...e.refs].reverse() }))]) {
+        for (const evidenceTokens of [16, 17]) {
+          const pair = await orders([entries], { sourceTokens: 17, evidenceTokens });
+          for (const r of pair) {
+            const rows = items(r).map(chunksOf);
+            expect(rows.map(row => row.map(c => c.id[0]).join(''))).toEqual(['ab', 'ac']);
+            expect(rows.map(row => row[0].sectionPath)).toEqual(
+              evidenceTokens === 16 ? [undefined, undefined] : group.map(e => e.refs[0].sectionPath)
+            );
+          }
+        }
+      }
+    }
+  );
+
   test.each([false, true])(
     '#58 first visible heading keeps its label, crossed titles %s',
     async crossed => {

@@ -830,7 +830,7 @@ The comparison used Git objects through a temporary Jest transform, without a ch
 
 | Earlier parent | #55 residual | #57 winners | #58 | #59 |
 | --- | --- | --- | --- | --- |
-| b456331 | All three failed | ac or ab by path | aa/A | a/A |
+| b456331 | All three failed | ab or ac by arrival order under either heading assignment | aa/A | a/A |
 | 757a9da | All three failed | ac or ab by path | zz/A | a/Z on the other provider |
 | 7535b36 | All three failed | ab throughout | zz/A | No a/Z |
 | 20098e8 | All three failed | ac or ab by path | zz/A | a/Z on the other provider |
