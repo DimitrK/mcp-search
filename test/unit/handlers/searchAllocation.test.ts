@@ -1167,6 +1167,13 @@ describe('I1b ordering and capacity', () => {
 describe('physical provider copies', () => {
   const offer = (id: string, score = 0.99) => link('A', 24, [ref(id, score)], 0.995);
 
+  test('#47 paid copies are sorted by delivered evidence only after a failed opening', async () => {
+    const first = link('A', 25, [ref('a', 0.99, '🍏'), ref('c', 0.97, 'x')], 0.995);
+    const second = link('A', 25, [ref('b', 0.98, 'x')], 0.995);
+    const pair = await orders([[first, second]], { sourceTokens: 14, evidenceTokens: 14 });
+    expect(pair.map(winners)).toEqual(['bc', 'bc']);
+  });
+
   test('#53 a higher-scored reference keeps its own title and snippet', async () => {
     const pair = await orders([[offer('a', 0.999), offer('b')]], {
       sourceTokens: 13,
@@ -1447,7 +1454,7 @@ function extendsDelivery(previous: Item[][], next: Item[][]) {
   return previous.every((group, i) => match(group, next[i]));
 }
 
-test('settlement permutations preserve ownership and adjacent delivery prefixes', async () => {
+async function checkPermutations() {
   const seed = 14056;
   const trace = jest.spyOn(order, 'rankSearch');
   const limits = budget.effectiveLimits;
@@ -1498,6 +1505,21 @@ test('settlement permutations preserve ownership and adjacent delivery prefixes'
           if (prior && !extendsDelivery(prior, actual)) fail('prefix', pool - 1);
           previous.set(variant, actual);
           if (actual.flat().some(i => i.snippet)) snippets.add(variant);
+          else if (groups.length > 1) {
+            // These compact fixtures have spare wire and one-byte snippets.
+            // Check each delivery separately, including truncated responses.
+            const used = new Map<string, number>();
+            const cost = evidence(reply.structuredContent.payload, used);
+            for (const [i, group] of actual.entries()) {
+              for (const item of group) {
+                if (!groups[i].some(e => e.raw.link === item.link && e.raw.title === item.title))
+                  continue;
+                const bytes = used.get(item.sourceId)!;
+                if (bytes < 4 * sourceTokens && (bytes % 4 || pool > cost.tokens))
+                  fail('affordable snippet');
+              }
+            }
+          }
         }
         effective.mockImplementation(limits);
         if (pool === ceiling && snippets.size !== variants.length) fail('snippets');
@@ -1508,19 +1530,23 @@ test('settlement permutations preserve ownership and adjacent delivery prefixes'
     effective.mockRestore();
     trace.mockRestore();
   }
-  if (failures.size)
-    throw new Error(
-      JSON.stringify({
-        seed,
-        swept,
-        calls,
-        failed: new Set([...failures.values()].flatMap(values => [...values])).size,
-        failures: Object.fromEntries(
-          [...failures].map(([reason, values]) => [reason, [...values]])
-        ),
-      })
-    );
-}, 180000);
+  expect({ swept, calls }).toEqual({ swept: 3447, calls: 15227 });
+  return failures;
+}
+
+describe('settlement permutations', () => {
+  let failures: Awaited<ReturnType<typeof checkPermutations>>;
+  beforeAll(async () => {
+    failures = await checkPermutations();
+  }, 240000);
+
+  test.each(['rank', 'permutation', 'prefix', 'affordable snippet', 'snippets'])(
+    'seed 14056 has no %s failures by fixture/pool',
+    reason => {
+      expect([...(failures.get(reason) ?? [])]).toEqual([]);
+    }
+  );
+});
 
 describe('fixed search field caps', () => {
   test.each([-1, 0, 1])('a whole path shares one 3200-byte cap, delta %i', async delta => {
