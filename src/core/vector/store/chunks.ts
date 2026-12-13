@@ -1,4 +1,4 @@
-import { validateVector } from '../validateVector';
+import { boundedCosine, unitVector, validateVector } from '../validateVector';
 import { EmbeddingError } from '../../../mcp/errors';
 import { chargeStoredChunks } from '../../content/chunkBudget';
 import { randomUUID } from 'node:crypto';
@@ -85,7 +85,7 @@ export async function replaceChunksForUrl(
   const rows = new Map<string, ChunkRow>();
   for (const chunk of chunks) {
     // Repeated text in the same section has the same ID. Keep its first position.
-    validateVector(chunk.embedding, opts?.embeddingConfig?.dimension);
+    validateVector(chunk.embedding, dimension);
     if (!rows.has(chunk.id)) rows.set(chunk.id, { ...chunk, url });
   }
 
@@ -142,7 +142,12 @@ async function writeChunkBatches(
         const timestamp = ordered
           ? `, CURRENT_TIMESTAMP::TIMESTAMP + INTERVAL ${start + index} MICROSECOND`
           : '';
-        const embedding = `[${chunk.embedding.join(', ')}]::FLOAT[${embeddingDim}]`;
+        // The unranked CRUD writer accepts an all-zero placeholder. It
+        // invalidates admission, and stores no vector for that row.
+        const embedding =
+          !ordered && chunk.embedding.every(n => n === 0)
+            ? 'NULL'
+            : `[${unitVector(chunk.embedding, embeddingDim).join(', ')}]::FLOAT[${embeddingDim}]`;
         return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, ${embedding}${timestamp})`;
       })
       .join(', ');
@@ -170,8 +175,8 @@ export async function similaritySearch(
 ): Promise<SimilarChunkRow[]> {
   const dimension = admittedIndexDimension(url);
   if (!dimension) return [];
-  validateVector(embedding, dimension);
-  const embeddingLiteral = `[${embedding.join(', ')}]::DOUBLE[${dimension}]`;
+  const query = unitVector(embedding, dimension);
+  const embeddingLiteral = `[${query.join(', ')}]::DOUBLE[${dimension}]`;
   const pool = await getPool();
   // Rebuilds use the same transaction queue. Read the hash and width in the
   // ranking snapshot, since a queued replacement can preserve the hash.
@@ -190,9 +195,7 @@ export async function similaritySearch(
       (document.embedding_dim != null && Number(document.embedding_dim) !== dimension)
     )
       throw new EmbeddingError('Index dimension changed during ranking');
-    // Components must be finite and the vector nonzero at FLOAT storage precision.
-    // Compute cosine in DOUBLE on both sides so squared norms cannot underflow
-    // or overflow for admitted vectors, matching transient arithmetic.
+    // Accumulate both unit directions in DOUBLE after FLOAT quantization.
     const sql = `SELECT id, text, section_path,
        1 - (embedding::DOUBLE[${dimension}] <=> ${embeddingLiteral}) AS score
      FROM chunks
@@ -200,7 +203,9 @@ export async function similaritySearch(
      ORDER BY score DESC, created_at, id
      LIMIT $2`;
     const rows = await promisifyAll<SimilarChunkRow>(conn, sql, [url, limit]);
-    return eligibleRecord('index:' + url, identity) ? rows : [];
+    return eligibleRecord('index:' + url, identity)
+      ? rows.map(row => ({ ...row, score: boundedCosine(row.score) }))
+      : [];
   });
 }
 

@@ -40,9 +40,10 @@ export async function ensureEmbeddingConfigOnConnection(
         conn,
         `SELECT value FROM meta WHERE key='embedding_model'`
       );
-      const dimRows = await promisifyAll<{ value: string }>(
+      const dimRows = await promisifyAll<{ value: string; format: string | null }>(
         conn,
-        `SELECT value FROM meta WHERE key='embedding_dim'`
+        `SELECT value, (SELECT value FROM meta WHERE key='embedding_format') AS format
+         FROM meta WHERE key='embedding_dim'`
       );
 
       requireRetention();
@@ -53,23 +54,14 @@ export async function ensureEmbeddingConfigOnConnection(
         throw new DatabaseError('model mismatch');
       }
 
-      // Dimension mismatch with same model indicates configuration change
-      // With per-model DBs, we can safely recreate without losing other models' data
-      if (existingDim !== undefined && existingDim !== dimension) {
-        log?.warn(
-          { existingDim, newDim: dimension, modelName },
-          `Embedding dimension changed for model ${modelName} - recreating chunks table. ` +
-            `This will delete all cached embeddings for this model.`
-        );
-        // The replacement table discards every URL's index for this model.
-        // Remove its cached metadata and validators in the same transaction.
-        await promisifyRun(conn, 'DELETE FROM documents');
-      }
-
-      // Handle chunks table creation/recreation
-      const needsChunksTable = existingDim === undefined || existingDim !== dimension;
-
+      // Raw FLOAT rows cannot be repaired by normalizing the stored values.
+      // Replace the model cache and its validators in the indexing transaction.
+      const needsChunksTable = existingDim !== dimension || dimRows[0]?.format !== 'unit-v1';
       if (needsChunksTable) {
+        if (existingDim !== undefined) {
+          log?.warn({ existingDim, dimension, modelName }, 'Rebuilding embedding index');
+          await promisifyRun(conn, 'DELETE FROM documents');
+        }
         if (existingDim === undefined) {
           log?.info({ dimension, modelName }, 'Creating chunks table for new model');
         }
@@ -103,12 +95,16 @@ export async function ensureEmbeddingConfigOnConnection(
           ['embedding_model', modelName]
         );
       }
-      if (existingDim === undefined || existingDim !== dimension) {
+      if (needsChunksTable) {
         await promisifyRunParams(
           conn,
           `INSERT INTO meta(key, value) VALUES (?, ?)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
           ['embedding_dim', String(dimension)]
+        );
+        await promisifyRun(
+          conn,
+          `INSERT OR REPLACE INTO meta(key, value) VALUES ('embedding_format', 'unit-v1')`
         );
       }
       return needsChunksTable;
@@ -131,7 +127,7 @@ export async function clearEmbeddingConfig(opts?: { correlationId?: string }): P
         await promisifyRun(conn, `DROP TABLE IF EXISTS chunks;`);
         await promisifyRun(
           conn,
-          `DELETE FROM meta WHERE key IN ('embedding_model','embedding_dim')`
+          `DELETE FROM meta WHERE key IN ('embedding_model','embedding_dim','embedding_format')`
         );
 
         log?.info({}, 'Cleared embedding configuration and chunks table');

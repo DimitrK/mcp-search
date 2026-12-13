@@ -4,7 +4,7 @@ import {
   allPathsMissed,
   type SemanticAttempts,
 } from '../core/similarity/retrieval';
-import { validateVector } from '../core/vector/validateVector';
+import { boundedCosine, unitVector } from '../core/vector/validateVector';
 import { ceilings } from '../core/security/limits';
 import { requireLimit, type Budget } from '../core/security/budget';
 import { textBytes } from '../core/content/textBytes';
@@ -172,19 +172,22 @@ async function rankTransient(
     const texts = chunks.map(c => c.text);
     const prepare = (docs: number[][]) => {
       const dimension = docs[0]?.length;
-      for (const v of docs) validateVector(v, dimension);
-      return { docs, dimension, norms: docs.map(v => Math.sqrt(dot(v, v))) };
+      const units = docs.map(v => unitVector(v, dimension));
+      return { docs: units, dimension, norms: units.map(v => Math.sqrt(dot(v, v))) };
     };
     const shared = queries.length > 1 ? prepare(await provider.embed(texts)) : undefined;
     return await settleQueries(queries, async query => {
-      const [q, ...mixed] = shared
+      const [queryVector, ...mixed] = shared
         ? await provider.embed([query], 1, shared.dimension)
         : await provider.embed([query, ...texts], 1);
       const { docs, dimension, norms } = shared ?? prepare(mixed);
-      validateVector(q, dimension);
+      const q = unitVector(queryVector, dimension);
       const norm = Math.sqrt(dot(q, q));
       return chunks
-        .map((chunk, j) => ({ ...chunk, score: dot(q, docs[j]) / (norm * norms[j]) }))
+        .map((chunk, j) => ({
+          ...chunk,
+          score: boundedCosine(dot(q, docs[j]) / (norm * norms[j])),
+        }))
         .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
         .sort((a, b) => b.score - a.score)
         .slice(0, max);
