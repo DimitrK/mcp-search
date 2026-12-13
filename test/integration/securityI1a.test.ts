@@ -2701,3 +2701,131 @@ test('chunk upsert revokes every prior ID owner and supplied URL across batches'
     expect(urls.map(url => hasDecision('index:' + url))).toEqual([false, false, false, true]);
     expect(await similaritySearch(urls[3], [1, 0], 1, 2)).toMatchObject([{ text: urls[3] }]);
   }));
+
+const storedChunk = {
+  id: 'one',
+  text: 'π'.repeat(12),
+  sectionPath: ['a', 'β'],
+  tokens: 3,
+  overlapTokens: 0,
+};
+
+test.each(['chunks', 'text', 'path'])(
+  'direct storage rejects excessive %s before embedding',
+  async limit =>
+    withStore(async () => {
+      const provider = embedder('http://127.0.0.1');
+      const embed = jest.spyOn(provider, 'embed').mockResolvedValue([
+        [1, 0],
+        [1, 0],
+      ]);
+      const service = new EmbeddingIntegrationService(provider);
+      const input =
+        limit === 'chunks'
+          ? [storedChunk, { ...storedChunk, id: 'two' }]
+          : [{ ...storedChunk, sectionPath: limit === 'text' ? [] : storedChunk.sectionPath }];
+      await expect(
+        withCall(
+          () => service.storeWithEmbeddings('https://example.test/', input),
+          undefined,
+          limit === 'chunks' ? { chunks: 1 } : { textBytes: limit === 'text' ? 23 : 29 }
+        )
+      ).rejects.toThrow('limit_exceeded');
+      expect(embed).not.toHaveBeenCalled();
+      expect(hasDecision('index:https://example.test/')).toBeFalsy();
+    })
+);
+
+test('direct storage snapshots the charged text and path and counts HTTP vectors once', async () =>
+  withStore(async settings => {
+    const chunk = { ...storedChunk, sectionPath: [...storedChunk.sectionPath] };
+    const endpoint = await fixture((_req, res) => {
+      chunk.text = 'changed'.repeat(100);
+      chunk.sectionPath.push('changed');
+      res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+    });
+    configure({ ...settings, EMBEDDING_SERVER_URL: endpoint });
+    await authorizeEndpoints();
+    const service = new EmbeddingIntegrationService(embedder(endpoint));
+    const url = 'https://example.test/';
+    await withCall(
+      async () => {
+        await service.storeWithEmbeddings(url, [chunk]);
+        expect(scope().budget.used).toMatchObject({ chunks: 1, textBytes: 37, embeddingInputs: 1 });
+        expect(await getAllChunksByUrl(url)).toMatchObject([
+          { text: storedChunk.text, section_path: 'a > β' },
+        ]);
+      },
+      undefined,
+      { chunks: 1, textBytes: 37 }
+    );
+  }));
+
+test('prepared chunks reach storage once at the exact chunk limit', async () =>
+  withStore(async () => {
+    const url = 'https://example.test/';
+    const provider = embedder('http://127.0.0.1');
+    const embed = jest.spyOn(provider, 'embed').mockResolvedValue([[1, 0]]);
+    const service = new EmbeddingIntegrationService(provider);
+    await withCall(
+      async () => {
+        const prepared = await preparePage(
+          '<article>' + 'evidence '.repeat(24) + '</article>',
+          url,
+          false,
+          512
+        );
+        expect(scope().budget.used.chunks).toBe(1);
+        await service.storeWithEmbeddings(url, prepared.chunks);
+        expect(scope().budget.used.textBytes).toBe(prepared.bytes + 7);
+        await expect(service.storeWithEmbeddings(url, prepared.chunks)).rejects.toThrow(
+          'limit_exceeded'
+        );
+        expect(embed).toHaveBeenCalledTimes(1);
+      },
+      undefined,
+      { chunks: 1 }
+    );
+  }));
+
+test.each(['replace', 'upsert'])(
+  'raw %s enforces the chunk allowance without an embedding caller',
+  async method =>
+    withStore(async () => {
+      const url = 'https://example.test/';
+      await ensureEmbeddingConfig('model', 2);
+      const rows = ['one', 'two'].map(id => ({ id, url, text: id, tokens: 1, embedding: [1, 0] }));
+      await expect(
+        withCall(
+          () => (method === 'replace' ? replaceChunksForUrl(url, rows) : upsertChunks(rows)),
+          undefined,
+          { chunks: 1 }
+        )
+      ).rejects.toThrow('limit_exceeded');
+      expect(
+        await (await getPool()).withConnection(conn => promisifyAll(conn, 'SELECT id FROM chunks'))
+      ).toEqual([]);
+    })
+);
+
+test('growth after preparation is debited before embedding', async () =>
+  withStore(async () => {
+    const url = 'https://example.test/';
+    const provider = embedder('http://127.0.0.1');
+    const embed = jest.spyOn(provider, 'embed').mockResolvedValue([[1, 0]]);
+    await withCall(async () => {
+      const prepared = await preparePage(
+        '<article>' + 'evidence '.repeat(24) + '</article>',
+        url,
+        false,
+        512
+      );
+      const budget = scope().budget;
+      budget.charge('textBytes', budget.remaining('textBytes') - 7);
+      prepared.chunks[0].text += 'π'.repeat(4);
+      await expect(
+        new EmbeddingIntegrationService(provider).storeWithEmbeddings(url, prepared.chunks)
+      ).rejects.toThrow('limit_exceeded');
+      expect(embed).not.toHaveBeenCalled();
+    });
+  }));

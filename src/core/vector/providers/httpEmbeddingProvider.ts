@@ -1,3 +1,4 @@
+import { chargeEmbeddingBatch } from '../../content/chunkBudget';
 import { EmbeddingProvider, EmbeddingProviderConfig } from '../embeddingProvider';
 import { EmbeddingError } from '../../../mcp/errors';
 import { withTiming, createChildLogger, generateCorrelationId } from '../../../utils/logger';
@@ -89,10 +90,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
         const batchResult = await withTiming(log, 'embedding.batch', () =>
           this.embedBatch(batch, Math.min(batch.length, Math.max(0, queryCount - results.length)))
         );
-        // Retained vector arrays share the text reservation with other payloads.
-        // Subsequent batches replace the two adjoining brackets with one comma.
-        const bytes = Buffer.byteLength(JSON.stringify(batchResult)) - (results.length ? 1 : 0);
-        budget.charge('textBytes', bytes);
+        chargeEmbeddingBatch(batchResult, results.length === 0);
         results.push(...batchResult);
       }
       return results;

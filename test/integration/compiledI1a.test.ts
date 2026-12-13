@@ -258,3 +258,32 @@ test.each(['thread', 'process'])(
     ).toEqual([]);
   }
 );
+
+test('chunk-only script stops inside chunking at the configured ceiling', async () => {
+  const invoke = (limit: string) =>
+    run(
+      process.execPath,
+      [
+        '--import',
+        join(process.cwd(), 'test/fixtures/scriptPage.mjs'),
+        'scripts/run-extract-content.mjs',
+        page,
+        '--chunk',
+        '--quiet',
+        '--max-tokens',
+        '32',
+      ],
+      { cwd: root, env: { ...process.env, ...approved, MAX_CHUNKS: limit, TWO_PARAGRAPHS: '1' } }
+    );
+  const allowed = await invoke('2');
+  expect(allowed.stderr).toContain('chunker returned 2');
+  expect(allowed.stderr).toContain('charged 2 chunks');
+  const denied = invoke('1');
+  await expect(denied).rejects.toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining('limit_exceeded'),
+  });
+  await expect(denied).rejects.toMatchObject({
+    stderr: expect.not.stringContaining('chunker returned'),
+  });
+});

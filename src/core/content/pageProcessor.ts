@@ -1,3 +1,4 @@
+import { chargePreparedChunks } from './chunkBudget';
 import { textBytes } from './textBytes';
 import { canExtractInline } from './inlineExtraction';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
@@ -147,11 +148,12 @@ async function processPage(job: Job, render: () => Promise<ExtractionResult>) {
   const chunks = job.find
     ? []
     : semanticChunker.chunk(extraction, { maxTokens, overlapPercentage: 15, maxChunks }, url);
+  const pageBytes = bytes;
   for (const chunk of chunks) {
     bytes += textBytes(chunk.text) + textBytes(chunk.sectionPath.join(' > '));
     requireLimit(bytes <= maxText);
   }
-  return { extraction, metadata, chunks, bytes };
+  return { extraction, metadata, chunks, bytes, pageBytes };
 }
 
 type Processed = Awaited<ReturnType<typeof processPage>>;
@@ -304,7 +306,7 @@ export async function preparePage(
     }
     throw error;
   });
-  budget.charge('textBytes', result.bytes);
-  budget.charge('chunks', result.chunks.length);
+  budget.charge('textBytes', result.pageBytes);
+  chargePreparedChunks(result.chunks);
   return result;
 }

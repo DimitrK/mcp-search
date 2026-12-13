@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { withCall } from '../dist/core/security/budget.js';
+import { chargePreparedChunks } from '../dist/core/content/chunkBudget.js';
+import { scope, withCall } from '../dist/core/security/budget.js';
 import { authorizeEndpoints } from '../dist/core/security/policy.js';
 import { extractContent } from '../dist/core/content/htmlContentExtractor.js';
 import { semanticChunker } from '../dist/core/content/chunker.js';
@@ -320,11 +321,12 @@ async function main() {
     let embeddings = null;
     if (options.chunk) {
       console.error(`[extract-content] Chunking content...`);
-      const chunkingOptions = {};
+      const chunkingOptions = { maxChunks: scope().budget.remaining('chunks') };
       if (options.maxTokens) chunkingOptions.maxTokens = options.maxTokens;
       if (options.overlapPercentage) chunkingOptions.overlapPercentage = options.overlapPercentage;
 
       chunks = semanticChunker.chunk(extractionResult, chunkingOptions, url);
+      chargePreparedChunks(chunks);
       console.error(`[extract-content] Generated ${chunks.length} chunks`);
 
       // Generate embeddings and store in vector database if requested

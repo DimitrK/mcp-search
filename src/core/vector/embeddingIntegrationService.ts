@@ -3,6 +3,7 @@ import { checkDeadline, withCall, scope } from '../security/budget';
 import { ControlError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
 import { getDocument, replaceChunksForUrl, similaritySearch, type DocumentRow } from './store';
+import { prepareEmbeddingRows } from '../content/chunkBudget';
 import type { ContentChunk } from '../content/chunker';
 import type { SimilarChunkRow } from './store/chunks';
 import { createChildLogger, withTiming, generateCorrelationId } from '../../utils/logger';
@@ -59,7 +60,9 @@ export class EmbeddingIntegrationService {
         );
 
         // Step 1: Generate embeddings for all chunk texts
-        const chunkTexts = chunks.map(chunk => chunk.text);
+        // Snapshot the paid representation before handing control to the provider.
+        const chunkRows = prepareEmbeddingRows(chunks);
+        const chunkTexts = chunkRows.map(chunk => chunk.text);
         let embeddings: number[][];
 
         try {
@@ -80,13 +83,9 @@ export class EmbeddingIntegrationService {
         const modelName = this.embeddingProvider.getModelName();
         const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
 
-        const chunkRows = chunks.map((chunk, index) => ({
-          id: chunk.id,
-          section_path: chunk.sectionPath.length > 0 ? chunk.sectionPath.join(' > ') : undefined,
-          text: chunk.text,
-          tokens: chunk.tokens,
-          embedding: embeddings[index],
-        }));
+        chunkRows.forEach((row, index) => {
+          row.embedding = embeddings[index];
+        });
 
         try {
           requireIndex();

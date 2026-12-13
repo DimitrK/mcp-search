@@ -1,3 +1,4 @@
+import { chargeStoredChunks } from '../../content/chunkBudget';
 import { randomUUID } from 'node:crypto';
 import { getEnvironment } from '../../../config/environment';
 import {
@@ -37,6 +38,8 @@ export async function upsertChunks(
 ): Promise<void> {
   requireRetention();
   if (chunks.length === 0) return;
+  chunks = chunks.map(chunk => ({ ...chunk }));
+  chargeStoredChunks(chunks);
 
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
@@ -71,6 +74,7 @@ export async function replaceChunksForUrl(
 ): Promise<void> {
   requireRetention();
   const deployment = getEnvironment();
+  chargeStoredChunks(chunks);
   const identity = opts?.document?.content_hash ?? randomUUID();
   const rows = new Map<string, ChunkRow>();
   for (const chunk of chunks) {
