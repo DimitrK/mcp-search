@@ -1,4 +1,4 @@
-import { capabilityState } from '../core/security/capabilities';
+import { capabilityState, retryBrowserProbe } from '../core/security/capabilities';
 import { withCall, checkDeadline } from '../core/security/budget';
 import { flows } from '../core/security/policy';
 import { toolErrorResult } from '../core/errors';
@@ -59,6 +59,7 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
   const childLogger = createChildLogger(correlationId);
 
   childLogger.debug('Listing available tools');
+  if (capabilityState().reasons?.screenshots === 'probe_pending') await retryBrowserProbe();
 
   return {
     _meta: capabilityState(),
@@ -81,7 +82,7 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
     ].filter(
       tool =>
         (tool.name !== 'web.screenshot' || capabilityState().capabilities.screenshots) &&
-        (tool.name !== 'web.search' || flows().search)
+        (tool.name !== 'web.search' || (flows().search && !capabilityState().reasons?.search))
     ),
   };
 });

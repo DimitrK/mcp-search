@@ -97,15 +97,20 @@ async function pin(raw: string): Promise<Endpoint> {
 export function embeddingUrl(base: string) {
   return new URL(base).href.replace(/\/$/, '') + '/v1/embeddings';
 }
+export function pinned(op: Operation) {
+  return !!approved.get(getEnvironment())?.[op];
+}
 export async function authorizeEndpoints() {
   const env = getEnvironment();
-  if (approved.has(env)) return;
   const policy = flows(env);
-  const deployment: Deployment = {};
-  approved.set(env, deployment);
   const authorize = async (op: Operation, url: string) => {
     try {
-      deployment[op] = await pin(url);
+      if (approved.get(env)?.[op]) return;
+      const endpoint = await pin(url);
+      // Publish only resolved operations. Never change an existing pin on retry.
+      const resolved = approved.get(env) ?? {};
+      resolved[op] ??= endpoint;
+      approved.set(env, resolved);
     } catch {
       return op;
     }

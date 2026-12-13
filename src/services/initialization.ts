@@ -1,4 +1,4 @@
-import { probeBrowser, capabilityState } from '../core/security/capabilities';
+import { onBrowserChange, probeBrowser, capabilityState } from '../core/security/capabilities';
 import { mcpServer } from '../mcp/mcpServer';
 import { authorizeEndpoints, flows } from '../core/security/policy';
 import { validateEnvironment } from '../config/environment';
@@ -15,6 +15,9 @@ export class InitializationService {
       // Initialize data directory structure
       logger.info('Initializing data directory structure');
       await authorizeEndpoints().catch(() => logger.error({ reason: 'endpoint_denied' }));
+      onBrowserChange(async () => {
+        if (mcpServer.getClientVersion()) await mcpServer.sendToolListChanged();
+      });
       await probeBrowser();
       if (mcpServer.getClientVersion()) await mcpServer.sendToolListChanged();
       else mcpServer.registerCapabilities({ experimental: { 'mcp-search': capabilityState() } });

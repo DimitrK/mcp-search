@@ -819,3 +819,77 @@ test.each(['inline', 'worker'])('round cancelled %s transaction never commits', 
   expect(sqls).toEqual(['BEGIN', expect.stringMatching(/ROLLBACK|retire/)]);
   await pool.close();
 });
+
+test('round pins are retried and failed operations are absent from discovery', async () => {
+  jest.spyOn(mcpServer, 'getClientVersion').mockReturnValue(undefined);
+  const lookup = jest
+    .spyOn(dns as { lookup: LookupFunction }, 'lookup')
+    .mockImplementation((_h, _o, done) => done(new Error('failed'), []));
+  configure({
+    ...trusted,
+    EMBEDDING_SERVER_URL: 'https://embed.test',
+    ALLOW_SEARCH_DISCLOSURE: 'true',
+    SEARCH_PROVIDER_URL: 'https://search.test',
+  });
+  await new InitializationService().initialize();
+  expect(capabilityState()).toMatchObject({
+    capabilities: { semanticSearch: false },
+    reasons: { semanticSearch: 'endpoint_denied', search: 'endpoint_denied' },
+  });
+  await expect(authorizeEndpoints()).rejects.toThrow('endpoint_denied');
+  expect(lookup).toHaveBeenCalledTimes(4);
+  lookup.mockImplementation((_h, _o, done) => done(null, [{ family: 4, address: '127.0.0.1' }]));
+  await authorizeEndpoints();
+  expect(capabilityState().capabilities.semanticSearch).toBe(true);
+});
+test('round full Chromium is selected for sandbox reports', async () => {
+  await probeBrowser();
+  expect(chromium.launch).toHaveBeenCalledWith(
+    expect.objectContaining({ channel: 'chromium', chromiumSandbox: true, headless: true })
+  );
+});
+test.each(['TimeoutError', 'Error'])(
+  'round transient %s never implies verification and permits another probe',
+  async name => {
+    jest
+      .mocked(chromium.launch)
+      .mockRejectedValueOnce(Object.assign(new Error('outage'), { name }))
+      .mockResolvedValueOnce(
+        fakeBrowser(
+          jest
+            .fn()
+            .mockResolvedValue(
+              'Seccomp-BPF sandbox Yes\nPID namespaces Yes\nYou are adequately sandboxed.'
+            )
+        )
+      );
+    await probeBrowser();
+    expect(capabilityState().capabilities.screenshots).toBe(false);
+    await probeBrowser();
+    expect(capabilityState().capabilities.screenshots).toBe(true);
+  }
+);
+test('round permanent runtime sandbox loss changes discovery', async () => {
+  const notify = jest.spyOn(mcpServer, 'sendToolListChanged').mockResolvedValue(undefined);
+  jest.spyOn(mcpServer, 'getClientVersion').mockReturnValue({ name: 'fixture', version: '1' });
+  jest
+    .mocked(chromium.launch)
+    .mockResolvedValueOnce(
+      fakeBrowser(
+        jest
+          .fn()
+          .mockResolvedValue(
+            'Seccomp-BPF sandbox Yes\nPID namespaces Yes\nYou are adequately sandboxed.'
+          )
+      )
+    )
+    .mockRejectedValueOnce(new Error('Chromium sandboxing failed!'));
+  await new InitializationService().initialize();
+  notify.mockClear();
+  await expect(withPage(() => withBrowser(jest.fn()))).rejects.toThrow('capability_unavailable');
+  expect(capabilityState()).toMatchObject({
+    capabilities: { screenshots: false },
+    reasons: { screenshots: 'sandbox_unverified' },
+  });
+  expect(notify).toHaveBeenCalledTimes(1);
+});
