@@ -10,7 +10,7 @@ import type { HandlerContext } from '../mcp/mcpServer';
 import { createSearchProviderFromEnvironment } from '../core/search/searchProviderFactory';
 import { minimalToolError, toToolError, toolErrorCodes, type ToolError } from '../core/errors';
 import type { SearchQueryResult, SearchResultItem } from '../core/search/searchProvider';
-import { sourceUnavailable, denied, runTool, failure, publish, fits } from '../mcp/results/publish';
+import { sourceUnavailable, denied, runTool, failure, publish } from '../mcp/results/publish';
 import {
   record,
   providerRecord,
@@ -176,17 +176,9 @@ export async function handleWebSearch(
       };
       projected.push({ source, item, group, display });
     }
-    // Complete all eligibility checks before allocation. A later denial also
-    // removes earlier occurrences of the same normalized source.
-    for (const source of records.values()) {
-      if (eligible(source)) continue;
-      plan.sources.push(source);
-      if (!fits(plan)) {
-        plan.sources.pop();
-        omitted = true;
-      }
-    }
-    const selected = selectSearch(plan, projected, { omitted, minimal: input.minimal });
+    // A later denial also removes earlier occurrences of the same source.
+    const withheld = [...records.values()].filter(source => !eligible(source));
+    const selected = selectSearch(plan, projected, { omitted, minimal: input.minimal, withheld });
     await context?.sendProgress(100, 100, 'completed');
     return publish(selected);
   });

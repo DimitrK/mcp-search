@@ -4,10 +4,10 @@ import { bothCopies, capacity } from './publish';
 
 export interface Field {
   sourceId: string;
-  score: number;
   text: string;
 }
 export interface Offer extends Field {
+  score: number;
   framing?: number;
   set: (value: string) => void;
 }
@@ -26,6 +26,7 @@ function price(text: string) {
 // the rest in rank order. Offsets are UTF-16 indices for slicing and replay.
 export function partition<T extends Field>(
   groups: T[][],
+  priority: ReadonlyMap<T, number>,
   charge: (field: T, bytes: number, wire: number, first: boolean) => boolean,
   commit: (field: T, value: string) => void,
   paged = false
@@ -49,7 +50,11 @@ export function partition<T extends Field>(
       const scalar = String.fromCodePoint(field.text.codePointAt(start)!);
       const bytes = Buffer.byteLength(scalar);
       const level = query.bytes + bytes <= preference ? query.bytes : preference;
-      if (!next || level < next.level || (level === next.level && field.score > next.field.score))
+      if (
+        !next ||
+        level < next.level ||
+        (level === next.level && priority.get(field)! < priority.get(next.field)!)
+      )
         next = { query, field, start, scalar, bytes, level };
     }
     if (!next) return lengths;
@@ -85,8 +90,17 @@ export function partition<T extends Field>(
 export function allocate(plan: Plan, groups: Offer[][]) {
   const allowed = new Set(plan.sources.filter(eligible).map(s => s.sourceId));
   const take = capacity(plan);
+  const queries = plan.payload && 'queries' in plan.payload ? plan.payload.queries : [];
+  const eligibleGroups = groups.map(group => group.filter(o => o.text && allowed.has(o.sourceId)));
+  const ranked = eligibleGroups
+    .flatMap((group, i) => group.map(offer => ({ offer, query: queries[i]?.query ?? '' })))
+    .sort(
+      (a, b) =>
+        b.offer.score - a.offer.score || (a.query < b.query ? -1 : a.query > b.query ? 1 : 0)
+    );
   return partition(
-    groups.map(group => group.filter(o => o.text && allowed.has(o.sourceId))),
+    eligibleGroups,
+    new Map(ranked.map(({ offer }, i) => [offer, i])),
     (offer, bytes, wire, first) =>
       take(offer.sourceId, bytes, wire + (first ? offer.framing ?? 0 : 0)),
     (offer, value) => offer.set(value),

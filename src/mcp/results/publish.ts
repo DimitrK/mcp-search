@@ -216,10 +216,10 @@ export function fits(plan: Plan) {
 
 // The remaining wire allowance includes both JSON copies, with escaping.
 // A source keeps its own rounding remainder across all of its aliases.
-export function capacity(plan: Plan) {
+export function capacity(plan: Plan, reservedWire = 0) {
   const { textBytes, cost, bySource } = assemble(plan, false);
   const limits = effectiveLimits();
-  let wire = Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - textBytes;
+  let wire = Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - textBytes - reservedWire;
   let pool = limits.evidenceTokens - cost.tokens;
   return (id: string, bytes: number, encoded: number, equivalent = id) => {
     if (equivalent !== id && bySource.has(id)) return false;

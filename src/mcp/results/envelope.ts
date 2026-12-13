@@ -106,6 +106,8 @@ export function security(sources: Source[], compact = true): Body['security'] {
 }
 export interface Plan {
   sources: Source[];
+  // Includes denied records that could not themselves fit the envelope.
+  withheldSources?: number;
   payload: Payload | null;
   retrieval?: RetrievalInfo;
   conditions?: Condition[];
@@ -155,7 +157,9 @@ export function envelope(plan: Plan, compact = true) {
 function renderEnvelope(plan: Plan, compact: boolean) {
   const { sources, cursor, error, truncated } = plan;
   const conditions = new Set(plan.conditions);
-  const withheld = sources.filter(s => !eligible(s)).length;
+  const denied = sources.filter(s => !eligible(s)).length;
+  const withheld = plan.withheldSources ?? denied;
+  const returnedSources = sources.length - denied;
   if (withheld) conditions.add('withheld');
   if (plan.retrieval?.semanticCoverage === 'partial') conditions.add('semantic_coverage_partial');
   if (cursor) conditions.add('more_available');
@@ -166,14 +170,14 @@ function renderEnvelope(plan: Plan, compact: boolean) {
   const delivery: Body['delivery'] = {
     outcome: truncated
       ? 'truncated'
-      : withheld && withheld === sources.length
+      : withheld && !returnedSources
         ? 'withheld'
         : partial || conditions.has('withheld') || error
           ? 'partial_return'
           : 'complete',
     envelopeTokens: 0,
     ...(conditions.size && { conditions: [...conditions].sort() }),
-    ...(withheld && { withheldSources: withheld, returnedSources: sources.length - withheld }),
+    ...(withheld && { withheldSources: withheld, returnedSources }),
     ...(truncated && {
       budgetTruncated: true,
       ...(cursor
