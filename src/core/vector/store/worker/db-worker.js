@@ -56,16 +56,16 @@ const initialization = (async () => {
     (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
       type: 'init-success',
     });
-  } catch (e) {
+  } catch {
     (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
       type: 'init-error',
-      error: e.message,
+      error: 'database_failed',
     });
   }
-})().catch(e => {
+})().catch(() => {
   (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
     type: 'init-error',
-    error: e.message,
+    error: 'database_failed',
   });
 });
 
@@ -136,7 +136,9 @@ const onMessage = async msg => {
     (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
       id,
       type: 'error',
-      error: error.message,
+      error: /^INTERRUPT Error: Interrupted!/.test(error.message)
+        ? 'database_interrupted'
+        : 'database_failed',
     });
   }
 };

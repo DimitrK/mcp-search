@@ -91,9 +91,9 @@ export class SimilaritySearchManager {
 
       childLogger.debug('Similarity search manager initialized successfully');
       return new SimilaritySearchManager(embeddingService, childLogger);
-    } catch (error) {
+    } catch {
       childLogger.warn(
-        { error, correlationId: options.correlationId },
+        { reason: 'embedding_unavailable' },
         'Failed to initialize similarity search manager - graceful degradation'
       );
       return null;
@@ -190,11 +190,11 @@ export class SimilaritySearchManager {
         }));
       } catch (error) {
         this.queryFailed = true;
-        const classifiedError = this.classifyError(error, url);
+        const classifiedError = this.classifyError(error);
 
         childLogger.warn(
           {
-            error: classifiedError,
+            reason: 'query_failed',
             errorType: classifiedError.type,
             retryable: classifiedError.retryable,
           },
@@ -292,11 +292,8 @@ export class SimilaritySearchManager {
     try {
       await this.embeddingService.close();
       this.logger.debug('Similarity search manager closed');
-    } catch (error) {
-      this.logger.warn(
-        { error: error instanceof Error ? error.message : String(error) },
-        'Error closing embedding service - continuing anyway'
-      );
+    } catch {
+      this.logger.warn({ reason: 'failed' }, 'Error closing embedding service - continuing anyway');
       // Don't throw - cleanup failures shouldn't crash the application
     }
   }
@@ -306,45 +303,14 @@ export class SimilaritySearchManager {
    *
    * @private
    */
-  private classifyError(error: unknown, url: string): SimilaritySearchError {
-    if (!(error instanceof Error)) {
-      return new SimilaritySearchError(
-        `Unknown error during similarity search for ${url}`,
-        'embedding',
-        false,
-        error instanceof Error ? error : new Error(String(error))
-      );
-    }
-
-    if (error instanceof TimeoutError || error instanceof NetworkError) {
-      return new NetworkTimeoutError(
-        `Network failure during similarity search for ${url}`,
-        30000,
-        error
-      );
-    }
+  private classifyError(error: unknown): SimilaritySearchError {
+    if (error instanceof TimeoutError || error instanceof NetworkError)
+      return new NetworkTimeoutError('network_error', 30000);
     if (error instanceof HttpStatusError) {
-      if (error.status === 429)
-        return new RateLimitError(
-          `Rate limit during similarity search for ${url}`,
-          error.retryAfterMs ?? 0,
-          error
-        );
-      return new EmbeddingServiceError(`Embedding service error for ${url}`, error.status, error);
+      if (error.status === 429) return new RateLimitError('rate_limited', error.retryAfterMs ?? 0);
+      return new EmbeddingServiceError('embedding_unavailable', error.status);
     }
-    if (error instanceof DatabaseError) {
-      return new DatabaseConnectionError(
-        `Database error during similarity search for ${url}`,
-        error
-      );
-    }
-
-    // Generic similarity search error
-    return new SimilaritySearchError(
-      `Similarity search failed for ${url}: ${error.message}`,
-      'embedding',
-      false,
-      error
-    );
+    if (error instanceof DatabaseError) return new DatabaseConnectionError('database_failed');
+    return new SimilaritySearchError('query_failed', 'embedding');
   }
 }

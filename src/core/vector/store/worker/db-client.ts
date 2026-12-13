@@ -95,15 +95,7 @@ function resolveWorkerPath() {
   const mainModuleWorkerPath = mainModuleDir
     ? join(mainModuleDir, 'core', 'vector', 'store', 'worker', 'db-worker.js')
     : null;
-  const searchedPaths = [override, workerJs, distJs, mainModuleWorkerPath, sourceJs].filter(
-    Boolean
-  );
-  logger.error(`Worker path not found. Searched paths: ${searchedPaths.join(', ')}`);
-  throw new Error(
-    `Worker path not found. Searched in: ${workerJs}, ${distJs}, ${mainModuleWorkerPath || 'N/A'}, ${sourceJs || 'N/A'}. ` +
-      `Current working directory: ${process.cwd()}. Worker directory: ${workerDirectory}. ` +
-      `Set VECTOR_DB_WORKER_PATH environment variable to specify the correct path.`
-  );
+  throw new Error('database_worker_missing');
 }
 
 // getWorker: Only used for non-inline modes. Inline mode never reaches this module.
@@ -116,15 +108,13 @@ function getWorker() {
   const workerPath = resolveWorkerPath();
 
   if (executionMode === 'process') {
-    const debugProc = (process.env.VECTOR_DB_PROCESS_DEBUG ?? '0').toLowerCase() === '1';
-    const stdio = debugProc
-      ? (['ignore', 'inherit', 'inherit', 'ipc'] as const)
-      : (['ignore', 'pipe', 'pipe', 'ipc'] as const);
     const cp = spawn(process.execPath, [workerPath], {
       env: { ...process.env, DB_PATH: dbPath },
-      stdio: stdio as unknown as
-        | ['ignore', 'inherit', 'inherit', 'ipc']
-        | ['ignore', 'pipe', 'pipe', 'ipc'],
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
+    cp.on('error', () => {
+      rejectAllInflightOperations();
+      logger.error({ reason: 'failed' });
     });
     worker = cp;
     cp.on('message', (msg: WorkerMessage) => {
@@ -134,24 +124,20 @@ function getWorker() {
       if (promise) {
         inflight.delete(id);
         try {
-          if (error) throw new Error(error);
+          if (error) throw new Error('database_failed');
           // The process worker encodes rows as JSON to support BIGINT values over IPC.
           promise.resolve(
             type === 'all-success' && typeof result === 'string' ? JSON.parse(result) : result
           );
-        } catch (error) {
-          promise.reject(error as Error);
+        } catch {
+          promise.reject(new Error('database_failed'));
         }
       }
     });
-    if (!debugProc) {
-      cp.stdout?.on('data', d => process.stderr.write(`[db-proc][out] ${d}`));
-      cp.stderr?.on('data', d => process.stderr.write(`[db-proc][err] ${d}`));
-    }
     cp.on('exit', code => {
       if (worker !== cp) return;
       if (code !== 0) {
-        console.error(`DB process worker stopped with exit code ${code}`);
+        logger.error({ reason: 'failed' });
       }
       rejectAllInflightOperations();
       worker = null;
@@ -161,14 +147,21 @@ function getWorker() {
       allowRestart = restart;
     });
   } else {
-    const wt = new Worker(workerPath, { workerData: { dbPath }, env: { ...process.env } });
+    const wt = new Worker(workerPath, {
+      workerData: { dbPath },
+      env: { ...process.env },
+      stdout: true,
+      stderr: true,
+    });
+    wt.stdout?.resume();
+    wt.stderr?.resume();
     worker = wt;
     wt.on('message', (msg: WorkerMessage) => {
       const { id, result, error } = msg;
       if (id === null || id === undefined) return;
       const promise = inflight.get(id);
       if (promise) {
-        if (error) promise.reject(new Error(error));
+        if (error) promise.reject(new Error('database_failed'));
         else promise.resolve(result);
         inflight.delete(id);
       }
@@ -177,7 +170,7 @@ function getWorker() {
     wt.on('exit', code => {
       if (worker !== wt) return;
       if (code !== 0) {
-        console.error(`DB worker thread stopped with exit code ${code}`);
+        logger.error({ reason: 'failed' });
       }
       rejectAllInflightOperations();
       worker = null;
@@ -221,7 +214,7 @@ async function ensureInitialized() {
       } else if (msg.type === 'init-error') {
         clearTimeout(timeout);
         w.off?.('message', onInit);
-        reject(new Error(msg.error || 'Unknown error'));
+        reject(new Error('database_failed'));
       }
     };
     w.on('message', onInit);
@@ -245,9 +238,9 @@ function sendToWorker(
     const id = nextId++;
     const envelope: WorkerEnvelope = { id, type, sql, params };
     const w = session as unknown as MinimalMessenger;
-    const onSendError = (error: unknown) => {
+    const onSendError = (_error: unknown) => {
       inflight.delete(id);
-      reject(error);
+      reject(new Error('database_failed'));
     };
     inflight.set(id, { resolve, reject });
     try {

@@ -119,6 +119,7 @@ export class GoogleClient extends BatchedSearchProvider {
         break; // Do not retry 4xx including 429
       }
 
+      if (responseBody.error) throw new HttpStatusError(statusCode);
       const items = responseBody.items
         ?.filter(item => typeof item.link === 'string' && typeof item.title === 'string')
         .map(item => ({

@@ -1009,3 +1009,60 @@ test('round public deployment cannot serve legacy rows or embed their queries', 
     await rm(data, { recursive: true, force: true });
   }
 });
+
+import { dbRun, closeDb } from '../../src/core/vector/store/worker/db-client';
+test.each(['thread', 'process'])('round %s worker errors never expose SQL', async mode => {
+  const data = await mkdtemp(join(process.cwd(), '.worker-'));
+  configure({
+    ...trusted,
+    DATA_DIR: data,
+    VECTOR_DB_MODE: mode,
+    VECTOR_DB_WORKER_PATH: join(process.cwd(), 'src/core/vector/store/worker/db-worker.js'),
+  });
+  try {
+    await expect(dbRun('SELECT secretRoundMarker FROM missing_table')).rejects.toThrow(
+      /^database_failed$/
+    );
+  } finally {
+    await closeDb();
+    await rm(data, { recursive: true, force: true });
+  }
+});
+test('round binding mutation cannot influence later log records', () => {
+  const child = logger.child({ correlationId: generateCorrelationId() });
+  child.setBindings?.({ query: 'secretRoundMarker' });
+  child.info('event');
+  expect(lines.join('')).not.toContain('secretRoundMarker');
+  expect(child.setBindings).toBeUndefined();
+});
+test('round similarity errors carry no raw URL or original exception', async () => {
+  configure({ ...trusted, ALLOW_RETENTION: 'true' });
+  const log = { ...logger, child: jest.fn(), warn: jest.fn() };
+  log.child.mockReturnValue(log);
+  const manager = (await SimilaritySearchManager.create(log))!;
+  jest
+    .spyOn(EmbeddingIntegrationService.prototype, 'searchSimilar')
+    .mockRejectedValueOnce(new Error('secretRoundMarker'));
+  await manager.searchSimilar('https://secret.test/', 'q', 1);
+  const fields = log.warn.mock.calls[0][0];
+  expect(fields.errorType).toBe('embedding');
+  expect(fields.error?.originalError).toBeUndefined();
+  expect(fields.error?.message ?? '').not.toMatch(/secret/);
+  await manager.close();
+});
+test.each([true, false])(
+  'round provider error in 200 is a bounded failure (minimal %s)',
+  async minimal => {
+    const endpoint = await fixture((_req, res) =>
+      res.end(JSON.stringify({ error: { message: 'secretRoundMarker' } }))
+    );
+    configure({ ALLOW_SEARCH_DISCLOSURE: 'true', SEARCH_PROVIDER_URL: endpoint });
+    await authorizeEndpoints();
+    const result = await handleWebSearch({ query: 'q', minimal }, logger);
+    expect(result.content[0].text).not.toContain('secretRoundMarker');
+    expect(body(result)).toMatchObject({
+      error: { code: 'all_queries_failed' },
+      queries: [{ error: { code: 'http_error' } }],
+    });
+  }
+);

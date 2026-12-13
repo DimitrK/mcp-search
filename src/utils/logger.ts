@@ -47,14 +47,23 @@ export function createLogger(destination?: pino.DestinationStream): pino.Logger 
     ? pino(options, destination)
     : pino({ ...options, transport: getTransport() });
   function protect(log: pino.Logger): pino.Logger {
-    const child = log.child.bind(log);
-    log.child = ((fields: pino.Bindings) => {
-      const id = fields.correlationId;
-      return protect(
-        child(typeof id === 'string' && /^mcp-[a-f0-9-]{36}$/.test(id) ? { correlationId: id } : {})
-      );
-    }) as unknown as pino.Logger['child'];
-    return log;
+    // Never return Pino itself. Its mutators and symbol properties can bypass hooks.
+    return Object.freeze({
+      trace: log.trace.bind(log),
+      debug: log.debug.bind(log),
+      info: log.info.bind(log),
+      warn: log.warn.bind(log),
+      error: log.error.bind(log),
+      fatal: log.fatal.bind(log),
+      child(fields: pino.Bindings) {
+        const id = fields.correlationId;
+        return protect(
+          log.child(
+            typeof id === 'string' && /^mcp-[a-f0-9-]{36}$/.test(id) ? { correlationId: id } : {}
+          )
+        );
+      },
+    }) as unknown as pino.Logger;
   }
   return protect(root);
 }

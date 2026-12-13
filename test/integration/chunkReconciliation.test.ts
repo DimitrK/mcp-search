@@ -48,7 +48,7 @@ test.each([400, 2000])(
   'retirement interrupts a busy DuckDB thread after a %i ms timeout',
   async timeout => {
     const trace = await runRetirementFixture(timeout, 'interrupt');
-    expect(trace).toContain('DuckDB query rejected: INTERRUPT Error: Interrupted!');
+    expect(trace).toContain('DuckDB query rejected: database_interrupted');
   }
 );
 
@@ -68,7 +68,7 @@ test.each(['thread', 'process'])(
     const trace = await runRetirementFixture(400, `shutdown-${mode}`);
     expect(trace).toContain(`shutdown ${mode}: 8 readers rejected; 0 workers alive`);
     if (mode === 'thread') {
-      expect(trace).toContain('DuckDB query rejected: INTERRUPT Error: Interrupted!');
+      expect(trace).toContain('DuckDB query rejected: database_interrupted');
     }
   }
 );
@@ -359,7 +359,7 @@ describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => 
       service.storeWithEmbeddings(url, badChunks, {
         document: { title: 'Rejected' },
       })
-    ).rejects.toThrow(/out of range|NOT NULL constraint failed: chunks\.tokens/i);
+    ).rejects.toThrow(/^database_failed$/);
     expect(await getDocument(url)).toEqual(indexed);
     expect((await getAllChunksByUrl(url)).map(chunk => chunk.text)).toEqual(texts);
   });
