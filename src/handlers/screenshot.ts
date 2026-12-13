@@ -17,18 +17,7 @@ import { assertPublicHttpUrl, BlockedAddressError } from '../core/security/publi
 
 import { fitDimensions, processScreenshot } from './screenshotImage';
 
-interface ScreenshotMetadata {
-  url: string;
-  requestedUrl?: string;
-  capture: 'viewport' | 'content' | 'fullPage';
-  width: number;
-  height: number;
-  bytes: number;
-  truncated: boolean;
-  downscaled?: boolean;
-  warnings: string[];
-}
-
+import type { ScreenshotPayload } from '../mcp/results/contract';
 import { runTool, publish, failure } from '../mcp/results/publish';
 import { eligible, record } from '../mcp/results/envelope';
 
@@ -50,7 +39,7 @@ async function settle(page: Page): Promise<void> {
   if (remaining > 0) await page.waitForTimeout(Math.min(600, remaining));
 }
 
-async function frame(page: Page, capture: ScreenshotMetadata['capture'], quality: number) {
+async function frame(page: Page, capture: ScreenshotPayload['capture'], quality: number) {
   const common = {
     type: 'jpeg' as const,
     quality,
@@ -148,7 +137,9 @@ export async function handleScreenshot(args: unknown, logger: pino.Logger) {
           }
           await settle(page);
           check();
-          const warnings = input.dismissOverlays ? await dismissConsentOverlay(page) : [];
+          const warnings: ScreenshotPayload['warnings'] = input.dismissOverlays
+            ? await dismissConsentOverlay(page)
+            : [];
           let captured = await frame(page, input.capture, input.quality);
           // Keep image processing independent of the captured document's CSP and scripts.
           const decoderPage = await browser.newPage();
@@ -180,7 +171,8 @@ export async function handleScreenshot(args: unknown, logger: pino.Logger) {
           if (downscaled) warnings.push('downscaled');
           scope().budget.image(encoded.width * encoded.height, encoded.bytes);
           const finalUrl = assertPublicHttpUrl(page.url());
-          const metadata: ScreenshotMetadata = {
+          const metadata: ScreenshotPayload = {
+            sourceId: source.sourceId,
             url: finalUrl,
             ...(finalUrl !== requestedUrl && { requestedUrl }),
             capture: input.capture,
@@ -195,15 +187,7 @@ export async function handleScreenshot(args: unknown, logger: pino.Logger) {
             {
               sources: [source],
               truncated: metadata.truncated,
-              payload: {
-                ...metadata,
-                sourceId: source.sourceId,
-                warnings: metadata.warnings as (
-                  | 'consent_overlay_hidden'
-                  | 'downscaled'
-                  | 'possibly_blank'
-                )[],
-              },
+              payload: metadata,
             },
             encoded.data
           );

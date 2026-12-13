@@ -1,3 +1,6 @@
+import { withCall } from '../../../src/core/security/budget';
+import { semanticChunker } from '../../../src/core/content/chunker';
+import { createEmbeddingProvider } from '../../../src/core/vector/embeddingProvider';
 import { admitRecord } from '../../../src/core/security/policy';
 import '../../fixtures/publicDeployment';
 import { describe, test, expect, afterEach, beforeAll, beforeEach } from '@jest/globals';
@@ -114,6 +117,48 @@ describe('Read From Page Handler', () => {
     process.env.EMBEDDING_SERVER_API_KEY = 'test-key';
     process.env.EMBEDDING_MODEL_NAME = 'test-model';
     process.env.SIMILARITY_THRESHOLD = '0.7';
+  });
+
+  test('lexical evidence survives outside the 30 of 186 embedded chunks', async () => {
+    jest.mocked(semanticChunker.chunk).mockReturnValueOnce(
+      Array.from({ length: 186 }, (_, i) => ({
+        id: String(i),
+        text: i < 30 ? 'needle' : i === 185 ? 'needle outside' : 'other',
+        sectionPath: [],
+        tokens: 3,
+        overlapTokens: 0,
+      }))
+    );
+    const embed = jest.fn(async (texts: string[]) => texts.map((_, i) => (i ? [0, 1] : [1, 0])));
+    jest.mocked(createEmbeddingProvider).mockResolvedValueOnce({
+      embed,
+      getDimension: () => 2,
+      getModelName: () => 'fixture',
+      close: async () => {},
+    });
+    const output = await withCall(
+      () =>
+        handleReadFromPage(
+          { url: 'https://example.com/hybrid', query: 'needle', maxResults: 50 },
+          mockLogger
+        ),
+      undefined,
+      { embeddingInputs: 31 }
+    );
+    const body = JSON.parse(output.content[0].text);
+    expect(body).toEqual(output.structuredContent);
+    expect(embed.mock.calls[0][0]).toHaveLength(31);
+    expect(body.retrieval).toEqual({
+      method: 'hybrid',
+      semanticCoverage: 'partial',
+      lexicalCoverage: 'complete',
+      totalChunks: 186,
+      embeddedChunks: 30,
+    });
+    expect(body.delivery.conditions).toEqual(['semantic_coverage_partial']);
+    expect(body.payload.queries[0].results).toContainEqual(
+      expect.objectContaining({ text: 'needle outside' })
+    );
   });
 
   test('8 browser rendered document supplies runtime JSON-LD, title and lang', async () => {

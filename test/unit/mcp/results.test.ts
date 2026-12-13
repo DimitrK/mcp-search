@@ -124,6 +124,7 @@ test('optional finding overflow keeps omission count', () => {
   plan.sources[0].findings = Array(50).fill(finding);
   trimFindings(plan);
   expect(plan.sources[0].findingsOmitted).toBe(50);
+  expect(envelope(plan).result.security.findingsOmitted).toBe(57);
   expect(envelope(plan).bytes).toBeLessThanOrEqual(4096);
 });
 test.each([
@@ -169,6 +170,8 @@ test('every error has a fixed recovery', () => {
   for (const code of toolErrorCodes) expect(toToolError(null, { code }).recovery).toBeDefined();
 });
 test.each([
+  ['invalid_cursor', 'none'],
+  ['inspection_failed', 'none'],
   ['credential_detected', 'none'],
   ['blocked_address', 'none'],
   ['endpoint_denied', 'none'],

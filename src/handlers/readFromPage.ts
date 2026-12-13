@@ -74,6 +74,8 @@ async function acquirePageRead(url: string, log: pino.Logger): Promise<() => voi
   };
 }
 
+const rawNote = 'Content extraction severely degraded - raw text only, no HTML structure preserved';
+
 async function findResponse(
   input: Pick<ReadFromPageInputType, 'url' | 'includeMetadata'>,
   find: FindInputType,
@@ -86,12 +88,11 @@ async function findResponse(
     sourceId: 's1',
     url: input.url,
     title: page.metadata.title,
-
-    ...(page.raw && { warnings: ['raw_fallback'], note: page.note }),
+    ...(page.raw && { warnings: ['raw_fallback'], note: rawNote }),
     ...result,
     matches: result.matches.map(m => ({ ...m, sourceId: 's1' })),
   };
-  await context?.sendProgress(100, 100, 'completed');
+  if (context?.progressToken !== undefined) await context.sendProgress(100, 100, 'completed');
   return response;
 }
 
@@ -287,7 +288,7 @@ async function retrieve(
       );
       if (extraction.extractionMethod === 'raw') {
         warnings.push('raw_fallback');
-        note = extraction.note;
+        note = rawNote;
       }
       const hash = sha256Hex(extraction.textContent);
       invalidateContinuations(url, hash);

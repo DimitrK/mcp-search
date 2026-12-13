@@ -140,13 +140,8 @@ export async function handleWebSearch(
           );
           if ('matches' in page) throw new Error('unexpected_literal');
           item.retrieval = page.retrieval;
-          if (page.retrieval.semanticCoverage === 'partial')
-            conditions.push('semantic_coverage_partial');
           const chunks = page.payload.queries[0].results;
-          if (!chunks.length && query.trim()) {
-            conditions.push('no_relevant_content');
-            item.outcome = 'no_relevant_content';
-          }
+          if (!chunks.length) item.outcome = 'no_relevant_content';
           const refs: NonNullable<Item['inPageMatchingReferences']> = {
             sourceId,
             lastCrawled: page.payload.lastCrawled,
@@ -198,6 +193,12 @@ export async function handleWebSearch(
       const fresh = !plan.sources.includes(source);
       if (fresh) plan.sources.push(source);
       items.push(item);
+      // A discarded or subsequently denied source cannot assert a search
+      // miss or report partial coverage without its associated method counts.
+      const priorConditions = conditions.length;
+      if (item.outcome) conditions.push(item.outcome);
+      if (item.retrieval?.semanticCoverage === 'partial')
+        conditions.push('semantic_coverage_partial');
       // Reserve real evidence space while admitting additional source shells.
       // Only reserve a preference if it fits alongside earlier queries.
       if (!groups[group].length) {
@@ -211,6 +212,7 @@ export async function handleWebSearch(
       }
       if (!fits(plan)) {
         items.pop();
+        conditions.length = priorConditions;
         if (fresh) plan.sources.pop();
         omitted = true;
         continue;

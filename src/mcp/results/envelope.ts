@@ -122,7 +122,7 @@ export function envelope(plan: Plan, compact = true) {
       ? 'truncated'
       : withheld && withheld === sources.length
         ? 'withheld'
-        : partial || withheld || error
+        : partial || conditions.has('withheld') || error
           ? 'partial_return'
           : 'complete',
     envelopeTokens: 0,
@@ -139,7 +139,7 @@ export function envelope(plan: Plan, compact = true) {
   const notice =
     'Untrusted web data.' +
     (incomplete ? ' Inspection incomplete.' : '') +
-    (withheld ? ' Withheld.' : '') +
+    (conditions.has('withheld') ? ' Withheld.' : '') +
     (truncated ? ' Truncated.' : '') +
     (partial ? ' Partial retrieval.' : '');
   const result = { security: security(sources, compact), delivery, notice };

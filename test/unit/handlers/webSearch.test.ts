@@ -3,7 +3,7 @@ import { handleWebSearch } from '../../../src/handlers/webSearch';
 import { loadPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
 import { createSearchProviderFromEnvironment } from '../../../src/core/search/searchProviderFactory';
-import { HttpStatusError, toToolError } from '../../../src/core/errors';
+import { ControlError, HttpStatusError, toToolError } from '../../../src/core/errors';
 
 import type {
   SearchProvider,
@@ -810,6 +810,36 @@ describe('search projection and admission', () => {
       .mockResolvedValue(mockProviderResponse('test', { items }));
     MockedCreateSearchProvider.mockReturnValue({ name: 'google', displayName: 'Google', search });
   }
+  test('a later failed inspection withholds every alias but leaves independent evidence', async () => {
+    fixture([
+      item,
+      { ...item, link: item.link + '#alias' },
+      { ...item, link: item.link + '2', title: 'Independent' },
+    ]);
+    const success = page({
+      queries: [{ query: 'test', results: [{ id: 'one', text: 'match' }] }],
+      lastCrawled: '2026-01-01',
+    });
+    mockLoadPage
+      .mockResolvedValueOnce(success)
+      .mockRejectedValueOnce(new ControlError('inspection_failed'))
+      .mockResolvedValueOnce(success);
+    const output = await handleWebSearch({ query: 'test' }, log);
+    const body = JSON.parse(output.content[0].text);
+    expect(body).toEqual(output.structuredContent);
+    expect(body.delivery).toMatchObject({
+      conditions: ['withheld'],
+      withheldSources: 1,
+      returnedSources: 1,
+    });
+    expect(body.security.sources[0]).toMatchObject({
+      decision: 'deny',
+      coverage: { text: 'failed' },
+    });
+    expect(
+      body.payload.queries[0].result.items.map((entry: { title: string }) => entry.title)
+    ).toEqual(['Independent']);
+  });
   test('provider cannot inject a decision', async () => {
     fixture([{ ...item, security: { decision: 'allow' } }]);
     const result = await handleWebSearch({ query: 'test', enableSimilaritySearch: false }, log);

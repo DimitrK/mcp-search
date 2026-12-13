@@ -230,7 +230,8 @@ describe('web.search with a Tavily HTTP response', () => {
     );
 
     expect(response).not.toHaveProperty('isError');
-    expect(JSON.parse(response.content[0].text)).toEqual({
+    expect(JSON.parse(response.content[0].text)).toEqual(response.structuredContent);
+    expect(response.structuredContent.payload).toEqual({
       queries: [
         {
           query: 'overflow',
@@ -243,13 +244,9 @@ describe('web.search with a Tavily HTTP response', () => {
                 displayLink: 'example.com',
                 snippet: '',
                 formattedUrl: url,
-                score: null,
-                favicon,
-                raw: item,
+                sourceId: 's1',
               },
             ],
-            responseTime: null,
-            raw: { results: [item], response_time: null },
           },
         },
       ],

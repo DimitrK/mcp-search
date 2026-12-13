@@ -2,7 +2,7 @@ import { issue, type PageState, type Position } from '../../core/security/contin
 import { flows } from '../../core/security/policy';
 import { allocate, type Offer } from './allocation';
 import type { FindPayload, ReadPayload } from './contract';
-import { record, type Plan } from './envelope';
+import { caps, record, type Plan } from './envelope';
 import { fits, publish, tryPublish } from './publish';
 
 export function findPage(payload: FindPayload) {
@@ -13,13 +13,21 @@ export function findPage(payload: FindPayload) {
     truncated: payload.truncated,
     conditions: payload.totalMatches ? [] : ['no_relevant_content'],
   };
-  const full = tryPublish(plan);
-  if (full) return full;
+  // Overlapping literal matches can merge into a single multi-megabyte
+  // range. Do not materialize two serialized copies of an oversized window.
+  const large = (s: string) => s.length > caps.source * 4;
+  const oversized = (m: FindPayload['matches'][number]) =>
+    large(m.text) || large(m.context) || m.sectionPath.some(large);
+  if (!(payload.title && large(payload.title)) && !payload.matches.some(oversized)) {
+    const full = tryPublish(plan);
+    if (full) return full;
+  }
   plan.truncated = payload.truncated = true;
   const matches = payload.matches;
   payload.matches = [];
-  if (!fits(plan)) payload.title = null;
+  if ((payload.title && large(payload.title)) || !fits(plan)) payload.title = null;
   for (const match of matches) {
+    if (oversized(match)) break;
     payload.matches.push(match);
     if (!fits(plan)) {
       payload.matches.pop();

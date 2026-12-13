@@ -191,7 +191,8 @@ const screenshot = z.strictObject({
 export type ReadPayload = z.infer<typeof read>;
 export type FindPayload = z.infer<typeof find>;
 export type SearchPayload = z.infer<typeof search>;
-export type Payload = ReadPayload | FindPayload | SearchPayload | z.infer<typeof screenshot>;
+export type ScreenshotPayload = z.infer<typeof screenshot>;
+export type Payload = ReadPayload | FindPayload | SearchPayload | ScreenshotPayload;
 export const Result = z.strictObject({
   security,
   delivery,

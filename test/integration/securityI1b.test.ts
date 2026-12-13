@@ -102,6 +102,15 @@ test('cursor plus a new URL is rejected before fetching', async () => {
   expect((await call({ cursor, url: url + '/other' })).error.code).toBe('invalid_cursor');
   expect(hits).toBe(1);
 });
+test('stale cursor retrieves nothing after a replacement', async () => {
+  const { cursor } = (await call({ url })).delivery;
+  invalidateContinuations(url, 'different-hash');
+  expect(await call({ cursor })).toMatchObject({
+    payload: null,
+    error: { code: 'cursor_stale', recovery: 'narrow_request' },
+  });
+  expect(hits).toBe(1);
+});
 test('revoked cursor retrieves nothing', async () => {
   const { cursor } = (await call({ url })).delivery;
   invalidateContinuations(url);

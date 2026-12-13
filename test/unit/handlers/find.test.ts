@@ -140,7 +140,8 @@ test('limits only returned windows, counting all merged matches in document orde
 
 test('counts dense hits and handles long near-misses on two MiB without unbounded results', async () => {
   page('a'.repeat(2 ** 21));
-  const result = await find('a');
+  const { payload: result, delivery } = JSON.parse(await read({ find: { pattern: 'a' } }));
+  expect(delivery.reason).toBe('continuation_unavailable');
   expect(result.totalMatches).toBe(2 ** 21);
   expect(result.truncated).toBe(true);
   expect(result.matches.length).toBeGreaterThan(0);
