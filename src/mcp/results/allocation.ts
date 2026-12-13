@@ -79,17 +79,21 @@ export function reserve(plan: Plan, groups: Offer[][]) {
     // Rank by score, then original query position, independent of ID length.
     // Leave successful caps open so each trial pays for all earlier winners.
     active.sort((a, b) => b.next.score - a.next.score || a.i - b.i);
-    const deferred = [];
+    let deferred = false;
     for (const entry of active) {
       caps[entry.i] = preference;
       if (trial(shared + 1)) continue;
       caps[entry.i] = shared;
-      if (entry.opening && lengths.has(entry.next)) deferred.push(entry);
+      if (entry.opening && lengths.has(entry.next)) {
+        // A fallback can outrank a later winner and change what still fits.
+        // Reprice it before rejecting another opening. Keep the original
+        // offers for score growth and truncation reporting.
+        candidates[entry.i] = candidates[entry.i].filter(o => o !== entry.next);
+        deferred = true;
+        break;
+      }
     }
-    if (deferred.length) {
-      // Retry just the failed openings with their next ranked alternatives.
-      // Original groups retain omitted offers for score growth and reporting.
-      for (const { i, next } of deferred) candidates[i] = candidates[i].filter(o => o !== next);
+    if (deferred) {
       for (const { i } of active) caps[i] = preference;
       shared = maximum(0, preference, trial);
       continue;

@@ -1045,6 +1045,20 @@ describe('search projection and admission', () => {
   }
 
   const hit = { id: 'a'.repeat(64), text: 'hit', score: 0.99 };
+  test('repricing an earlier fallback preserves the best affordable fourth match', async () => {
+    const first = { ...hit, score: 0.999, id: 'a'.repeat(207) };
+    const second = { ...first, id: 'b'.repeat(467) };
+    const third = { ...hit, id: 'c'.repeat(207) };
+    const fourth = { ...hit, id: 'd'.repeat(142) };
+    const cheaper = { ...hit, score: 0.98 };
+    const groups = [[first], [second, hit], [third], [fourth, cheaper]];
+    const result = await rankedLinks(7444, i => groups[i]);
+    expect(result).toMatchObject({
+      matches: [[first], [hit], [], [fourth]],
+      snippets: [13, 12, 15, 12],
+    });
+  });
+
   test.each([8000, 7444])(
     'a second chunk cannot displace four affordable best matches at %i bytes',
     async limit => {
