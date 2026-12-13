@@ -18,9 +18,17 @@ import {
   flows,
   admitRecord,
   hasDecision,
+  publicDestination,
 } from '../../src/core/security/policy';
 import { serviceRequest } from '../../src/core/security/fetchGuard';
-import { scope, withCall, withPage, Budget, browserRequest } from '../../src/core/security/budget';
+import {
+  scope,
+  withCall,
+  withPage,
+  Budget,
+  browserRequest,
+  withAcquisition,
+} from '../../src/core/security/budget';
 import { capabilityState, probeBrowser, withBrowser } from '../../src/core/security/capabilities';
 import * as addresses from '../../src/core/security/publicHttpUrl';
 import { guardBrowserContext } from '../../src/core/content/extractors/browserContext';
@@ -1853,3 +1861,66 @@ test('direct provider requests accumulate per call', async () => {
   });
   expect(hits).toBe(1);
 });
+
+test('render stage binds the original HTTP URL even with unused pages', async () => {
+  const url = 'https://example.test/one';
+  const render = jest.fn(async () => {});
+  await withPage(async token => {
+    await withAcquisition('http', url, token, async () => {});
+    expect(() => withAcquisition('render', url + '2', token, render)).toThrow('limit_exceeded');
+    expect(render).not.toHaveBeenCalled();
+    await withAcquisition('render', url, token, render);
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+});
+
+test('one valid Tavily POST spends one query', async () => {
+  let hits = 0;
+  const endpoint = await fixture((_req, res) => {
+    hits++;
+    res.end('{}');
+  });
+  configure({
+    SEARCH_PROVIDER: 'tavily',
+    SEARCH_PROVIDER_URL: endpoint,
+    ALLOW_SEARCH_DISCLOSURE: 'true',
+  });
+  await authorizeEndpoints();
+  await withCall(async () => {
+    const payload = { query: 'x', topic: 'general', search_depth: 'basic', max_results: 1 };
+    const response = await serviceRequest(
+      providers.tavily,
+      { method: 'POST', body: JSON.stringify(payload) },
+      'tavily'
+    );
+    expect(response.statusCode).toBe(200);
+    expect(hits).toBe(1);
+    expect(scope().budget.used.queries).toBe(1);
+  });
+});
+
+test('revoked socket lookup ignores a late DNS answer without a second callback', async () => {
+  let answer!: () => void;
+  jest
+    .spyOn(dns as { lookup: LookupFunction }, 'lookup')
+    .mockImplementation((_host, _opts, done) => {
+      answer = () => done(null, [{ address: '8.8.8.8', family: 4 }]);
+    });
+  const socket = jest.fn();
+  await withPage(async () => {
+    publicDestination(new URL('https://example.org/'))('example.org', { all: true }, socket);
+    expect(socket).not.toHaveBeenCalled();
+  });
+  expect(socket).toHaveBeenCalledWith(expect.objectContaining({ reason: 'endpoint_denied' }), []);
+  expect(socket).toHaveBeenCalledTimes(1);
+  answer();
+  expect(socket).toHaveBeenCalledTimes(1);
+});
+
+test('pool rejects an identical deployment reset during asynchronous creation', async () =>
+  withStore(async settings => {
+    // No call scope or deadline, no previous pool. The first check has already run.
+    const opening = getPool();
+    configure(settings);
+    await expect(opening).rejects.toThrow('deployment_changed');
+  }));
