@@ -1,5 +1,7 @@
 # I1a offline comparison
 
+See [round 2 verification](i1a-round2.md) for the latest five-run comparison and regression evidence.
+
 Run `node test/performance/i1a-offline.mjs` from the worktree root on an idle machine with dependencies installed and commit 2f3f6a8 available. Run with Node 26.12.1, browser operations unavailable, inline DuckDB, no extension downloads and a new private directory per variant. Both use the same local HTTP fixtures, credentials, constant embeddings and in-memory MCP transport. The baseline uses Git objects. Test substitutions route the provider and fixture pages to loopback, preserve the loopback embedding address inside Docker and suppress log I/O in both variants.
 
 Each of the twelve scenarios carries one point. Search requires evidence from the matching page, including both queries for the multi-query case. Exact text must survive in long technical documentation, Greek prose, a code example and a quoted untrusted instruction. Literal matching must preserve the baseline UTF-16 offset. Local embedding must receive a request and deliver relevant content without an outage warning. The outage fixture must still yield matching text. A plain HTTP page must work with no browser. A repeated eligible lookup must avoid another fetch. A compact lookup must include the match within 4096 payload bytes. This last scenario is a size proxy for small contexts. The fixtures measure transport and retrieval behavior, not model reasoning or real-world ranking quality.
