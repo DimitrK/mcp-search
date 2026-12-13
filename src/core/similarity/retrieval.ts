@@ -9,9 +9,14 @@ export async function settleQueries<T>(
   queries: string[],
   rank: (query: string) => Promise<T>,
   concurrency?: number
-): Promise<(T | undefined)[]> {
-  const settled = await settleQueryBatch(queries, rank, concurrency);
-  return settled.map(result => (result.status === 'fulfilled' ? result.value : undefined));
+) {
+  // Semantic batches have no rate gate, so every occurrence has a slot,
+  // even when ranking fails or times out. Keep it through lexical fallback.
+  const { settled, slots } = await settleQueryBatch(queries, rank, concurrency);
+  return {
+    attempts: settled.map(result => (result.status === 'fulfilled' ? result.value : undefined)),
+    budgets: slots.map(slot => slot.child),
+  };
 }
 
 // §8.7.1. An empty array means the path ran. Undefined means it did not.

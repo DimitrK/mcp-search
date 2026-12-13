@@ -6,7 +6,7 @@ import {
 } from '../core/similarity/retrieval';
 import { boundedCosine, unitVector } from '../core/vector/validateVector';
 import { ceilings } from '../core/security/limits';
-import { requireLimit, type Budget } from '../core/security/budget';
+import { partitionQueries, requireLimit, type Budget } from '../core/security/budget';
 import { textBytes } from '../core/content/textBytes';
 import { type PageToken, withPage, scope, checkDeadline } from '../core/security/budget';
 import { flows, admitRecord, eligibleRecord, hasDecision } from '../core/security/policy';
@@ -154,11 +154,7 @@ type Matches = ReadFromPageOutputType['queries'];
 
 // Share document vectors, never query failures. Preserve the single-query
 // mixed POST (and its retry accounting) when no sibling can be affected.
-async function rankTransient(
-  chunks: RelevantChunkType[],
-  queries: string[],
-  max: number
-): Promise<SemanticAttempts> {
+async function rankTransient(chunks: RelevantChunkType[], queries: string[], max: number) {
   const env = getEnvironment();
   const provider = await createEmbeddingProvider({
     type: 'http',
@@ -246,6 +242,7 @@ async function retrieve(
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let eligible: RelevantChunkType[] | undefined;
   let semantic: SemanticAttempts = [];
+  let outputBudgets: Budget[] | undefined;
   let manager: SimilaritySearchManager | null = null;
   try {
     if (response.notModified) {
@@ -313,7 +310,9 @@ async function retrieve(
         eligible = local;
         if (canEmbed && queries.length) {
           try {
-            semantic = await rankTransient(local, queries, input.maxResults);
+            const ranked = await rankTransient(local, queries, input.maxResults);
+            semantic = ranked.attempts;
+            outputBudgets = ranked.budgets;
           } catch {
             checkDeadline();
           }
@@ -328,6 +327,7 @@ async function retrieve(
           const matches = await manager.searchMultiple(queries, url, input.maxResults, {
             correlationId,
           });
+          outputBudgets = matches.budgets;
           semantic = matches.attempts.map(
             chunks => chunks && RelevantChunkMapper.mapChunksToRelevant(chunks)
           );
@@ -358,9 +358,21 @@ async function retrieve(
       : [{ query: '', results: eligible }];
     if (results.some(entry => entry.warnings?.includes('embedding_unavailable'))) degraded();
     if (allPathsMissed(results)) note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
-    for (const entry of results)
-      for (const chunk of entry.results)
-        budget.charge('textBytes', textBytes(chunk.text) + textBytes(chunk.sectionPath));
+    // Shared page work is already paid for. Debit returned text against
+    // the same occurrence that paid for its query vector, including retries.
+    const owners = outputBudgets ?? partitionQueries(queries).map(slot => slot.child);
+    results.forEach((entry, i) => {
+      const bytes = entry.results.reduce(
+        (sum, chunk) => sum + textBytes(chunk.text) + textBytes(chunk.sectionPath),
+        0
+      );
+      const owner = owners[requested[i]?.index] ?? budget;
+      if (queries.length > 1 && bytes > owner.remaining('textBytes')) {
+        // Ranking completed. Preserve its method, outcome and warnings.
+        entry.results = [];
+        entry.note = 'limit_exceeded';
+      } else owner.charge('textBytes', bytes);
+    });
     const payload: ReadFromPageOutputType = {
       url: input.url,
       title: document.metadata ? document.metadata.title : document.title ?? null,

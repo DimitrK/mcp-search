@@ -1,5 +1,5 @@
 import { settleQueries } from './retrieval';
-import { withCall, scope } from '../security/budget';
+import { withCall, scope, type Budget } from '../security/budget';
 import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
 import { HttpStatusError } from '../errors';
 import type pino from 'pino';
@@ -54,7 +54,8 @@ function consolidateRanked(rows: ConsolidatableChunk[]): ConsolidatedChunk[] {
 class SearchBatch extends Map<string, ConsolidatedChunk[]> {
   constructor(
     queries: string[],
-    readonly attempts: (ConsolidatedChunk[] | undefined)[]
+    readonly attempts: (ConsolidatedChunk[] | undefined)[],
+    readonly budgets: Budget[]
   ) {
     super();
     queries.forEach((query, i) => this.set(query, attempts[i] ?? []));
@@ -277,14 +278,14 @@ export class SimilaritySearchManager {
 
       childLogger.debug('Starting parallel similarity searches');
 
-      const attempts = await withTiming(childLogger, 'manager.searchMultiple', () =>
+      const { attempts, budgets } = await withTiming(childLogger, 'manager.searchMultiple', () =>
         settleQueries(
           queries,
           query => this.searchSimilar(url, query, maxResults, options, true),
           concurrency
         )
       );
-      const results = new SearchBatch(queries, attempts);
+      const results = new SearchBatch(queries, attempts, budgets);
 
       childLogger.info(
         {

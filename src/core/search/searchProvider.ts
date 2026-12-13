@@ -105,7 +105,7 @@ export abstract class BatchedSearchProvider implements SearchProvider {
         `${this.name}.search.batch`,
         () =>
           queries.length > 1
-            ? settleQueryBatch(queries, run, concurrency, this.rate)
+            ? settleQueryBatch(queries, run, concurrency, this.rate).then(batch => batch.settled)
             : Promise.allSettled(queries.map(run))
       );
       const results = settled.map((result, index) => {

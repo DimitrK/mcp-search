@@ -45,7 +45,10 @@ async function fetchAndSearchUrl(
   try {
     const response = await handleReadFromPage(
       {
-        url, query, maxResults: 30, includeMetadata,
+        url,
+        query,
+        maxResults: 30,
+        includeMetadata,
         ...(atStart && !atStart('index:' + url) && { forceRefresh: true }),
       },
       logger
@@ -215,7 +218,7 @@ export async function handleWebSearch(
 
     // Retained pages serialize by URL. Start each query's clock after the
     // preceding read releases its lock, even if both providers return one URL.
-    const settled = await settleQueryBatch(
+    const { settled } = await settleQueryBatch(
       queries,
       searchQuery,
       serial ? 1 : undefined,

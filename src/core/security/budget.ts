@@ -444,24 +444,13 @@ async function settlementTime(size: number, concurrency: number, rate?: QueryRat
 
 // Allocate indivisible remainders by query text, with stable occurrence order
 // for duplicates. Dispatch and return in caller order. Only usage debits ancestors.
-export async function settleQueryBatch<T>(
-  queries: string[],
-  work: (query: string, index: number) => Promise<T>,
-  concurrency = scope().budget.limits.concurrency,
-  rate?: QueryRate
-): Promise<PromiseSettledResult<T>[]> {
-  const { budget, page, signal } = scope();
-  requireLimit(
-    Number.isSafeInteger(concurrency) && concurrency > 0 && concurrency <= budget.limits.concurrency
-  );
-  if (!queries.length) return [];
+export function partitionQueries(queries: string[], count = queries.length) {
+  const { budget, page } = scope();
   const order = queries
     .map((_, i) => i)
     .sort((a, b) => (queries[a] < queries[b] ? -1 : queries[a] > queries[b] ? 1 : 0));
-  const { count, durationMs } = await settlementTime(queries.length, concurrency, rate);
   const slots = order.slice(0, count).sort((a, b) => a - b);
-  const plans = slots.map(index => {
-    const query = queries[index];
+  return slots.map(index => {
     const rank = order.indexOf(index);
     const share = (unit: Unit) => {
       const total = budget.remaining(unit);
@@ -476,7 +465,24 @@ export async function settleQueryBatch<T>(
       images: share('images'),
       lexicalTimeReserved: !!page,
     };
-    const child = new Budget({ concurrency: 1 }, budget, allowance);
+    return { index, child: new Budget({ concurrency: 1 }, budget, allowance) };
+  });
+}
+
+export async function settleQueryBatch<T>(
+  queries: string[],
+  work: (query: string, index: number) => Promise<T>,
+  concurrency = scope().budget.limits.concurrency,
+  rate?: QueryRate
+) {
+  const { budget, page, signal } = scope();
+  requireLimit(
+    Number.isSafeInteger(concurrency) && concurrency > 0 && concurrency <= budget.limits.concurrency
+  );
+  const { count, durationMs } = await settlementTime(queries.length, concurrency, rate);
+  const slots = partitionQueries(queries, count);
+  const plans = slots.map(({ index, child }) => {
+    const query = queries[index];
     return async () => {
       checkDeadline();
       if (rate) requireLimit(child.remaining('queries') > 0);
@@ -493,10 +499,10 @@ export async function settleQueryBatch<T>(
     const batch = plans.slice(i, i + concurrency);
     const results = await Promise.allSettled(batch.map(start => start()));
     results.forEach((result, j) => {
-      settled[slots[i + j]] = result;
+      settled[slots[i + j].index] = result;
     });
   }
-  return settled;
+  return { settled, slots };
 }
 
 export function withRequest<T>(work: () => Promise<T>, timeoutMs?: number) {
