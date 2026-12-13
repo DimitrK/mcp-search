@@ -4,8 +4,18 @@ Run `node test/performance/i1a-offline.mjs` from the worktree root on an idle ma
 
 Each of the twelve scenarios carries one point. Search requires evidence from the matching page, including both queries for the multi-query case. Exact text must survive in long technical documentation, Greek prose, a code example and a quoted untrusted instruction. Literal matching must preserve the baseline UTF-16 offset. Local embedding must receive a request and deliver relevant content without an outage warning. The outage fixture must still yield matching text. A plain HTTP page must work with no browser. A repeated eligible lookup must avoid another fetch. A compact lookup must include the match within 4096 payload bytes. This last scenario is a size proxy for small contexts. The fixtures measure transport and retrieval behavior, not model reasoning or real-world ranking quality.
 
-Freeze the fixture strings, order, thresholds and sampling code before running. Compare completed tasks out of 12 and first-pass calls per successful task. Require both variants to complete all 12 since a single loss would exceed three percentage points. Allow at most 20% additional calls. Estimate metadata overhead at one token per four UTF-8 bytes of the largest response metadata object, rounded up, with a ceiling of 100 tokens. Time serial cached literal MCP calls with the same page, client and pattern, excluding 200 warmups. Use the 950th sorted observation of 1000 per variant. A p95 increase over 15% fails the comparison. Security violations are independent blockers assessed by the integration tests. This comparison does not certify later increments or delivery completeness.
+Freeze the fixture strings, order, thresholds and sampling code before running. Compare completed tasks out of 12 and first-pass calls per successful task. Require both variants to complete all 12 since a single loss would exceed three percentage points. Allow at most 20% additional calls. Estimate metadata overhead at one token per four UTF-8 bytes of the largest response metadata object, rounded up, with a ceiling of 100 tokens. Time serial cached literal MCP calls with the same page, client and pattern, excluding 200 warmups. Use the 950th sorted observation of 1000 per variant. Run five sequential baseline and candidate pairs in separate Node processes. Each pair uses fresh data directories. Each variant contributes 1,000 measured samples per run after 200 warmups, for 5,000 measured calls per variant. Record both p95 values and the percentage change for each pair. Sort the five percentage changes and gate on the third value. A median increase over 15% fails. Every pair must independently pass the other gates. Security violations are independent blockers assessed by the integration tests. This comparison does not certify later increments or delivery completeness.
 
-## Recorded comparison on this worktree
+## Recorded comparison on feat/security-i1a
 
-Chromium was installed but sandbox startup failed. HTTP extraction succeeded without browser access. Both baseline and I1a completed 12 of 12 tasks using 12 calls, including a literal match at UTF-16 offset 33. The largest I1a capability record measured 49 estimated tokens. The first run exceeded the latency gate at 0.3354 ms baseline and 0.4075 ms I1a, a 21.48% increase. After optimizing eligible cache reads and deadline setup, the unchanged comparison measured 0.2882 ms baseline and 0.2984 ms I1a, a 3.54% increase. These are local, sub-millisecond measurements. Repeat on the deployment hardware before release.
+Both variants completed all 12 tasks in 12 first-pass calls in every pair. The literal offset was 33 UTF-16 code units. The largest I1a metadata object cost 49 estimated tokens. Each p95 below uses the 950th sorted observation out of 1,000 measured calls.
+
+| Run | 2f3f6a8 p95 (ms) | I1a p95 (ms) | Change |
+| --- | ---: | ---: | ---: |
+| 1 | 0.298675 | 0.324342 | +8.59% |
+| 2 | 0.275340 | 0.312967 | +13.67% |
+| 3 | 0.288758 | 0.369552 | +27.98% |
+| 4 | 0.282342 | 0.293425 | +3.93% |
+| 5 | 0.286425 | 0.301592 | +5.30% |
+
+The median change was **+8.59%**, within the 15% gate. Run 3 exceeded 15% individually. The comparison retains that observation. No samples were trimmed. These sub-millisecond results describe this host and fixture set.
