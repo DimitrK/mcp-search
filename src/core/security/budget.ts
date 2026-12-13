@@ -9,6 +9,7 @@ type Unit = 'pages' | 'chunks' | 'embeddingInputs' | 'textBytes' | 'images';
 export function requireLimit(ok: boolean): asserts ok {
   if (!ok) throw new ControlError('limit_exceeded');
 }
+const settings = new WeakMap<ReturnType<typeof getEnvironment>, Limits>();
 export class Budget {
   readonly limits: Limits;
   readonly used = {
@@ -24,8 +25,14 @@ export class Budget {
   };
   private active = 0;
   private activePages = 0;
-  constructor(reductions: Partial<Limits> = {}) {
-    this.limits = reduceLimits(operatorLimits(getEnvironment()), reductions);
+  constructor(reductions?: Partial<Limits>) {
+    const env = getEnvironment();
+    let base = settings.get(env);
+    if (!base) {
+      base = operatorLimits(env);
+      settings.set(env, base);
+    }
+    this.limits = reductions ? reduceLimits(base, reductions) : base;
   }
   charge(unit: Unit, count = 1) {
     checkDeadline();
@@ -80,6 +87,7 @@ export function delay(ms: number) {
   checkDeadline();
   return sleep(ms, undefined, { signal: scopes.getStore()?.signal });
 }
+const completed = new TimeoutError('timeout', 0);
 async function timed<T>(
   budget: Budget,
   ms: number,
@@ -89,18 +97,22 @@ async function timed<T>(
 ) {
   const controller = new AbortController();
   const end = Math.min(performance.now() + ms, scopes.getStore()?.end ?? Infinity);
-  const timeout = new TimeoutError('timeout', ms);
-  const cancel = () => controller.abort(timeout);
+  let expire!: (reason: TimeoutError) => void;
+  const expired = new Promise<never>((_, reject) => {
+    expire = reject;
+  });
+  const cancel = () => {
+    const timeout = new TimeoutError('timeout', ms);
+    expire(timeout);
+    controller.abort(timeout);
+  };
   const timer = setTimeout(cancel, ms);
   parent?.addEventListener('abort', cancel, { once: true });
-  if (parent?.aborted) cancel();
+  if (parent?.aborted) controller.abort(new TimeoutError('timeout', ms));
   const { signal } = controller;
   try {
     return await scopes.run({ budget, end, signal, page }, async () => {
       checkDeadline();
-      const expired = new Promise<never>((_, reject) =>
-        signal.addEventListener('abort', () => reject(timeout), { once: true })
-      );
       const result = await Promise.race([work(), expired]);
       checkDeadline();
       return result;
@@ -108,7 +120,7 @@ async function timed<T>(
   } finally {
     clearTimeout(timer);
     parent?.removeEventListener('abort', cancel);
-    cancel(); // Detached callbacks cannot continue with a spent scope.
+    controller.abort(completed); // Detached callbacks cannot continue with a spent scope.
   }
 }
 export async function withCall<T>(

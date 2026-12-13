@@ -176,7 +176,7 @@ export class EmbeddingIntegrationService {
     try {
       await this.embeddingProvider.close();
       this.log.debug({}, 'Embedding integration service closed');
-    } catch (error) {
+    } catch {
       this.log.warn({ reason: 'failed' }, 'Error closing embedding provider - continuing anyway');
       // Don't throw - cleanup failures shouldn't crash the application
     }

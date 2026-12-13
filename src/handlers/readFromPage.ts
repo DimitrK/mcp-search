@@ -96,8 +96,6 @@ export async function handleReadFromPage(
   return withPage(async () => {
     const { budget } = scope();
     budget.queries(input.query);
-    const correlationId = generateCorrelationId();
-    const log = logger.child({ correlationId });
     let url: string;
     try {
       url = normalizeUrl(input.url);
@@ -110,6 +108,17 @@ export async function handleReadFromPage(
       );
     }
     assertPublicHttpUrl(url);
+    // An eligible snapshot is immutable. Capture it synchronously only when
+    // there's no refresh ahead of this read. Recheck after waiting otherwise.
+    if (input.find && !input.forceRefresh && !pendingReadsByUrl.has(url)) {
+      const page = getPageText(url);
+      if (page) {
+        budget.charge('textBytes', Buffer.byteLength(page.text));
+        return findResponse(input, input.find, page, context);
+      }
+    }
+    const correlationId = generateCorrelationId();
+    const log = logger.child({ correlationId });
     // No shared promise, URL key or cached extraction for transient reads.
     const release = flows().retain ? await acquirePageRead(url, log) : undefined;
     try {
