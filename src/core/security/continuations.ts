@@ -3,7 +3,7 @@ import { serialize, deserialize } from 'node:v8';
 import { configurationGeneration, getEnvironment } from '../../config/environment';
 import { textBytes } from '../content/textBytes';
 import { ControlError } from '../errors';
-import { checkDeadline, scope } from './budget';
+import { checkDeadline, scope, type Budget } from './budget';
 import { flows, policyVersion } from './policy';
 import { normalizeUrl } from '../../utils/urlValidator';
 import { sha256Hex } from '../../utils/contentHash';
@@ -170,6 +170,25 @@ function handle(snapshot: Snapshot, position: Position[]) {
     .update(JSON.stringify(position))
     .digest('base64url');
 }
+// Only the handle minted for this response can be advertised. Allocation
+// probes reserve space using a placeholder and never pass through this gate.
+const issued = new WeakMap<Budget, string>();
+function markIssued(key: string) {
+  issued.set(scope().budget, key);
+  return key;
+}
+export function issuedForRead(key: string, url: string) {
+  checkDeadline();
+  const entry = entries.get(key);
+  return (
+    !!entry &&
+    issued.get(scope().budget) === key &&
+    flows().retain &&
+    entry.snapshot.expires > Date.now() &&
+    entry.snapshot.document === sha256Hex(normalizeUrl(url)) &&
+    handle(entry.snapshot, entry.position) === key
+  );
+}
 export function issue(state: PageState, position: Position[], session: string, previous?: string) {
   checkDeadline();
   if (!flows().retain) return;
@@ -185,7 +204,7 @@ export function issue(state: PageState, position: Position[], session: string, p
     return;
   current.hash = snapshot.hash;
   const key = handle(snapshot, position);
-  if (entries.has(key)) return key;
+  if (entries.has(key)) return markIssued(key);
   const seen = new Set<Snapshot>();
   let count = 0,
     local = 0,
@@ -215,7 +234,7 @@ export function issue(state: PageState, position: Position[], session: string, p
         timer = undefined;
       }
     }, 1000).unref();
-  return key;
+  return markIssued(key);
 }
 export function resume(key: string, session: string) {
   checkDeadline();

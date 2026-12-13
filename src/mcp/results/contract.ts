@@ -74,20 +74,31 @@ const condition = z.enum([
   'no_relevant_content',
 ]);
 export type Condition = z.infer<typeof condition>;
-const delivery = z.strictObject({
-  outcome: z.enum(['complete', 'partial_return', 'truncated', 'withheld']),
-  conditions: z.array(condition).optional(),
-  envelopeTokens: count,
-  budgetTruncated: z.boolean().optional(),
-  withheldSources: count.optional(),
-  returnedSources: count.optional(),
-  cursor: z
-    .string()
-    .regex(/^[A-Za-z0-9_-]{43}$/)
-    .optional(),
-  reason: z.literal('continuation_unavailable').optional(),
-  recovery: z.literal('continue').optional(),
-});
+const delivery = z
+  .strictObject({
+    outcome: z.enum(['complete', 'partial_return', 'truncated', 'withheld']),
+    conditions: z.array(condition).optional(),
+    envelopeTokens: count,
+    budgetTruncated: z.boolean().optional(),
+    withheldSources: count.optional(),
+    returnedSources: count.optional(),
+    cursor: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{43}$/)
+      .optional(),
+    reason: z.literal('continuation_unavailable').optional(),
+    recovery: z.literal('continue').optional(),
+  })
+  .refine(d => {
+    const more = d.conditions?.includes('more_available') ?? false;
+    const truncated = d.outcome === 'truncated';
+    return (
+      more === !!d.cursor &&
+      more === !!d.recovery &&
+      truncated === !!d.budgetTruncated &&
+      (truncated ? more !== !!d.reason : !more && !d.reason)
+    );
+  });
 const methodCoverage = z.enum(['complete', 'partial', 'failed', 'not_run']);
 export const Retrieval = z
   .strictObject({

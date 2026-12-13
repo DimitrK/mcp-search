@@ -4,7 +4,7 @@ import { allocate } from '../../../src/mcp/results/allocation';
 import { readPage } from '../../../src/mcp/results/pages';
 import { record, type Plan } from '../../../src/mcp/results/envelope';
 import { publish, tryPublish, evidence, withinLimits } from '../../../src/mcp/results/publish';
-import { beginRead, type PageState } from '../../../src/core/security/continuations';
+import { beginRead, issue, resume, type PageState } from '../../../src/core/security/continuations';
 
 function page(scores: number[], size = 4000): PageState {
   const url = 'https://example.com/';
@@ -104,30 +104,51 @@ test('duplicate titles and snippets count even without enrichment', () => {
     evidence({ queries: [{ query: 'q', result: { provider: 'google', items: [item, item] } }] })
   ).toEqual({ peak: 4, tokens: 4 });
 });
-test('coexisting method coverage and delivery conditions survive both channels', () =>
-  withCall(async () => {
-    const state = page([1], 4);
-    const plan: Plan = {
-      payload: state.payload,
-      sources: [record('s1'), record('s2', 'classification_deferred')],
-      truncated: true,
-      cursor: 'a'.repeat(43),
-      retrieval: {
-        method: 'hybrid',
-        semanticCoverage: 'partial',
-        lexicalCoverage: 'complete',
-        totalChunks: 186,
-        embeddedChunks: 30,
-      },
-    };
-    const result = publish(plan);
-    const body = JSON.parse(result.content[0].text);
-    expect(body).toEqual(result.structuredContent);
-    expect(body.retrieval).toEqual(plan.retrieval);
-    expect(body.delivery.conditions).toEqual(
-      expect.arrayContaining(['more_available', 'withheld', 'semantic_coverage_partial'])
-    );
-  }));
+test('coexisting method coverage and delivery conditions survive both channels', async () => {
+  const env = process.env;
+  process.env = {
+    ...env,
+    INPUT_CLASSIFICATION: 'public',
+    DEPLOYMENT_CLASSIFICATION: 'public',
+    DOCUMENT_CLASSIFICATION: 'public',
+    ALLOW_RETENTION: 'true',
+  };
+  clearEnvironmentCache();
+  try {
+    await withCall(async () => {
+      const state = page([1], 4);
+      const plan: Plan = {
+        payload: state.payload,
+        sources: [record('s1'), record('s2', 'classification_deferred')],
+        truncated: true,
+
+        retrieval: {
+          method: 'hybrid',
+          semanticCoverage: 'partial',
+          lexicalCoverage: 'complete',
+          totalChunks: 186,
+          embeddedChunks: 30,
+        },
+      };
+      state.retrieval = plan.retrieval!;
+      const position = [{ index: 0, offset: 2 }];
+      plan.cursor = issue(state, position, 'A');
+      expect(plan.cursor).toBeDefined();
+      state.payload.queries[0].results[0].text = 'aa';
+      const result = publish(plan);
+      const body = JSON.parse(result.content[0].text);
+      expect(body).toEqual(result.structuredContent);
+      expect(resume(body.delivery.cursor, 'A').position).toEqual(position);
+      expect(body.retrieval).toEqual(plan.retrieval);
+      expect(body.delivery.conditions).toEqual(
+        expect.arrayContaining(['more_available', 'withheld', 'semantic_coverage_partial'])
+      );
+    });
+  } finally {
+    process.env = env;
+    clearEnvironmentCache();
+  }
+});
 test('image bytes count only against the serialized limit', () =>
   withCall(async () => {
     const jpeg = Buffer.alloc(12000).toString('base64');

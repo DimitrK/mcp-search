@@ -231,3 +231,13 @@ test('literal windows cannot switch source', () =>
     payload.matches[0].sourceId = 's2';
     expect(() => publish({ payload, sources: [pageRecord()] })).toThrow('invalid_result');
   }));
+test.each([
+  { conditions: ['more_available'] },
+  { truncated: true, conditions: ['more_available'] },
+  { truncated: true, cursor: 'a'.repeat(43) },
+  { cursor: 'b'.repeat(43) },
+] as Partial<Plan>[])('inconsistent or unissued continuation rejected %j', delta =>
+  withCall(async () => {
+    expect(() => publish({ ...ordinary(), ...delta })).toThrow('invalid_result');
+  })
+);

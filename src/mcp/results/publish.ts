@@ -1,3 +1,4 @@
+import { issuedForRead } from '../../core/security/continuations';
 import { z } from 'zod';
 import { getEnvironment } from '../../config/environment';
 import { toToolError, type ToolErrorContext, type ToolErrorCode } from '../../core/errors';
@@ -126,6 +127,14 @@ function assemble(plan: Plan, final: boolean, image?: Image) {
   };
   let meta = capabilityState();
   if (final) {
+    if (
+      plan.cursor !== body.delivery.cursor ||
+      (plan.cursor &&
+        (!body.payload ||
+          !('lastCrawled' in body.payload) ||
+          !issuedForRead(plan.cursor, body.payload.url)))
+    )
+      throw new Error('invalid_result');
     const parsed = Result.safeParse(body);
     const validated = Meta.safeParse(meta);
     if (!parsed.success || !validated.success || !linked(plan, parsed.data.payload))
