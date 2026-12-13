@@ -254,3 +254,63 @@ describe('I1b generated pages', () => {
     })
   );
 });
+
+describe('I1b closure follow-up', () => {
+  function pageWithQuery(queryBytes: number, text: string): PageState {
+    const fixture = structuredClone(state);
+    fixture.input.query = fixture.payload.queries[0].query = 'q'.repeat(queryBytes);
+    fixture.payload.queries[0].results[0] = { sourceId: 's1', id: 'a'.repeat(64), text };
+    return fixture;
+  }
+  test('a terminal page requires no space for an additional cursor', () =>
+    withCall(
+      async () => {
+        const fixture = pageWithQuery(479, 'a🍏');
+        const out = readPage(fixture, 'A');
+        expect(out.structuredContent.payload).toMatchObject({
+          queries: [{ results: [{ text: 'a' }] }],
+        });
+        const cursor = out.structuredContent.delivery.cursor;
+        expect(cursor).toBeDefined();
+        const saved = resume(cursor!, 'A');
+        expect(saved.position).toEqual([{ index: 0, offset: 1 }]);
+        const last = readPage(saved.state, 'A', saved.position, cursor);
+        expect(last.structuredContent.payload).toMatchObject({
+          queries: [{ results: [{ text: '🍏' }] }],
+        });
+        expect(last.structuredContent.delivery.cursor).toBeUndefined();
+      },
+      undefined,
+      { evidenceTokens: 1, resultTokens: 768 }
+    ));
+  test('dropping an optional title leaves room for the only scalar', () =>
+    withCall(
+      async () => {
+        const fixture = pageWithQuery(500, '🍏');
+        fixture.payload.title = 'T';
+        const out = readPage(fixture, 'A');
+        expect(out.structuredContent.payload).toMatchObject({
+          title: null,
+          queries: [{ results: [{ text: '🍏' }] }],
+        });
+        expect(out.structuredContent.delivery.cursor).toBeUndefined();
+      },
+      undefined,
+      { evidenceTokens: 1, resultTokens: 768 }
+    ));
+  test('an empty chunk before a paged prefix still permits progress', () =>
+    withCall(
+      async () => {
+        const fixture = pageWithQuery(10, '🍏abc');
+        fixture.payload.queries[0].results.unshift({ sourceId: 's1', id: '0', text: '' });
+        const out = readPage(fixture, 'A');
+        const payload = out.structuredContent.payload as PageState['payload'];
+        expect(payload.queries[0].results.map(c => c.text).join('')).toBe('🍏');
+        expect(resume(out.structuredContent.delivery.cursor!, 'A').position).toEqual([
+          { index: 1, offset: 2 },
+        ]);
+      },
+      undefined,
+      { evidenceTokens: 1 }
+    ));
+});

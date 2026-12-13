@@ -969,3 +969,73 @@ test('a withheld title stops its snippet but leaves room for the next candidate'
     expect(r.structuredContent.delivery.outcome).toBe('truncated');
   }
 });
+
+describe('I1b closure follow-up', () => {
+  test('an impossible tied provider cannot demote a higher-scoring title', async () => {
+    const limits = { sourceTokens: 10, evidenceTokens: 7 };
+    const a = link('a', 24, [ref('a', 0.99)], 0.995);
+    const c = link('c', 24, [], 0.994);
+    const z = link('z', 879, [ref('z', 0.98)], 0.995);
+    const control = await orders([[a, c]], limits);
+    const augmented = await orders([[a, c, z]], limits);
+    const first = (r: Reply) => items(r)[0]?.link;
+    expect(control.map(first)).toEqual([a.raw.link, a.raw.link]);
+    expect(augmented.map(first)).toEqual(control.map(first));
+  });
+
+  test('an unserved provider tie competes at zero bytes against another query', async () => {
+    const a = link('a', 24, [ref('a', 0.99)], 0.995);
+    const b = link('b', 24, [ref('b', 0.98)], 0.995);
+    const w = link('w', 24, [], 0.1);
+    const pair = await orders([[a, b], [w]], { sourceTokens: 10, evidenceTokens: 7 });
+    expect(pair.map(r => [items(r).length, items(r, 1).length])).toEqual([
+      [1, 0],
+      [1, 0],
+    ]);
+  });
+
+  async function pathCopies(
+    headings: string[],
+    { hasLabels = false }: { hasLabels?: boolean } = {}
+  ): Promise<{ path: string | undefined; label: string | undefined }[]> {
+    const group = headings.map(heading => {
+      const match = { ...ref('a', 0.99, 'hit'), sectionPath: [heading] };
+      const entry = link('a', 24, [match], 0.98);
+      if (hasLabels) entry.raw.displayLink = heading === 'aa' ? 'Z' : 'A';
+      return entry;
+    });
+    // The usual fixture looks up the first matching URL. Record each response separately.
+    for (const entry of group)
+      mockLoadPage.mockResolvedValueOnce(page(entry.raw.link, 'test', entry.refs));
+    const limits = hasLabels
+      ? { sourceTokens: 20, evidenceTokens: 20 }
+      : { sourceTokens: 16, evidenceTokens: 8 };
+    const response = await searchFixture([group], limits, { display: hasLabels });
+    return items(response).map(i => ({
+      path: i.inPageMatchingReferences?.relevantChunks[0]?.sectionPath?.[0],
+      label: i.displayLink,
+    }));
+  }
+
+  test('path-only differences between copies of one URL break a one-item tie', async () => {
+    const first = await pathCopies(['zz', 'aa']);
+    const second = await pathCopies(['aa', 'zz']);
+    expect([first, second].map(group => group.map(i => i.path))).toEqual([['aa'], ['aa']]);
+  });
+
+  test('visible labels stay with the original reference on each duplicate URL', async () => {
+    const copies = await pathCopies(['zz', 'aa'], { hasLabels: true });
+    expect(Object.fromEntries(copies.map(c => [c.path!, c.label]))).toEqual({ zz: 'A', aa: 'Z' });
+  });
+
+  test('a complete response may spend the bytes of an unnecessary truncation notice', async () => {
+    const a = link('a', 24, [], 0.99);
+    a.raw.snippet = 's'.repeat(1264);
+    const control = await searchFixture([[a]], { resultTokens: 2000 }, { enrich: false });
+    expect(control.structuredContent.delivery.outcome).toBe('complete');
+    expect(Buffer.byteLength(JSON.stringify(control))).toBe(4000);
+    const exact = await searchFixture([[a]], { resultTokens: 1000 }, { enrich: false });
+    expect(items(exact)[0].snippet.length).toBe(1264);
+    expect(exact).toEqual(control);
+  });
+});
