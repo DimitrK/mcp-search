@@ -2143,7 +2143,7 @@ test('direct inline raw fallback spends no second page when browser is unavailab
   );
 });
 
-test.each(['id', 'url', 'clear', 'dimension'])(
+test.each(['id', 'url', 'clear', 'dimension', 'replacement'])(
   'removing chunks by %s revokes the index decision',
   async method =>
     withStore(async () => {
@@ -2166,9 +2166,19 @@ test.each(['id', 'url', 'clear', 'dimension'])(
       if (method === 'url') await deleteChunksByUrl(url);
       if (method === 'clear') await clearEmbeddingConfig();
       if (method === 'dimension') await ensureEmbeddingConfig('model', 3);
+      if (method === 'replacement') {
+        await replaceChunksForUrl(
+          url + '3',
+          [{ id: 'three', text: 'new', tokens: 1, embedding: [1, 0, 0] }],
+          {
+            embeddingConfig: { modelName: 'model', dimension: 3 },
+          }
+        );
+        expect(hasDecision('index:' + url + '3')).toBe(true);
+      }
       expect(hasDecision('index:' + url)).toBe(false);
       expect(hasDecision('index:' + url + '2')).toBe(method === 'id' || method === 'url');
-      if (method !== 'dimension')
+      if (method !== 'dimension' && method !== 'replacement')
         expect((await documents.getDocument(url))?.content_hash).toBe('unchanged');
       expect(await search()).toEqual([]);
       expect(send).not.toHaveBeenCalled();
@@ -2179,7 +2189,7 @@ test('model mismatch discloses neither stored nor configured names', async () =>
   withStore(async () => {
     await ensureEmbeddingConfig('storedMarker', 2);
     await expect(ensureEmbeddingConfig('configuredMarker', 2)).rejects.toThrow(
-      /^MCP error -32603: Database error: model_mismatch$/
+      /^MCP error -32603: Database error: model mismatch$/
     );
   }));
 

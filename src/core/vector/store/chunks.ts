@@ -6,6 +6,7 @@ import {
   eligibleRecord,
   hasDecision,
   invalidateRecord,
+  invalidateIndexes,
 } from '../../security/policy';
 import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
@@ -65,25 +66,34 @@ export async function replaceChunksForUrl(
 
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
-  await withTiming(log ?? (console as unknown as pino.Logger), 'db.replaceChunksForUrl', () =>
-    pool.runInTransaction(async conn => {
-      if (opts?.embeddingConfig) {
-        const { modelName, dimension } = opts.embeddingConfig;
-        await ensureEmbeddingConfigOnConnection(conn, modelName, dimension, log);
-      }
+  const recreated = await withTiming(
+    log ?? (console as unknown as pino.Logger),
+    'db.replaceChunksForUrl',
+    () =>
+      pool.runInTransaction(async conn => {
+        let reset = false;
+        if (opts?.embeddingConfig) {
+          const { modelName, dimension } = opts.embeddingConfig;
+          reset = await ensureEmbeddingConfigOnConnection(conn, modelName, dimension, log);
+        }
 
-      await promisifyRunParams(conn, 'DELETE FROM chunks WHERE url = $1', [url]);
-      await writeChunkBatches(conn, [...rows.values()], true);
+        await promisifyRunParams(conn, 'DELETE FROM chunks WHERE url = $1', [url]);
+        await writeChunkBatches(conn, [...rows.values()], true);
 
-      await writeDocument(conn, {
-        ...opts?.document,
-        content_hash: identity,
-        url,
-        last_crawled: new Date().toISOString(),
-      });
-    })
+        await writeDocument(conn, {
+          ...opts?.document,
+          content_hash: identity,
+          url,
+          last_crawled: new Date().toISOString(),
+        });
+        return reset;
+      })
   );
-  if (deployment === getEnvironment()) admitRecord('index:' + url, identity);
+  // A later insert may roll back the table replacement. Publish only after commit.
+  if (deployment === getEnvironment()) {
+    if (recreated) invalidateIndexes();
+    admitRecord('index:' + url, identity);
+  }
 }
 
 async function writeChunkBatches(

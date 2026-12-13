@@ -1,3 +1,4 @@
+import { getEnvironment } from '../../../config/environment';
 import { invalidateIndexes } from '../../security/policy';
 import { DatabaseError } from '../../../mcp/errors';
 import {
@@ -16,10 +17,12 @@ export async function ensureEmbeddingConfig(
   opts?: { correlationId?: string }
 ): Promise<void> {
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
+  const deployment = getEnvironment();
   const pool = await getPool(opts);
-  await pool.runInTransaction(conn =>
+  const recreated = await pool.runInTransaction(conn =>
     ensureEmbeddingConfigOnConnection(conn, modelName, dimension, log)
   );
+  if (recreated && deployment === getEnvironment()) invalidateIndexes();
 }
 
 export async function ensureEmbeddingConfigOnConnection(
@@ -27,8 +30,8 @@ export async function ensureEmbeddingConfigOnConnection(
   modelName: string,
   dimension: number,
   log?: pino.Logger
-): Promise<void> {
-  await withTiming(
+): Promise<boolean> {
+  return withTiming(
     log ?? (console as unknown as pino.Logger),
     'db.ensureEmbeddingConfig',
     async () => {
@@ -45,7 +48,7 @@ export async function ensureEmbeddingConfigOnConnection(
       const existingDim = dimRows[0]?.value ? Number(dimRows[0].value) : undefined;
 
       if (existingModel && existingModel !== modelName) {
-        throw new DatabaseError('model_mismatch');
+        throw new DatabaseError('model mismatch');
       }
 
       // Dimension mismatch with same model indicates configuration change
@@ -71,7 +74,6 @@ export async function ensureEmbeddingConfigOnConnection(
 
         // Drop and recreate chunks table with correct dimension
         await promisifyRun(conn, `DROP TABLE IF EXISTS chunks;`);
-        invalidateIndexes();
         await promisifyRun(
           conn,
           `CREATE TABLE chunks (
@@ -107,12 +109,14 @@ export async function ensureEmbeddingConfigOnConnection(
           ['embedding_dim', String(dimension)]
         );
       }
+      return needsChunksTable;
     }
   );
 }
 
 export async function clearEmbeddingConfig(opts?: { correlationId?: string }): Promise<void> {
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
+  const deployment = getEnvironment();
   const pool = await getPool(opts);
   await withTiming(
     log ?? (console as unknown as pino.Logger),
@@ -121,7 +125,6 @@ export async function clearEmbeddingConfig(opts?: { correlationId?: string }): P
       pool.runInTransaction(async conn => {
         // Clear all embedding-related data for clean slate
         await promisifyRun(conn, `DROP TABLE IF EXISTS chunks;`);
-        invalidateIndexes();
         await promisifyRun(
           conn,
           `DELETE FROM meta WHERE key IN ('embedding_model','embedding_dim')`
@@ -130,4 +133,5 @@ export async function clearEmbeddingConfig(opts?: { correlationId?: string }): P
         log?.info({}, 'Cleared embedding configuration and chunks table');
       })
   );
+  if (deployment === getEnvironment()) invalidateIndexes();
 }
