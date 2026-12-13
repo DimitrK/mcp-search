@@ -85,10 +85,14 @@ async function searchFixture(
     })),
   });
   MockedCreateSearchProvider.mockReturnValue({ name: provider, displayName: provider, search });
+  const pending = groups.map(group => [...group]);
   mockLoadPage.mockImplementation(async ({ url, query }) => {
     const failure = options.failures?.get(url);
     if (failure) throw failure;
-    const entry = groups[qs.indexOf(String(query))].find(x => x.raw.link === url)!;
+    const queue = pending[qs.indexOf(String(query))];
+    const index = queue.findIndex(x => x.raw.link === url);
+    if (index < 0) throw new Error('Unexpected fixture request');
+    const [entry] = queue.splice(index, 1);
     return page(url, String(query), entry.refs);
   });
   const query = qs.length === 1 ? qs[0] : qs;
@@ -1004,9 +1008,6 @@ describe('I1b closure follow-up', () => {
       if (hasLabels) entry.raw.displayLink = heading === 'aa' ? 'Z' : 'A';
       return entry;
     });
-    // The usual fixture looks up the first matching URL. Record each response separately.
-    for (const entry of group)
-      mockLoadPage.mockResolvedValueOnce(page(entry.raw.link, 'test', entry.refs));
     const limits = hasLabels
       ? { sourceTokens: 20, evidenceTokens: 20 }
       : { sourceTokens: 16, evidenceTokens: 8 };
@@ -1038,4 +1039,35 @@ describe('I1b closure follow-up', () => {
     expect(items(exact)[0].snippet.length).toBe(1264);
     expect(exact).toEqual(control);
   });
+});
+
+describe('fixed search field caps', () => {
+  test.each([-1, 0, 1])('a whole path shares one 3200-byte cap, delta %i', async delta => {
+    const { boundedPath } = await import('../../../src/mcp/results/fields');
+    const first = 'a'.repeat(3196 + delta);
+    expect(boundedPath([first, '🍏'])).toEqual(delta > 0 ? [first] : [first, '🍏']);
+  });
+  test('a reference is bounded independently of a lower caller allowance', async () => {
+    const { boundedText } = await import('../../../src/mcp/results/fields');
+    const first = 'a'.repeat(3196);
+    expect(boundedText(first + '🍏x', 'reference')).toBe(first + '🍏');
+    expect(boundedText(first + 'x🍏', 'reference')).toBe(first + 'x');
+  });
+  for (const [field, cap] of [
+    ['title', 800],
+    ['snippet', 1600],
+    ['link', 1600],
+    ['displayLink', 800],
+    ['formattedUrl', 1600],
+  ] as const) {
+    test.each([-1, 0, 1])(`${field} ends at the last complete scalar, cap %i`, async delta => {
+      const a = link('a', 24, []);
+      const start = field === 'link' ? a.raw.link : '';
+      const prefix = start.padEnd(cap + delta - 4, 'x');
+      a.raw[field] = prefix + '🍏';
+      const r = await searchFixture([[a]], {}, { enrich: false, display: true });
+      expect(items(r)[0][field]).toBe(delta > 0 ? prefix : prefix + '🍏');
+      expect(r.structuredContent.delivery.outcome).toBe(delta > 0 ? 'truncated' : 'complete');
+    });
+  }
 });

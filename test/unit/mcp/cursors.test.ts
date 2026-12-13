@@ -313,4 +313,23 @@ describe('I1b closure follow-up', () => {
       undefined,
       { evidenceTokens: 1 }
     ));
+  test('a sparse result retains its original chunk index across replay', () =>
+    withCall(
+      async () => {
+        const fixture = pageWithQuery(10, '🍏abc');
+        const results = fixture.payload.queries[0].results;
+        results[2] = results[0];
+        delete results[0];
+        const out = readPage(fixture, 'A');
+        const cursor = out.structuredContent.delivery.cursor!;
+        const saved = resume(cursor, 'A');
+        expect(saved.position).toEqual([{ index: 2, offset: 2 }]);
+        const last = readPage(saved.state, 'A', saved.position, cursor);
+        expect(last.structuredContent.payload).toMatchObject({
+          queries: [{ results: [{ text: 'abc' }] }],
+        });
+      },
+      undefined,
+      { evidenceTokens: 1 }
+    ));
 });
