@@ -226,13 +226,15 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
 
       // On a non-rendered root innerText falls back to raw textContent.
       // display: contents has no box of its own, but its text can still render.
-      const renderedText = (element: HTMLElement): string => {
+      const hasRenderedBox = (element: Element): boolean => {
         let box = element;
         while (box.parentElement && getComputedStyle(box).display === 'contents') {
           box = box.parentElement;
         }
-        return box.checkVisibility() ? element.innerText : '';
+        return box.checkVisibility();
       };
+      const renderedText = (element: HTMLElement): string =>
+        hasRenderedBox(element) ? element.innerText : '';
       const contentSelectors = [
         ...selectors.content.split(',').map(selector => selector.trim()),
         '#app',
@@ -249,24 +251,46 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
         }
       }
 
-      // Batch layout reads before inserting markers. Keep hidden headings in
+      // Batch layout reads before inserting markers. Keep hidden fragments in
       // place until after innerText so sibling selectors still match.
-      const headings: HTMLElement[] = [];
+      const headings: { heading: HTMLElement; first: Text }[] = [];
       const hiddenHeadings: HTMLElement[] = [];
+      const hiddenElements = new Set<Element>();
       document.querySelectorAll(selectors.headings).forEach(heading => {
         if (!(heading instanceof HTMLElement)) return;
-        if (getComputedStyle(heading).visibility !== 'visible' || !renderedText(heading).trim()) {
+        const walker = document.createTreeWalker(heading);
+        let first: Text | undefined;
+        // Walk through hidden elements: a descendant can restore visibility.
+        for (let node: Node | null = heading; node; node = walker.nextNode()) {
+          if (node instanceof Element) {
+            const style = getComputedStyle(node);
+            if (
+              style.visibility !== 'visible' ||
+              style.getPropertyValue('content-visibility') === 'hidden' ||
+              !hasRenderedBox(node)
+            ) {
+              hiddenElements.add(node);
+            }
+          } else if (
+            node instanceof Text &&
+            node.parentElement &&
+            !hiddenElements.has(node.parentElement)
+          ) {
+            if (!first && node.data.trim()) first = node;
+          }
+        }
+        if (!first) {
           hiddenHeadings.push(heading);
         } else if (heading.matches('h1,h2,h3,h4,h5,h6')) {
-          headings.push(heading);
+          headings.push({ heading, first });
         }
       });
 
-      // Text nodes follow the heading's own casing without introducing a
-      // child element that page CSS could hide or decorate.
-      const markers = headings.map((heading, index) => {
+      // The marker must inherit the first visible fragment's style, even
+      // when the heading itself has visibility: hidden.
+      const markers = headings.map(({ first }, index) => {
         const node = document.createTextNode(`~${selectors.marker}~${index}~`);
-        heading.prepend(node);
+        first.before(node);
         return node;
       });
       const pattern = new RegExp(`~${selectors.marker}~\\d+~`, 'gi');
@@ -287,21 +311,27 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
       }
       markers.forEach((node, index) => {
         node.remove();
-        headings[index].setAttribute('data-' + selectors.marker, String(index));
+        headings[index].heading.setAttribute('data-' + selectors.marker, String(index));
       });
       hiddenHeadings.forEach(heading => heading.remove());
+      // Discard only direct text and hidden formatting (e.g. links). Keep
+      // child elements so visible descendants retain their original case.
+      for (const element of hiddenElements) {
+        const children = Array.from(element.children);
+        if (element.matches(selectors.headings)) element.replaceChildren(...children);
+        else element.replaceWith(...children);
+      }
       document.querySelectorAll(selectors.deferred).forEach(element => element.remove());
 
       const sectionPaths: string[] = [];
-      contentElement.querySelectorAll(selectors.headings).forEach(heading => {
+      const collectSection = (heading: Element): void => {
+        if (!(heading instanceof HTMLElement)) return;
         const text = heading.textContent?.trim();
         if (text) sectionPaths.push(text);
-      });
+      };
+      contentElement.querySelectorAll(selectors.headings).forEach(collectSection);
       if (sectionPaths.length === 0) {
-        document.querySelectorAll(selectors.headings).forEach(heading => {
-          const text = heading.textContent?.trim();
-          if (text) sectionPaths.push(text);
-        });
+        document.querySelectorAll(selectors.headings).forEach(collectSection);
       }
 
       return {

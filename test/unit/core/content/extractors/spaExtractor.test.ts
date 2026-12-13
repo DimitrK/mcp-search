@@ -381,6 +381,51 @@ describe('SpaExtractor', () => {
     }
   );
 
+  browserTest.each([
+    {
+      heading:
+        '<h2 style="visibility: hidden">Hidden<span style="visibility: visible">Visible</span></h2>',
+      label: 'Visible',
+      hidden: 'Hidden',
+    },
+    {
+      heading: '<h2><span style="visibility: hidden">First</span><span>Second</span></h2>',
+      label: 'Second',
+      hidden: 'First',
+    },
+    {
+      heading: `<h2><a href="/Hidden" style="visibility: hidden">Hidden<span
+        style="display: contents; visibility: visible; text-transform: uppercase">Straße</span></a></h2>`,
+      label: 'Straße',
+      rendered: 'STRASSE',
+      hidden: 'Hidden',
+    },
+  ])(
+    'uses only the visible heading fragment "$label" in Markdown and find paths',
+    async ({ heading, label, hidden, rendered = label }) => {
+      const url = `https://example.com/mixed-${label}`;
+      const html = `<main><h1>Manual</h1>${heading}<p>needle ${'More text. '.repeat(60)}</p></main>`;
+      const extraction = await extractWithSpa(html, { url });
+      const page = rememberPageText(url, extraction, extractMetadata(html, { url, extraction }));
+      const { matches } = findOnPage(page, {
+        pattern: 'needle',
+        caseSensitive: true,
+        wholeWord: true,
+        contextChars: 20,
+        maxResults: 1,
+      });
+      expect(matches).toMatchObject([{ sectionPath: ['Manual', label] }]);
+      expect(extraction.textContent).toContain(`Manual ${rendered} needle`);
+      expect(extraction.markdownContent).toContain(`## ${label}`);
+      expect(extraction.markdownContent).not.toContain(hidden);
+      expect(extraction.sectionPaths).toEqual(['Manual', label]);
+      expect(extraction.textHeadings).toEqual([
+        { level: 1, text: 'Manual', position: 0 },
+        { level: 2, text: label, position: 'Manual '.length },
+      ]);
+    }
+  );
+
   browserTest.each(['title', 'content'])(
     'preserves find paths and offsets when MathML matches .%s',
     async className => {
@@ -390,6 +435,7 @@ describe('SpaExtractor', () => {
         <h2>Results</h2><p>needle ${'More text. '.repeat(60)}</p></div>`;
       const extraction = await extractWithSpa(html, { url });
       expect(extraction.textContent).toMatch(/^Guide 42 Results needle /);
+      expect(extraction.sectionPaths).toEqual(['Guide', 'Results']);
       expect(extraction.textHeadings).toEqual([
         { level: 1, text: 'Guide', position: 0 },
         { level: 2, text: 'Results', position: 'Guide 42 '.length },
