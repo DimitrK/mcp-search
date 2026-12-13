@@ -12,7 +12,7 @@ const mutations = [
     'C2 #69',
     budget,
     'expired crawl',
-    ['this.parent && (!pages || !this.allowance)', 'this.parent'],
+    ['this.parent && !borrow', 'this.parent'],
     [
       '(budget.allowance || current.documentEmbedding) && current.parent',
       'budget.allowance && current.parent && !current.page',
@@ -50,13 +50,18 @@ const mutations = [
     ['a.query < b.query ? -1 : a.query > b.query ? 1 : a.index - b.index', 'a.index - b.index'],
   ],
   ['C8', evidence, 'C8 continuation', ['cursor: offset + delivered', 'cursor: offset']],
-  ['C9 #65', read, 'C9 one funded', ['requested.length > 1', 'queries.length > 1']],
+  [
+    'C9 #65',
+    read,
+    'C9 one funded',
+    ['requested.length > 1 && bytes >', 'queries.length > 1 && bytes >'],
+  ],
   ['§9', evidence, '§9 rank', ['[preference, Infinity]', '[Infinity]']],
   [
     'C2 page slot alone',
     budget,
     'page-scoped settlement',
-    ['this.parent && (!pages || !this.allowance)', 'this.parent'],
+    ['this.parent && !borrow', 'this.parent'],
   ],
   [
     'C3 later partial',
@@ -90,7 +95,13 @@ const mutations = [
     'C2 #75',
     budget,
     'concurrent direct searches',
-    ['this.parent && (!pages || !this.allowance)', 'this.parent && !this.allowance'],
+    ['this.parent && !borrow', 'this.parent && !borrow && (pages || !this.allowance)'],
+  ],
+  [
+    'C2 #88',
+    budget,
+    'independent page allowances',
+    ['this.parent && !borrow', 'this.parent && !borrow && (!pages || !this.allowance || page)'],
   ],
   [
     'C2 #76 lock',
@@ -172,12 +183,33 @@ const mutations = [
     ],
   ],
   ['C3 #84', budget, '1069/1070', ['child.reserveOutput(this.output[index] ?? 0);', '']],
+  [
+    'C3 asymmetric #84',
+    budget,
+    'asymmetric lexical reservation',
+    ['budget.reserveOutput(required);', 'budget.reserveOutput(this.output.reduce((a,b)=>a+b,0));'],
+  ],
+  [
+    'C3 partial #84',
+    budget,
+    'partial lexical reservation',
+    [
+      "Math.min(bytes, this.remaining('textBytes') + this.reservedText)",
+      "bytes <= this.remaining('textBytes') + this.reservedText ? bytes : 0",
+    ],
+  ],
   ['C5 #85', web, 'sorted crawl progress', ['state.next / 3', 'index / 3']],
   [
     'C7 #86',
     budget,
     'direct owner positions',
     ['budgets: settlement.owners', 'budgets: settlement.slots.map(slot=>slot.child)'],
+  ],
+  [
+    'C7 #87',
+    'core/similarity/similaritySearchManager',
+    'direct unconfigured search',
+    ['await unconfiguredChunks(url, options)', 'undefined'],
   ],
 ];
 

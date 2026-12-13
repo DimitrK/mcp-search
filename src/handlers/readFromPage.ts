@@ -218,14 +218,50 @@ async function retrieve(
   const { budget } = scope();
   const policy = flows(env);
   const { queries, requested } = settlement;
-  // Protect an already eligible lexical response while vector batches run.
-  // Reserve only within the fixed share, and release before actual billing.
-  const reserveLexical = (chunks: RelevantChunkType[]) =>
-    settlement.reserveLexical(
-      queries.map(query =>
-        outputBytes(resolveQuery(query, undefined, chunks, input.maxResults).results)
-      )
+  const allocate = (payload: Pick<ReadFromPageOutputType, 'queries'>) => {
+    const results = payload.queries;
+    deliverEvidence(
+      results.map((entry, occurrence) => ({
+        query: entry.query,
+        source: url,
+        occurrence,
+        chunks: entry.results,
+        truncate: () => {
+          entry.note = 'truncated';
+        },
+      })),
+      payload,
+      settlement.owners,
+      (occurrence, omitEvidence) => {
+        const entry = results[occurrence];
+        return omitEvidence ? { ...entry, results: [], note: 'limit_exceeded' } : entry;
+      }
     );
+  };
+  const reserveLexical = (chunks: RelevantChunkType[]) => {
+    const lexical = queries.map(query => resolveQuery(query, undefined, chunks, input.maxResults));
+    const bytes = lexical.map(entry => outputBytes(entry.results));
+    // On revalidation the document work is already paid. If a whole match
+    // exceeds its share, measure the lexical fallback with the same allocator
+    // before reserving. An entry that would still be dropped must not prevent
+    // ranking. The preview owns its own result objects and spends nothing.
+    if (cachedChunks && !budget.allowance && requested.length > 1) {
+      const slots = settlement.slots;
+      if (slots.some(({ index, child }) => bytes[index] > child.remaining('textBytes'))) {
+        const preview = requested.map(({ query, index }) =>
+          index < 0 ? resolveQuery(query, undefined, undefined, input.maxResults) : lexical[index]
+        );
+        allocate({ queries: preview });
+        requested.forEach(({ index }, position) => {
+          if (index >= 0) bytes[index] = outputBytes(preview[position].results);
+        });
+      }
+      for (const { index, child } of slots)
+        if (bytes[index] <= child.remaining('textBytes')) child.reserveOutput(bytes[index]);
+      return;
+    }
+    settlement.reserveLexical(bytes);
+  };
   const warnings: WarningCode[] = [];
   let note: string | undefined;
   const degraded = () => {
@@ -406,24 +442,7 @@ async function retrieve(
       note,
       ...(warnings.length && { warnings }),
     };
-    if (requested.length && !budget.allowance)
-      deliverEvidence(
-        results.map((entry, occurrence) => ({
-          query: entry.query,
-          source: url,
-          occurrence,
-          chunks: entry.results,
-          truncate: () => {
-            entry.note = 'truncated';
-          },
-        })),
-        payload,
-        settlement.owners,
-        (occurrence, omitEvidence) => {
-          const entry = results[occurrence];
-          return omitEvidence ? { ...entry, results: [], note: 'limit_exceeded' } : entry;
-        }
-      );
+    if (requested.length && !budget.allowance) allocate(payload);
     // Web enrichment is intermediate. Its final allocation and debit happen
     // together after the provider's other links have settled.
     if (!budget.allowance) {

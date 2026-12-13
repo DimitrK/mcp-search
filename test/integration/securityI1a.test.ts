@@ -1183,7 +1183,18 @@ test('round direct similarity validates the whole batch and shares embedding inp
   await authorizeEndpoints();
   const manager = (await SimilaritySearchManager.create(logger))!;
   const url = 'https://example.test/record';
-  await expect(manager.searchMultiple(['a', 'b'], url, 1)).rejects.toThrow('limit_exceeded');
+  for (const order of [
+    ['a', 'b'],
+    ['b', 'a'],
+  ]) {
+    const batch = await manager.searchMultiple(order, url, 1);
+    expect(batch.attempts).toStrictEqual(order[0] === 'a' ? [[], undefined] : [undefined, []]);
+    expect(batch.budgets).toHaveLength(2);
+    expect(batch.budgets[order.indexOf('a')]).toBeInstanceOf(Budget);
+    expect(batch.budgets[order.indexOf('b')]).toBeUndefined();
+    expect(batch.get('a')).toEqual([]);
+    expect(batch.get('b')).toEqual([]);
+  }
   await expect(manager.searchMultiple(['π'.repeat(513)], url, 1)).rejects.toThrow('limit_exceeded');
   expect(hits).toBe(0);
   configure({

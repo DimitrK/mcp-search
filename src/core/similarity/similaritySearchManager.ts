@@ -1,4 +1,5 @@
-import { settleQueries } from './retrieval';
+import { resolveQuery, settleQueries } from './retrieval';
+import { textBytes } from '../content/textBytes';
 import { withCall, scope, type Settlement, type Budget } from '../security/budget';
 import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
 import { HttpStatusError } from '../errors';
@@ -6,6 +7,7 @@ import type pino from 'pino';
 import { getEnvironment } from '../../config/environment';
 import {
   EmbeddingIntegrationService,
+  unconfiguredChunks,
   type StoreWithEmbeddingsOptions,
 } from '../vector/embeddingIntegrationService';
 import { createEmbeddingProvider } from '../vector/embeddingProvider';
@@ -52,13 +54,25 @@ function consolidateRanked(rows: ConsolidatableChunk[]): ConsolidatedChunk[] {
 // Keep the direct Map API, while preserving duplicate queries and distinguishing
 // a rejected search from a successful empty ranking for the page handler.
 class SearchBatch extends Map<string, ConsolidatedChunk[]> {
+  readonly warnings: string[];
+
   constructor(
     queries: string[],
     readonly attempts: (ConsolidatedChunk[] | undefined)[],
-    readonly budgets: (Budget | undefined)[]
+    readonly budgets: (Budget | undefined)[],
+    readonly outcomes?: ReturnType<typeof resolveQuery>[]
   ) {
     super();
-    queries.forEach((query, i) => this.set(query, attempts[i] ?? []));
+    this.warnings = [...new Set(outcomes?.flatMap(entry => entry.warnings ?? []))];
+    queries.forEach((query, i) => {
+      const lexical = outcomes?.[i].results.map(({ id, text, sectionPath, score }) => ({
+        id,
+        text,
+        section_path: sectionPath?.join('|'),
+        score: score!,
+      }));
+      this.set(query, attempts[i] ?? lexical ?? []);
+    });
   }
 }
 
@@ -279,6 +293,40 @@ export class SimilaritySearchManager {
       });
 
       childLogger.debug('Starting parallel similarity searches');
+
+      // The page handler resolves its own lexical fallback. Direct batches
+      // share one eligible read and retain the semantic attempt positions.
+      if (!settlement && queries.length && budget.remaining('queries')) {
+        const chunks = await unconfiguredChunks(url, options);
+        if (chunks) {
+          const { attempts, budgets } = await settleQueries(
+            queries,
+            async query => {
+              const { budget: owner } = scope();
+              owner.queries(query);
+              const entry = resolveQuery(query, undefined, chunks, maxResults, true);
+              owner.charge(
+                'textBytes',
+                entry.results.reduce(
+                  (sum, chunk) => sum + textBytes(chunk.text) + textBytes(chunk.sectionPath),
+                  0
+                )
+              );
+              return entry;
+            },
+            concurrency
+          );
+          const outcomes = attempts.map(
+            (entry, i) => entry ?? resolveQuery(queries[i], undefined, undefined, maxResults)
+          );
+          return new SearchBatch(
+            queries,
+            queries.map(() => undefined),
+            budgets,
+            outcomes
+          );
+        }
+      }
 
       const { attempts, budgets } = await withTiming(childLogger, 'manager.searchMultiple', () =>
         settleQueries(

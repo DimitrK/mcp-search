@@ -38,8 +38,8 @@ export class Budget {
   };
   private reservedText = 0;
   reserveOutput(bytes: number) {
-    // An entry that already exceeds its share was never deliverable.
-    this.reservedText = bytes <= this.remaining('textBytes') + this.reservedText ? bytes : 0;
+    // A long lexical match can still supply an affordable prefix.
+    this.reservedText = Math.min(bytes, this.remaining('textBytes') + this.reservedText);
   }
   private active = 0;
   private activePages = 0;
@@ -123,11 +123,15 @@ export class Budget {
       active = false;
     };
     signal?.addEventListener('abort', release, { once: true });
+    // A page can lend its occupied slot to one child at a time. Independent
+    // allowances and additional children must acquire a slot up the chain.
+    const page = pages && this.allowance ? scopes.getStore()?.page : undefined;
+    const borrow = page && page.owner === this.parent && !page.lent;
     try {
-      return await (this.parent && (!pages || !this.allowance)
-        ? this.parent.slot(work, pages)
-        : work());
+      if (borrow) page.lent = true;
+      return await (this.parent && !borrow ? this.parent.slot(work, pages) : work());
     } finally {
+      if (borrow) page.lent = false;
       signal?.removeEventListener('abort', release);
       release();
     }
@@ -143,7 +147,7 @@ interface Scope {
   cleanupFailed?: boolean;
   documentEmbedding?: boolean;
   releases?: Set<Promise<void>>;
-  page?: { requests: number };
+  page?: { requests: number; owner: Budget; lent: boolean };
 }
 const scopes = new AsyncLocalStorage<Scope>();
 export function scope(): Scope {
@@ -376,7 +380,7 @@ function startPage<T>(
   signal?: AbortSignal,
   ms = budget.limits.pageMs
 ) {
-  const page = { requests: 0 };
+  const page = { requests: 0, owner: budget, lent: false };
   const token = Symbol();
   units.set(page, { token });
   return timed(budget, ms, () => work(token), signal, page);
@@ -486,7 +490,14 @@ export class Settlement {
     const { end, budget, signal, page } = this.parent;
     const ms = Math.floor(end - performance.now()) - lexicalReserveMs();
     if (ms <= 0) throw new TimeoutError('timeout', 0);
-    budget.reserveOutput(this.output.reduce((sum, n) => sum + n, 0));
+    // The remaining pool will be divided by rank. To keep byte n for rank r,
+    // preserve n - 1 complete rounds and the first r + 1 bytes of the next.
+    // Summing demands would underfund a match when its sibling needs less.
+    const required = this.output.reduce(
+      (pool, bytes, i) => Math.max(pool, (bytes - 1) * this.queries.length + this.ranks[i] + 1),
+      0
+    );
+    budget.reserveOutput(required);
     try {
       return await timed(
         budget,

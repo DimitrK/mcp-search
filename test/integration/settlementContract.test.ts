@@ -318,6 +318,55 @@ test.each(['inline', 'thread', 'process'])(
   }
 );
 
+test.each(['inline', 'thread', 'process'])(
+  'C7 %s direct unconfigured search pays for lexical outcomes in either order (#87)',
+  async mode => {
+    Object.assign(process.env, {
+      VECTOR_DB_MODE: mode,
+      VECTOR_DB_WORKER_PATH: join(process.cwd(), 'src/core/vector/store/worker/db-worker.js'),
+    });
+    await cached('needle');
+    await replaceChunksForUrl(url, [{ id: 'one', text: 'needle', tokens: 1, embedding: [1, 0] }], {
+      document: { content_hash: 'contract', etag: 'v1' },
+    });
+    const manager = (await SimilaritySearchManager.create(log))!;
+    try {
+      for (const order of [
+        ['needle', 'absent'],
+        ['absent', 'needle'],
+      ]) {
+        await withCall(async () => {
+          const batch = await manager.searchMultiple(order, url, 1);
+          expect(batch.attempts).toStrictEqual([undefined, undefined]);
+          expect(batch.get('needle')).toMatchObject([{ text: 'needle', score: 0.5 }]);
+          expect(batch.get('absent')).toEqual([]);
+          expect(batch).toMatchObject({
+            warnings: ['embedding_unavailable'],
+            outcomes: order.map(query => ({
+              query,
+              method: 'lexical',
+              warnings: ['embedding_unavailable'],
+              ...(query === 'needle'
+                ? { outcome: 'lexical_match', results: [{ text: 'needle', score: 0.5 }] }
+                : { outcome: 'not_attempted', note: 'embedding_unavailable', results: [] }),
+            })),
+          });
+          expect(batch.budgets.map(owner => owner?.used.queries)).toEqual([1, 1]);
+          expect(scope().budget.used).toMatchObject({
+            queries: 2,
+            embeddingInputs: 0,
+            chunks: 1,
+            textBytes: 12,
+          });
+        });
+      }
+      expect(serviceRequest).not.toHaveBeenCalled();
+    } finally {
+      await manager.close();
+    }
+  }
+);
+
 test.each([1, 2])(
   'C2 concurrent direct searches respect %i transport slots (#75)',
   async concurrency => {
@@ -381,6 +430,41 @@ test.each([false, true])(
         value: { error: { code: expect.not.stringMatching(/timeout|limit_exceeded/) } },
       });
     }
+  }
+);
+
+test.each([
+  [1, false],
+  [2, false],
+  [1, true],
+  [2, true],
+] as const)(
+  'C2 independent page allowances respect concurrency %i, enclosing page=%s (#88)',
+  async (concurrency, nested) => {
+    process.env.CONCURRENCY = String(concurrency);
+    clearEnvironmentCache();
+    const run = async () => {
+      let active = 0;
+      let peak = 0;
+      const batches = await Promise.all(
+        ['a', 'b', 'c'].map(q =>
+          settleQueryBatch([q], query =>
+            withPage(async () => {
+              peak = Math.max(peak, ++active);
+              await Promise.resolve();
+              active--;
+              return query;
+            })
+          )
+        )
+      );
+      expect(peak).toBe(concurrency);
+      const results = batches.flatMap(batch => batch.settled);
+      expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(concurrency);
+      for (const result of results)
+        if (result.status === 'rejected') expect(result.reason.message).toBe('limit_exceeded');
+    };
+    await withCall(() => (nested ? withPage(run) : run()));
   }
 );
 
@@ -653,6 +737,51 @@ test('C3 semantic work cannot spend admitted lexical output at 1069/1070 ms (#84
     }
   }
 });
+test.each([pair, [...pair].reverse()])(
+  'C3 partial lexical reservation survives longer deadlines for %s then %s (#84)',
+  async (first, second) => {
+    const order = [first, second];
+    jest.mocked(fetchUrl).mockImplementation(async () => {
+      await wait(800);
+      return { statusCode: 200, bodyText: 'needle sibling '.repeat(300) };
+    });
+    const deadlines = [1050, 1068, 1069, 1070, 1071, 1080, 1100, 1500];
+    const curve = [];
+    for (const callMs of deadlines) {
+      const page = await timed(() =>
+        withCall(async () => ({ ...(await read(order)), used: scope().budget.used }), undefined, {
+          callMs,
+          textBytes: 5607,
+          concurrency: 1,
+        })
+      );
+      expect(page.used.queries).toBe(2);
+      expect(page.used.textBytes).toBeLessThanOrEqual(5607);
+      curve.push([
+        callMs,
+        ...pair.map(q => page.queries[order.indexOf(q)].results[0]?.text.length ?? 0),
+      ]);
+    }
+    expect(curve).toEqual(deadlines.map(ms => [ms, 2800, 400]));
+  }
+);
+
+test('C3 shared embedding preserves an asymmetric lexical reservation (#84)', async () => {
+  const text = 'needle'.padEnd(2800, 'x');
+  jest.mocked(fetchUrl).mockImplementation(async () => {
+    await wait(800);
+    return { statusCode: 200, bodyText: text };
+  });
+  for (const order of [pair, [...pair].reverse()]) {
+    for (const callMs of [1067, 1068, 1069, 1070, 1500]) {
+      const page = await timed(() =>
+        withCall(() => read(order), undefined, { callMs, textBytes: 5600, concurrency: 1 })
+      );
+      expect(page.queries[order.indexOf('needle')].results[0]?.text.length ?? 0).toBe(2800);
+    }
+  }
+});
+
 test('C3 later partial windows preserve every millisecond across 100 ms', async () => {
   for (const order of [pair, [...pair].reverse()]) {
     const later = [];

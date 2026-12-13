@@ -1,9 +1,17 @@
 import { validateVector } from './validateVector';
-import { flows, hasDecision, eligibleRecord } from '../security/policy';
+import { admittedIndexDimension, flows, hasDecision, eligibleRecord } from '../security/policy';
 import { checkDeadline, withCall, scope } from '../security/budget';
 import { ControlError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
-import { getDocument, replaceChunksForUrl, similaritySearch, type DocumentRow } from './store';
+import {
+  getAllChunksByUrl,
+  getDocument,
+  replaceChunksForUrl,
+  similaritySearch,
+  type DocumentRow,
+} from './store';
+import { EmbeddingError } from '../../mcp/errors';
+import { textBytes } from '../content/textBytes';
 import { prepareEmbeddingRows } from '../content/chunkBudget';
 import type { ContentChunk } from '../content/chunker';
 import type { SimilarChunkRow } from './store/chunks';
@@ -12,6 +20,20 @@ import { createChildLogger, withTiming, generateCorrelationId } from '../../util
 function requireIndex() {
   checkDeadline();
   if (!flows().embed || !flows().retain) throw new ControlError('disclosure_denied');
+}
+
+// Zero denotes an admitted document without a ranking model. A missing
+// admission must never trigger a read of retained text.
+export async function unconfiguredChunks(url: string, opts?: { correlationId?: string }) {
+  if (!flows().embed || !hasDecision('index:' + url) || admittedIndexDimension(url) !== 0) return;
+  const rows = await getAllChunksByUrl(url, opts);
+  requireIndex();
+  const { budget } = scope();
+  budget.charge('chunks', rows.length);
+  return rows.map(({ id, text, section_path }) => {
+    budget.charge('textBytes', textBytes(text) + textBytes(section_path));
+    return { id, text, sectionPath: section_path?.split('|') };
+  });
 }
 
 export interface StoreWithEmbeddingsOptions {
@@ -139,6 +161,7 @@ export class EmbeddingIntegrationService {
           const document = await getDocument(url, { includeDimension: true });
           requireIndex();
           if (!eligibleRecord(key, document?.content_hash)) return [];
+          if (admittedIndexDimension(url) === 0) throw new EmbeddingError('embedding_unavailable');
           const dimension = document?.embeddingDimension;
           const queryEmbeddings =
             dimension === undefined
