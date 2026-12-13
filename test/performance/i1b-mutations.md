@@ -121,3 +121,31 @@ Tests marked `integration` are in `test/integration/securityI1b.test.ts`. The tw
 | 111 | `mcp/results/publish` | `peak <= caps.source` → `peak <= getEnvironment().MAX_EVIDENCE_TOKENS` | `results` | `the wire and per-source ceilings stay fixed when the evidence pool is reduced` |
 | 112 | `mcp/results/publish` | `!linked(plan, parsed.data)` → `false` | `results` | `ordinary literal publication rechecks match linkage on every call` |
 | 113 | `core/security/capabilities` | `state.provider !== provider` → `false` | `results` | `cached framing follows current provider authorization and exact byte cost` |
+
+## Round 2
+
+The first 113 entries describe the prior round. The following substitutions were tested individually against the round 2 candidate. The benchmark tests use synthetic observations and mock the process launcher. No mutation test runs a release measurement.
+
+| ID | Finding | Single mutation | Regression |
+| ---: | --- | --- | --- |
+| 114 | #1 | Remove only `generations.get(s.document)?.id !== s.generation` from `resume`. | `cursors` keeps the authenticated entry and changes its generation. |
+| 115 | #16 | Delete `literalHeaders.set(result, header)`. | `results` checks warm literal header validation and serialization. |
+| 116 | #16 | Delete `framing.set(meta, bytes)`. | `results` checks warm capability framing validation and serialization. |
+| 117 | #13 | Replace `env.MAX_ENVELOPE_BYTES` with `ceilings.envelopeBytes`. | `results` checks the reduced logical envelope boundary. |
+| 118 | #13 | Replace `env.MAX_RESPONSE_BYTES` with `ceilings.resultTextBytes`. | `results` checks the reduced text byte boundary. |
+| 119 | #13 | Replace `env.MAX_RESPONSE_TOKENS` with `ceilings.resultTokens`. | `results` checks the reduced text token boundary. |
+| 120 | #13 | Replace `env.MAX_SOURCE_TOKENS` with `ceilings.sourceTokens`. | `results` checks the reduced aggregate source boundary. |
+| 121 | #9 / #14 | Replace joint reservation with a map combining successive `reserve(plan, [group])` results. | `webSearch` rejects unequal four-query shares and loss of either 176-byte snippet. |
+| 122 | #9 | Use an empty reservation map during extra link admission. | `webSearch` requires both enriched queries to retain at least 400 bytes when ten links compete per query. |
+| 123 | #14 | Disable the provider fallback when the shared reference trial fails. | `webSearch` checks four expensive reference containers with affordable provider evidence. |
+| 124 | #15 | Put `sectionPath` back into the trial chunk. | `webSearch` requires the seven-byte match, title and snippet despite the 3,200-byte heading. |
+| 125 | #15 | Remove the `!offer.searchField` condition when ending a queue. | `webSearch` requires a smaller chunk, title and snippet after an unaffordable chunk. |
+| 126 | #6 / #17 | Always run reference first. | `paired.test.ts` checks alternating process arguments. |
+| 127 | #6 / #17 | Use the baseline as the control reference. | `paired.test.ts` checks ten candidate processes for the control. |
+| 128 | #6 / #17 | Save only p95 alongside the variant identifiers. | `paired.test.ts` checks the stored ordered warmups and samples. |
+| 129 | #6 / #17 | Report a pass inside the control spread. | `paired.test.ts` expects an inconclusive result for the synthetic in-range median. |
+| 130 | #6 / #17 | Request the former `--pair` child mode. | `paired.test.ts` checks each of 20 independent variant launches. |
+| 131 | #6 / #17 | Remove the smoke return before computing the timing report. | `paired.test.ts` checks that smoke returns only functional status. |
+| 132 | Agent test | Restore the 5,000 ms child timeout. | `runAgent` inspects the actual child options without a wall-clock assertion. |
+| 133 | Agent test | Remove captured stdout from the message. | `runAgent` expects the startup message on rejected calls. |
+| 134 | Agent test | Remove captured stderr from the message. | `runAgent` expects the child diagnostic on rejected calls. |

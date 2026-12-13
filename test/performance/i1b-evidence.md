@@ -6,9 +6,31 @@ The comparison starts at `47beb0b` on `feat/security-i1b` in the dedicated I1b w
 
 **Latency remains uncertified. This gate cannot be certified while other work is running on the host.** The [five round 1 pairs](i1b-offline.md#round-1-descriptive-comparison) gave a descriptive median of +2.394675% under a superseded protocol. The shared process, fixed order, missing raw samples and missing control preclude release conclusions. Both revisions completed all twelve tasks in twelve calls in those runs. The largest ordinary candidate envelope was 90 estimated tokens. See the [v5.2 protocol](i1b-offline.md#protocol-for-v52) and [publication costs](i1b-offline.md#round-1-response-costs).
 
+## Round 2 findings
+
+The [mutation log](i1b-mutations.md#round-2) names the individual substitutions. Paths below refer to the round 2 candidate.
+
+| Finding | Change | Regression |
+| --- | --- | --- |
+| #6 / #17 | Withdrew the old claim. `test/performance/paired.mjs:3–60` runs alternating comparison and control pairs in separate processes, keeps the ordered samples and checks the comparison median against the control spread. `test/performance/i1a-offline.mjs:17–44,227–241` handles retention and smoke cleanup. | `test/performance/paired.test.ts:6–79` uses synthetic observations to check order, launch count, raw data, p95, median, control spread, gate and smoke behavior. |
+| #9 / #14 | `src/handlers/webSearch.ts:255–264` admits one affordable link per query, then holds joint reservations during additional admissions. `src/mcp/results/allocation.ts:30–71` tries a shared UTF-8 allowance against the actual result, with provider text as fallback if reference containers do not fit. Score growth uses what remains. | `test/unit/handlers/webSearch.test.ts:906,955–1007` covers extra links, four 500-byte chunks, two 176-byte snippets plus two 24-byte links in 100 tokens, and fallback under high framing costs. |
+| #15 | `src/handlers/webSearch.ts:175–190,265–274` adds paths only after evidence fits and reports omitted paths. `src/mcp/results/allocation.ts:94–103` keeps independent search fields eligible while preserving page cursor order. | `test/unit/handlers/webSearch.test.ts:1008–1055` varies an oversized path and an independently unaffordable chunk. |
+| #16 | The production caches in `src/mcp/results/publish.ts:126–152` are unchanged. | `test/unit/mcp/results.test.ts:293–309` checks both schema calls and fixed-object serialization on a second literal publication. |
+| #13 | `src/core/security/limits.ts:39–43,62–66,85–88` validates the settings and combinations. `src/core/security/budget.ts:13–24` selects the active budget. `src/mcp/results/publish.ts:100–117` applies it to trials and final output. See [supported settings](../../README.md#060-result-contract) and `.env.example`. | `test/unit/mcp/results.test.ts:350–420` checks each reduced boundary, caller precedence, startup rejection and every fixed failure at minimum capacity. |
+| #1 | `src/core/security/continuations.ts:246` is unchanged. | `test/unit/mcp/cursors.test.ts:90–99` preserves an authenticated entry with the same hash and session while retiring its generation. |
+| Agent test | `test/unit/scripts/runAgent.test.ts:14–29,80–97` checks the executable fixture before launch and gives the child 30 seconds and Jest 45 seconds. Rejections include both streams and process status. | The success case checks the watchdog directly. Both rejection cases check stdout and stderr in the message as well as status. |
+
+## Round 2 verification
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` exited successfully. `npm test -- --runInBand` passed 62 suites, skipped one and failed none out of 63. Of 838 tests, 801 passed, 37 were skipped and none failed. There were zero snapshots. The live browser suite remains opt-in.
+
+All 21 round 2 mutations (114–134) failed their named tests. The agent mutations used a disposable copy on an executable filesystem. A preliminary copy on a non-executable mount could not launch the fixture and was excluded. The test now checks the fixture before launching.
+
+The discarded `I1B=1 node test/performance/i1a-offline.mjs --smoke` completed all five comparison and five control pairs with two warmups and five measured calls per process. The harness exited zero and removed its output directory. No latency verdict was computed. The final v5.2 measurement awaits an idle host.
+
 ## Round 1 findings
 
-Line references use the candidate tree. Production paths start at `src/`. Test paths start at `test/`. The integration suite is `integration/securityI1b.test.ts`, the search suite is `unit/handlers/webSearch.test.ts` and the other suites are under `unit/mcp/`. IDs refer to the [mutation table](i1b-mutations.md).
+The following historical line references use the round 1 tree at `0090388`. Production paths start at `src/`. Test paths start at `test/`. The integration suite is `integration/securityI1b.test.ts`, the search suite is `unit/handlers/webSearch.test.ts` and the other suites are under `unit/mcp/`. IDs refer to the [mutation table](i1b-mutations.md).
 
 | # | Contract and implementation | Regression and isolated variable | Mutation |
 | ---: | --- | --- | --- |
@@ -24,7 +46,7 @@ Line references use the candidate tree. Production paths start at `src/`. Test p
 | 10 | Admit atomic literal windows before optional paths and title. `mcp/results/pages.ts:25–47` | Allocation 193 limits evidence to three tokens. A twelve-byte title cannot displace a match and its context. | 106 keeps the title during admission. |
 | 11 | Provider eligibility follows the search disclosure decision. Document classification applies to enrichment. `handlers/webSearch.ts:46,101,146`, `mcp/results/envelope.ts:32` | Integration 286 and 295 hold document classification at confidential and vary enrichment. Discovery and execution agree, with zero page fetches. | 107 adds a document gate to provider search, 108 removes separate handling of unavailable enrichment. |
 | 12 | Continuation requires truncation, recovery and a current handle issued for the read. Unavailable continuation carries a reason instead. `mcp/results/contract.ts:93`, `mcp/results/publish.ts:184`, `core/security/continuations.ts:180` | Results 237 varies condition, cursor and truncation. Allocation 107 combines a real resumable handle, withholding and partial semantic coverage. | 109 removes delivery consistency, 110 removes issuance verification, 27 drops partial coverage. |
-| 13 | Response, envelope, token and source limits remain fixed for a stable wire contract. The operator controls the evidence pool. `README.md:814`, `mcp/results/envelope.ts:8`, `config/environment.ts:16` | Results 258 reduces the evidence pool to one. The existing boundary table varies each independent ceiling. | 111 couples source capacity to the evidence setting. Rows 1–6 check each ceiling separately. |
+| 13 | Round 1 exposed only the evidence pool. Round 2 supersedes this choice with four additional operator settings. `README.md:814`, `mcp/results/envelope.ts:8`, `config/environment.ts:16` | Results 258 reduces the evidence pool to one. The existing boundary table varies each independent ceiling. | 111 couples source capacity to the evidence setting. Rows 1–6 check each ceiling separately. |
 
 Three existing fixtures needed corrections. The duplicate title and snippet fixture omitted its two 20-byte links, so the correct cost is 14 tokens for 56 bytes. The co-occurrence fixture supplied an arbitrary string with retention disabled. It now enables retention in a scoped public configuration, mints a handle for a real remaining suffix, checks both representations and resumes at the expected offset.
 
@@ -37,7 +59,7 @@ Paths in this table are relative to `src/`.
 | File | Design | Change |
 | --- | --- | --- |
 | `config/constants.ts` | §§8, 11 | Describes the new wire contract and tool-specific behavior in discovery. |
-| `config/environment.ts` | §9 | Accepts a positive evidence allowance up to 2,400 tokens. |
+| `config/environment.ts`, `core/security/limits.ts` | §9 | Validate response, envelope, per-source and evidence allowances together at startup. |
 | `core/content/findOnPage.ts` | §11.1 | Uses bounded native literal search for short ASCII patterns on small pages. Keeps the Unicode fallback, overlapping matches and original UTF-16 offsets. |
 | `core/errors/index.ts` | §8.9 | Defines fixed codes and recovery classes, preserves them in minimal errors and retires the standalone error serializer. |
 | `core/security/capabilities.ts` | §§8.6, 9 | Freezes capability metadata and refreshes it when deployment, browser status or endpoint authorization changes. |
@@ -97,7 +119,7 @@ Paths in this table are relative to `src/`.
 
 The measured logical object contains security, delivery including the estimate itself, and notice. Ordinary success used 356 UTF-8 bytes or 89 estimated tokens. A deferred source used 605 bytes or 152 tokens. Eight source records with one finding each used 2,529 bytes or 633 tokens. The latter preserves required information within 4,096 bytes. The cap tests vary each dimension independently because 2,000 estimated tokens normally binds before 24 KiB. End-to-end tests also exercise actual serialized results.
 
-## Verification
+## Round 1 verification
 
 The required commands were run from the worktree root on Node 26.12.1. All five exited successfully.
 
