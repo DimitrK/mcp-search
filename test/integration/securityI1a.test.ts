@@ -2869,3 +2869,55 @@ test.each(['inline', 'thread', 'process'])(
       );
     })
 );
+
+test('startup retirement timeout waits for physical worker exit', async () =>
+  withStore(async settings => {
+    configure({
+      ...settings,
+      VECTOR_DB_MODE: 'thread',
+      WORKER_INIT_TIMEOUT_MS: '1',
+      VECTOR_DB_WORKER_PATH: join(process.cwd(), 'test/fixtures/delayedOpeningWorker.mjs'),
+    });
+    const pool = new WorkerDuckDbPool(1000);
+    const listeners = jest.spyOn(Worker.prototype, 'on');
+    try {
+      const error = await pool.withConnection(async () => 1).catch(e => e);
+      const atReturn = listeners.mock.contexts
+        .filter((_, i) => listeners.mock.calls[i][0] === 'message')
+        .map(w => w.threadId);
+      expect(atReturn.length).toBeGreaterThan(0);
+      expect(new Set(atReturn)).toEqual(new Set([-1]));
+      expect(error.message).toMatch(/retirement timed out/);
+    } finally {
+      await pool.close().catch(() => {});
+    }
+  }));
+
+test('late native startup closes the real handle before nested cleanup failure returns', async () =>
+  withStore(async () => {
+    const create = DuckDBInstance.create.bind(DuckDBInstance);
+    let fail!: (error: Error) => void;
+    const sibling = new Promise<never>((_, reject) => {
+      fail = reject;
+    });
+    const closed = jest.fn();
+    jest.spyOn(DuckDBInstance, 'create').mockImplementationOnce(async (...args) => {
+      const instance = await create(...args);
+      const close = instance.closeSync.bind(instance);
+      jest.spyOn(instance, 'closeSync').mockImplementation(() => {
+        close();
+        closed();
+      });
+      fail(new Error('sibling'));
+      await wait(850);
+      return instance;
+    });
+    let opening!: ReturnType<typeof getPool>;
+    const error = await withCall(() =>
+      Promise.all([withPage(() => (opening = getPool())), sibling])
+    ).catch(e => e);
+    const count = closed.mock.calls.length;
+    await opening.catch(() => {});
+    expect(count).toBe(1);
+    expect(error.message).toBe('cleanup_failed');
+  }));

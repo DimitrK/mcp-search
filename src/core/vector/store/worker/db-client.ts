@@ -1,4 +1,4 @@
-import { checkDeadline } from '../../../security/budget';
+import { checkDeadline, trackStartup } from '../../../security/budget';
 import { Worker } from 'worker_threads';
 import { spawn, ChildProcess } from 'child_process';
 import { once } from 'node:events';
@@ -306,7 +306,11 @@ export const dbRun = (sql: string, params?: unknown[]): Promise<void> =>
 export const dbAll = (sql: string, params?: unknown[]): Promise<unknown[]> =>
   postMessage('all', sql, params) as Promise<unknown[]>;
 
-async function stopWorker(session: Worker | ChildProcess, retire: boolean): Promise<void> {
+async function stopWorker(
+  session: Worker | ChildProcess,
+  retire: boolean,
+  opening = false
+): Promise<void> {
   if (worker !== session) return stoppingWorker;
 
   // Invalidate the session immediately and wait for it to release the database file.
@@ -342,7 +346,19 @@ async function stopWorker(session: Worker | ChildProcess, retire: boolean): Prom
   })();
 
   // Keep the failed promise as the connection gate until the worker actually exits.
-  stoppingWorker = withShutdownDeadline(stopped, retire ? 'retirement' : 'close');
+  const shutdown = withShutdownDeadline(stopped, retire ? 'retirement' : 'close');
+  stoppingWorker = opening
+    ? trackStartup(
+        shutdown.catch(async error => {
+          // Only force a thread that has not crossed into native startup.
+          // Otherwise let the queued retire close DuckDB before acknowledging exit.
+          if (session instanceof Worker && Atomics.load(startupCancellation.get(session)!, 0) === 1)
+            await session.terminate();
+          await exited;
+          throw error;
+        })
+      )
+    : shutdown;
   return stoppingWorker;
 }
 
@@ -368,9 +384,10 @@ function retireWorker(session: Worker | ChildProcess): Promise<void> {
 export async function retireOpeningWorker() {
   if (worker instanceof Worker) {
     const cancelled = startupCancellation.get(worker);
-    if (cancelled) Atomics.store(cancelled, 0, 1);
+    if (cancelled) Atomics.compareExchange(cancelled, 0, 0, 1);
   }
-  if (worker) await retireWorker(worker);
+  if (worker) await stopWorker(worker, true, true);
+  else await stoppingWorker;
 }
 
 export async function closeDb(): Promise<void> {

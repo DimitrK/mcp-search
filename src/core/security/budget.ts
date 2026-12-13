@@ -101,6 +101,8 @@ interface Scope {
   budget: Budget;
   signal: AbortSignal;
   end: number;
+  parent?: Scope;
+  startup?: Set<Promise<unknown>>;
   pending?: Set<Promise<unknown>>;
   cleanupFailed?: boolean;
   page?: { requests: number };
@@ -148,6 +150,18 @@ export function track<T>(operation: Promise<T>) {
     if (error instanceof CleanupError) current.cleanupFailed = true;
     remove();
   });
+  return operation;
+}
+// A native open cannot be revoked. A timeout is a failure, but cannot
+// release the caller until the handle has actually been closed. Propagate
+// ownership through nested scopes whose cleanup timers can expire together.
+export function trackStartup<T>(operation: Promise<T>) {
+  for (let owner = scopes.getStore(); owner; owner = owner.parent) {
+    const startup = (owner.startup ??= new Set());
+    startup.add(operation);
+    const remove = () => startup.delete(operation);
+    operation.then(remove, remove);
+  }
   return operation;
 }
 // Register the actual release operation in its owning scope, even when
@@ -221,7 +235,7 @@ async function runTimed<T>(
   extra?.addEventListener('abort', cancel, { once: true });
   if (parent?.aborted || extra?.aborted) controller.abort(new TimeoutError('timeout', ms));
   const { signal } = controller;
-  const current: Scope = { budget, end, signal, page };
+  const current: Scope = { budget, end, signal, page, parent: scopes.getStore() };
   try {
     return await scopes.run(current, async () => {
       checkDeadline();
@@ -235,7 +249,11 @@ async function runTimed<T>(
     extra?.removeEventListener('abort', cancel);
     parent?.removeEventListener('abort', cancel);
     controller.abort(completed);
-    if (current.pending?.size || current.cleanupFailed) await drain(current);
+    try {
+      if (current.pending?.size || current.cleanupFailed) await drain(current);
+    } finally {
+      if (current.startup?.size) await Promise.allSettled(current.startup);
+    }
   }
 }
 async function drain(current: Scope) {

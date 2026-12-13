@@ -6,6 +6,7 @@ import {
   currentSignal,
   onCancel,
   track,
+  trackStartup,
 } from '../../security/budget';
 import { initDuckDb, DuckDbDatabaseLike, DuckDbConnectionLike } from './connection';
 
@@ -270,7 +271,7 @@ async function createPool(opts?: { correlationId?: string }): Promise<DuckDbPool
       await setImmediate();
       checkDeadline();
     }
-    const db = await initDuckDb();
+    const db = await trackStartup(initDuckDb());
     return new DuckDbPool(db);
   }
   const { WorkerDuckDbPool } = await import('./workerPool');

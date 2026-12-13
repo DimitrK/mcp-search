@@ -44,7 +44,9 @@ const initialization = (async () => {
     // A retirement message can be queued before this thread starts listening.
     if (cancelled()) return;
     const { DuckDBInstance } = await import('@duckdb/node-api');
-    if (cancelled()) return;
+    // 0 = starting, 1 = cancelled, 2 = native code may own a database.
+    if (workerData?.cancelled && Atomics.compareExchange(workerData.cancelled, 0, 0, 2) !== 0)
+      return;
     mkdirSync(dirname(dbPath), { recursive: true });
     instance = await DuckDBInstance.create(dbPath, {
       allow_unsigned_extensions: 'true',
