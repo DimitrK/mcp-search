@@ -1,0 +1,105 @@
+import '../../fixtures/publicDeployment';
+import { withCall, scope } from '../../../src/core/security/budget';
+import { clearEnvironmentCache } from '../../../src/config/environment';
+import {
+  issue,
+  resume,
+  invalidateContinuations,
+  sessionFor,
+  type PageState,
+} from '../../../src/core/security/continuations';
+const state: PageState = {
+  input: {
+    url: 'https://example.com/doc?private=SECRET',
+    query: 'sensitive',
+    forceRefresh: false,
+    maxResults: 2,
+    includeMetadata: false,
+  },
+  hash: 'version-1',
+  retrieval: { method: 'lexical', semanticCoverage: 'not_run', lexicalCoverage: 'complete' },
+  payload: {
+    url: 'https://example.com/doc?private=SECRET',
+    sourceId: 's1',
+    title: null,
+    lastCrawled: '2026',
+    queries: [{ query: 'sensitive', results: [{ sourceId: 's1', id: '1', text: 'PRIVATE DATA' }] }],
+  },
+};
+const pos = [{ index: 0, offset: 2 }];
+afterEach(() => {
+  invalidateContinuations();
+  jest.restoreAllMocks();
+  clearEnvironmentCache();
+});
+test('opaque handle reconstructs only the original session state', () =>
+  withCall(async () => {
+    const key = issue(state, pos, 'A')!;
+    expect(Buffer.from(key, 'base64url')).toHaveLength(32);
+    expect(resume(key, 'A')).toEqual({ state, position: pos });
+    expect(() => resume(key, 'B')).toThrow('cursor_revoked');
+  }));
+test('stdio transport replacement rotates session', () => {
+  const transport = {};
+  expect(sessionFor(transport)).toBe(sessionFor(transport));
+  expect(sessionFor({})).not.toBe(sessionFor(transport));
+});
+test('a different position needs its own authenticator', () =>
+  withCall(async () => {
+    const key = issue(state, pos, 'A')!;
+    expect(issue(state, [{ index: 0, offset: 3 }], 'A', key)).not.toBe(key);
+  }));
+test('revocation survives restoration of identical settings', () =>
+  withCall(async () => {
+    const key = issue(state, pos, 'A')!;
+    return key;
+  }).then(key => {
+    clearEnvironmentCache();
+    return withCall(async () => expect(() => resume(key, 'A')).toThrow('cursor_revoked'));
+  }));
+test('refresh rejects only superseded content of the same normalized document', () =>
+  withCall(async () => {
+    const key = issue(state, pos, 'A')!;
+    invalidateContinuations('https://example.com/other', 'version-2');
+    expect(resume(key, 'A').state).toEqual(state);
+    invalidateContinuations(state.input.url, state.hash);
+    expect(resume(key, 'A').state).toEqual(state);
+    invalidateContinuations(state.input.url + '#fragment', 'version-2');
+    expect(() => resume(key, 'A')).toThrow('cursor_stale');
+  }));
+test('purge or quarantine revokes even if content hash is unchanged', () =>
+  withCall(async () => {
+    const key = issue(state, pos, 'A')!;
+    invalidateContinuations(state.input.url);
+    expect(() => resume(key, 'A')).toThrow('cursor_revoked');
+  }));
+test('expiry is absolute even across replays', () =>
+  withCall(async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(100);
+    const key = issue(state, pos, 'A')!;
+    now.mockReturnValue(300099);
+    resume(key, 'A');
+    now.mockReturnValue(300100);
+    expect(() => resume(key, 'A')).toThrow('cursor_stale');
+  }));
+test('replay charges work each time', () =>
+  withCall(async () => {
+    const key = issue(state, pos, 'A')!;
+    resume(key, 'A');
+    const first = scope().budget.used.textBytes;
+    expect(first).toBeGreaterThan(0);
+    resume(key, 'A');
+    expect(scope().budget.used.textBytes).toBe(2 * first);
+    expect(scope().budget.used.chunks).toBe(2);
+  }));
+test('scope handle quota', () =>
+  withCall(async () => {
+    for (let i = 0; i < 256; i++) expect(issue(state, pos, 'A')).toBeDefined();
+    expect(issue(state, pos, 'A')).toBeUndefined();
+    expect(issue(state, pos, 'B')).toBeDefined();
+  }));
+test('global handle quota', () =>
+  withCall(async () => {
+    for (let i = 0; i < 1024; i++) expect(issue(state, pos, String(i % 8))).toBeDefined();
+    expect(issue(state, pos, 'new')).toBeUndefined();
+  }));

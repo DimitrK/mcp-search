@@ -1,3 +1,4 @@
+import { invalidateContinuations } from '../core/security/continuations';
 import type { DuckDbConnectionLike } from '../core/vector/store/connection';
 import { promisifyAll, promisifyRun, promisifyRunParams } from '../core/vector/store/connection';
 
@@ -66,6 +67,7 @@ export class DatabaseCleaner {
           [cutoffIso]
         );
 
+        invalidateContinuations();
         // Delete documents
         await promisifyRunParams(this.connection, 'DELETE FROM documents WHERE last_crawled < ?', [
           cutoffIso,

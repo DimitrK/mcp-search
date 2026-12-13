@@ -1,3 +1,4 @@
+import { invalidateContinuations } from '../../security/continuations';
 import { DatabaseError } from '../../../mcp/errors';
 import {
   promisifyAll,
@@ -62,6 +63,7 @@ export async function ensureEmbeddingConfigOnConnection(
         );
         // The replacement table discards every URL's index for this model.
         // Remove its cached metadata and validators in the same transaction.
+        invalidateContinuations();
         await promisifyRun(conn, 'DELETE FROM documents');
       }
 

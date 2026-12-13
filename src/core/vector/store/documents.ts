@@ -1,3 +1,4 @@
+import { invalidateContinuations } from '../../security/continuations';
 import { requireRetention, eligibleRecord, hasDecision } from '../../security/policy';
 import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
@@ -40,6 +41,7 @@ export async function upsertDocument(
 
 export async function writeDocument(conn: DuckDbConnectionLike, doc: DocumentRow): Promise<void> {
   requireRetention();
+  invalidateContinuations(doc.url, doc.content_hash);
   await promisifyRunParams(
     conn,
     `INSERT OR REPLACE INTO documents(url, title, etag, last_modified, last_crawled, content_hash, metadata)
@@ -101,6 +103,7 @@ export async function deleteDocument(
   url: string,
   opts?: { correlationId?: string }
 ): Promise<void> {
+  invalidateContinuations(url);
   const pool = await getPool(opts);
   await pool.runInTransaction(async conn => {
     await promisifyRunParams(conn, `DELETE FROM documents WHERE url = ?`, [url]);

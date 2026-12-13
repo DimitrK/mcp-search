@@ -1,3 +1,4 @@
+import { invalidateContinuations } from '../../security/continuations';
 import { randomUUID } from 'node:crypto';
 import { getEnvironment } from '../../../config/environment';
 import {
@@ -42,7 +43,10 @@ export async function upsertChunks(
   await withTiming(log ?? (console as unknown as pino.Logger), 'db.upsertChunks', async () =>
     pool.runInTransaction(conn => writeChunkBatches(conn, chunks, false))
   );
-  for (const chunk of chunks) invalidateRecord('index:' + chunk.url);
+  for (const chunk of chunks) {
+    invalidateRecord('index:' + chunk.url);
+    invalidateContinuations(chunk.url);
+  }
 }
 
 export async function replaceChunksForUrl(
@@ -185,6 +189,7 @@ export async function getAllChunksByUrl(
 }
 
 export async function deleteChunkById(id: string): Promise<void> {
+  invalidateContinuations();
   const pool = await getPool();
   await pool.withConnection(async conn => {
     await promisifyRunParams(conn, `DELETE FROM chunks WHERE id = ?`, [id]);
@@ -192,6 +197,7 @@ export async function deleteChunkById(id: string): Promise<void> {
 }
 
 export async function deleteChunksByUrl(url: string): Promise<void> {
+  invalidateContinuations(url);
   const pool = await getPool();
   await pool.withConnection(async conn => {
     await promisifyRunParams(conn, `DELETE FROM chunks WHERE url = ?`, [url]);
