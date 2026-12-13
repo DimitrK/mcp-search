@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { Client as HttpClient } from 'undici';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import dns from 'node:dns';
 import type { AddressInfo, LookupFunction } from 'node:net';
@@ -517,6 +518,7 @@ test('large DOM processing is terminated on expiry and the next invocation fetch
 });
 
 test('embedding timeout reserves time for lexical recovery and closes the socket', async () => {
+  const requests = jest.spyOn(HttpClient.prototype, 'request');
   let disconnected = false;
   const page = await fixture((_req, res) => res.end('<main>needle visible</main>'), true);
   const endpoint = await fixture((_req, res) => {
@@ -531,6 +533,9 @@ test('embedding timeout reserves time for lexical recovery and closes the socket
   expect(result.queries[0].results[0].text).toContain('visible');
   expect(result.warnings).toContain('embedding_unavailable');
   expect(capabilityState().capabilities.semanticSearch).toBe(true);
+  const embedding = requests.mock.calls.find(([options]) => options.path === '/v1/embeddings');
+  expect(embedding?.[0].signal).toBeInstanceOf(AbortSignal);
+  expect(embedding?.[0].signal).toMatchObject({ aborted: true });
   await wait(50);
   expect(disconnected).toBe(true);
 });
