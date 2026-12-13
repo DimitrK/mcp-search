@@ -2890,6 +2890,7 @@ test('startup retirement timeout waits for physical worker exit', async () =>
     });
     const pool = new WorkerDuckDbPool(1000);
     const listeners = jest.spyOn(Worker.prototype, 'on');
+    const terminate = jest.spyOn(Worker.prototype, 'terminate');
     try {
       const error = await pool.withConnection(async () => 1).catch(e => e);
       const atReturn = listeners.mock.contexts
@@ -2897,6 +2898,7 @@ test('startup retirement timeout waits for physical worker exit', async () =>
         .map(w => w.threadId);
       expect(atReturn.length).toBeGreaterThan(0);
       expect(new Set(atReturn)).toEqual(new Set([-1]));
+      expect(terminate).toHaveBeenCalledTimes(1);
       expect(error.message).toMatch(/retirement timed out/);
     } finally {
       await pool.close().catch(() => {});
@@ -3155,3 +3157,43 @@ test('immutable capability records are reused only while pins, browser and deplo
   expect(capabilityState()).not.toBe(initial);
   expect(capabilityState().capabilities.semanticSearch).toBe(false);
 });
+
+test.each(['indexed', 'transient'])(
+  'a stalled first %s query leaves time to rank a later sibling with one slot',
+  async route =>
+    withStore(async settings => {
+      const received: string[] = [];
+      const endpoint = await fixture(async (req, res) => {
+        let payload = '';
+        for await (const chunk of req) payload += chunk;
+        const [input] = JSON.parse(payload).input;
+        received.push(input);
+        if (input === 'needle') {
+          res.writeHead(200).write('[');
+          return;
+        }
+        res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+      });
+      const url = await fixture(
+        (_req, res) => res.end('<article>' + 'needle '.repeat(30) + '</article>'),
+        true
+      );
+      configure({
+        ...settings,
+        ALLOW_RETENTION: String(route === 'indexed'),
+        CONCURRENCY: '1',
+        REQUEST_TIMEOUT_MS: '2400',
+        EMBEDDING_SERVER_URL: endpoint,
+      });
+      await authorizeEndpoints();
+      const result = body(await handleReadFromPage({ url, query: ['needle', 'synonym'] }, logger));
+      expect(received).toEqual([expect.stringContaining('needle '), 'needle', 'synonym']);
+      expect(result.queries[0]).toMatchObject({
+        method: 'lexical',
+        warnings: ['embedding_unavailable'],
+        results: [{ score: 0.5 }],
+      });
+      expect(result.queries[1]).toMatchObject({ method: 'semantic', results: [{ score: 1 }] });
+      expect(result.queries[1].warnings).toBeUndefined();
+    })
+);

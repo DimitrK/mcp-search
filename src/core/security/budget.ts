@@ -380,6 +380,11 @@ export function claimNavigation(url: string) {
   unit.render = true;
   unit.navigated = true;
 }
+export function lexicalReserveMs() {
+  const { page, budget } = scope();
+  return page ? Math.min(500, Math.ceil(budget.limits.pageMs / 4)) : 0;
+}
+
 export function withRequest<T>(work: () => Promise<T>, timeoutMs?: number) {
   const { budget, signal, page } = scope();
   return timed(

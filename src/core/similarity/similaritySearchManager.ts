@@ -1,4 +1,5 @@
-import { withCall, scope, requireLimit } from '../security/budget';
+import { settleQueries } from './retrieval';
+import { withCall, scope } from '../security/budget';
 import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
 import { HttpStatusError } from '../errors';
 import type pino from 'pino';
@@ -24,7 +25,13 @@ import {
 // Keep the direct Map API, while preserving duplicate queries and distinguishing
 // a rejected search from a successful empty ranking for the page handler.
 class SearchBatch extends Map<string, ConsolidatedChunk[]> {
-  readonly attempts: (ConsolidatedChunk[] | undefined)[] = [];
+  constructor(
+    queries: string[],
+    readonly attempts: (ConsolidatedChunk[] | undefined)[]
+  ) {
+    super();
+    queries.forEach((query, i) => this.set(query, attempts[i] ?? []));
+  }
 }
 
 /**
@@ -240,7 +247,6 @@ export class SimilaritySearchManager {
         options.concurrency ?? budget.limits.concurrency,
         budget.limits.concurrency
       );
-      requireLimit(Number.isSafeInteger(concurrency) && concurrency > 0);
       const childLogger = this.logger.child({
         correlationId: options.correlationId,
         queryCount: queries.length,
@@ -249,30 +255,14 @@ export class SimilaritySearchManager {
 
       childLogger.debug('Starting parallel similarity searches');
 
-      const results = new SearchBatch();
-
-      // Process queries in batches for controlled concurrency
-      await withTiming(childLogger, 'manager.searchMultiple', async () => {
-        for (let i = 0; i < queries.length; i += concurrency) {
-          const batch = queries.slice(i, i + concurrency);
-          const batchNumber = Math.floor(i / concurrency) + 1;
-
-          childLogger.debug({ batchNumber, batchSize: batch.length }, 'Processing query batch');
-
-          // TRUE parallel processing within batch
-          const batchResults = await Promise.allSettled(
-            batch.map(query => this.searchSimilar(url, query, maxResults, options, true))
-          );
-
-          // Collect results
-          batch.forEach((query, index) => {
-            const result = batchResults[index];
-            const matches = result.status === 'fulfilled' ? result.value : undefined;
-            results.attempts.push(matches);
-            results.set(query, matches ?? []);
-          });
-        }
-      });
+      const attempts = await withTiming(childLogger, 'manager.searchMultiple', () =>
+        settleQueries(
+          queries,
+          query => this.searchSimilar(url, query, maxResults, options, true),
+          concurrency
+        )
+      );
+      const results = new SearchBatch(queries, attempts);
 
       childLogger.info(
         {

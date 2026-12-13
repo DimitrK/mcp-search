@@ -1,4 +1,9 @@
-import { resolveQuery, allPathsMissed, type SemanticAttempts } from '../core/similarity/retrieval';
+import {
+  settleQueries,
+  resolveQuery,
+  allPathsMissed,
+  type SemanticAttempts,
+} from '../core/similarity/retrieval';
 import { validateVector } from '../core/vector/validateVector';
 import { ceilings } from '../core/security/limits';
 import { requireLimit, type Budget } from '../core/security/budget';
@@ -173,25 +178,16 @@ async function rankTransient(
     const dimension = docs[0]?.length;
     for (const v of docs) validateVector(v, dimension);
     const norms = docs.map(v => Math.sqrt(dot(v, v)));
-    const attempts: SemanticAttempts = [];
-    for (const query of queries) {
-      try {
-        const q = mixed ? vectors[0] : (await provider.embed([query], 1, dimension))[0];
-        validateVector(q, dimension);
-        const norm = Math.sqrt(dot(q, q));
-        attempts.push(
-          chunks
-            .map((chunk, j) => ({ ...chunk, score: dot(q, docs[j]) / (norm * norms[j]) }))
-            .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
-            .sort((a, b) => b.score - a.score)
-            .slice(0, max)
-        );
-      } catch {
-        checkDeadline();
-        attempts.push(undefined);
-      }
-    }
-    return attempts;
+    return await settleQueries(queries, async query => {
+      const q = mixed ? vectors[0] : (await provider.embed([query], 1, dimension))[0];
+      validateVector(q, dimension);
+      const norm = Math.sqrt(dot(q, q));
+      return chunks
+        .map((chunk, j) => ({ ...chunk, score: dot(q, docs[j]) / (norm * norms[j]) }))
+        .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, max);
+    });
   } finally {
     await provider.close();
   }

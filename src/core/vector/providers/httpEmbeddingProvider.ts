@@ -5,7 +5,7 @@ import { EmbeddingError } from '../../../mcp/errors';
 import { withTiming, createChildLogger, generateCorrelationId } from '../../../utils/logger';
 import { serviceRequest } from '../../security/fetchGuard';
 import { embeddingUrl } from '../../security/policy';
-import { withCall, delay, scope, requireLimit } from '../../security/budget';
+import { withCall, delay, scope, requireLimit, lexicalReserveMs } from '../../security/budget';
 import { ceilings } from '../../security/limits';
 import { ControlError } from '../../errors';
 
@@ -142,8 +142,8 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   ): Promise<EmbeddingResponse> {
     try {
       // Preserve time for lexical fallback even if the embedding service stalls.
-      const { end, page, budget } = scope();
-      const reserve = page ? Math.min(500, Math.ceil(budget.limits.pageMs / 4)) : 0;
+      const { end } = scope();
+      const reserve = lexicalReserveMs();
       const available = Math.floor(end - performance.now()) - reserve;
       if (available <= 0) throw new EmbeddingError('timeout');
       const response = await serviceRequest(
