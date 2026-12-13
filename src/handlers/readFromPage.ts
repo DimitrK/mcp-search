@@ -5,10 +5,15 @@ import {
   type SemanticAttempts,
 } from '../core/similarity/retrieval';
 import { boundedCosine, unitVector } from '../core/vector/validateVector';
-import { ceilings } from '../core/security/limits';
-import { partitionQueries, requireLimit, type Budget } from '../core/security/budget';
+import { deliverEvidence } from '../core/similarity/evidence';
 import { textBytes } from '../core/content/textBytes';
-import { type PageToken, withPage, scope, checkDeadline } from '../core/security/budget';
+import {
+  Settlement,
+  type PageToken,
+  withPage,
+  scope,
+  checkDeadline,
+} from '../core/security/budget';
 import { flows, admitRecord, eligibleRecord, hasDecision } from '../core/security/policy';
 import { createEmbeddingProvider } from '../core/vector/embeddingProvider';
 import { assertPublicHttpUrl } from '../core/security/publicHttpUrl';
@@ -36,21 +41,6 @@ import { sha256Hex } from '../utils/contentHash';
 import { SimilaritySearchManager } from '../core/similarity/similaritySearchManager';
 import { RelevantChunkMapper } from '../core/similarity/mappers/relevantChunkMapper';
 import type { HandlerContext } from '../mcp/mcpServer';
-
-function admitQueries(input: ReadFromPageInputType['query'], budget: Budget) {
-  const list = Array.isArray(input) ? input : input === undefined ? [] : [input];
-  requireLimit(list.length <= ceilings.queries);
-  const queries: string[] = [];
-  const requested = list
-    .filter(q => q.trim())
-    .map(query => {
-      const fits = Buffer.byteLength(query) <= budget.limits.queryBytes;
-      const index =
-        fits && queries.length < budget.remaining('queries') ? queries.push(query) - 1 : -1;
-      return { query: fits ? query : '', index };
-    });
-  return { queries, requested };
-}
 
 const pendingReadsByUrl = new Map<string, Promise<void>>();
 
@@ -133,7 +123,7 @@ export async function handleReadFromPage(
       : undefined;
   return withPage(
     async token => {
-      const admission = admitQueries(input.query, scope().budget);
+      const admission = Settlement.forPage(input.query);
       const url = checkedUrl ?? validateUrl();
       const correlationId = generateCorrelationId();
       const log = logger.child({ correlationId });
@@ -154,7 +144,8 @@ type Matches = ReadFromPageOutputType['queries'];
 
 // Share document vectors, never query failures. Preserve the single-query
 // mixed POST (and its retry accounting) when no sibling can be affected.
-async function rankTransient(chunks: RelevantChunkType[], queries: string[], max: number) {
+async function rankTransient(chunks: RelevantChunkType[], settlement: Settlement, max: number) {
+  const { queries } = settlement;
   const env = getEnvironment();
   const provider = await createEmbeddingProvider({
     type: 'http',
@@ -169,20 +160,20 @@ async function rankTransient(chunks: RelevantChunkType[], queries: string[], max
     const prepare = (docs: number[][]) => {
       const dimension = docs[0]?.length;
       const units = docs.map(v => unitVector(v, dimension));
-      return { docs: units, dimension, norms: units.map(v => Math.sqrt(dot(v, v))) };
+      return { docs: units, dimension, squaredNorms: units.map(v => dot(v, v)) };
     };
     const shared = queries.length > 1 ? prepare(await provider.embed(texts)) : undefined;
-    return await settleQueries(queries, async query => {
+    return await settleQueries(settlement, async query => {
       const [queryVector, ...mixed] = shared
         ? await provider.embed([query], 1, shared.dimension)
         : await provider.embed([query, ...texts], 1);
-      const { docs, dimension, norms } = shared ?? prepare(mixed);
+      const { docs, dimension, squaredNorms } = shared ?? prepare(mixed);
       const q = unitVector(queryVector, dimension);
-      const norm = Math.sqrt(dot(q, q));
+      const squaredNorm = dot(q, q);
       return chunks
         .map((chunk, j) => ({
           ...chunk,
-          score: boundedCosine(dot(q, docs[j]) / (norm * norms[j])),
+          score: boundedCosine(dot(q, docs[j]) / Math.sqrt(squaredNorm * squaredNorms[j])),
         }))
         .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
         .sort((a, b) => b.score - a.score)
@@ -199,12 +190,13 @@ async function retrieve(
   log: pino.Logger,
   correlationId: string,
   token: PageToken,
-  { queries, requested }: ReturnType<typeof admitQueries>,
+  settlement: Settlement,
   context?: HandlerContext
 ) {
   const env = getEnvironment();
   const { budget } = scope();
   const policy = flows(env);
+  const { queries, requested } = settlement;
   const warnings: WarningCode[] = [];
   let note: string | undefined;
   const degraded = () => {
@@ -242,7 +234,6 @@ async function retrieve(
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let eligible: RelevantChunkType[] | undefined;
   let semantic: SemanticAttempts = [];
-  let outputBudgets: Budget[] | undefined;
   let manager: SimilaritySearchManager | null = null;
   try {
     if (response.notModified) {
@@ -303,20 +294,19 @@ async function retrieve(
         } catch {
           checkDeadline();
           if (!queries.length) degraded();
-          budget.queries(queries);
+          settlement.chargeLexical();
           eligible = local;
         }
       } else {
         eligible = local;
         if (canEmbed && queries.length) {
           try {
-            const ranked = await rankTransient(local, queries, input.maxResults);
+            const ranked = await rankTransient(local, settlement, input.maxResults);
             semantic = ranked.attempts;
-            outputBudgets = ranked.budgets;
           } catch {
             checkDeadline();
           }
-        } else budget.queries(queries);
+        } else settlement.chargeLexical();
       }
     }
     if (!eligible) {
@@ -324,17 +314,22 @@ async function retrieve(
       if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
       if (manager && queries.length) {
         try {
-          const matches = await manager.searchMultiple(queries, url, input.maxResults, {
-            correlationId,
-          });
-          outputBudgets = matches.budgets;
+          const matches = await manager.searchMultiple(
+            queries,
+            url,
+            input.maxResults,
+            {
+              correlationId,
+            },
+            settlement
+          );
           semantic = matches.attempts.map(
             chunks => chunks && RelevantChunkMapper.mapChunksToRelevant(chunks)
           );
         } catch {
           checkDeadline();
         }
-      } else budget.queries(queries);
+      } else settlement.chargeLexical();
       if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
       const all = cachedChunks ?? (await getAllChunksByUrl(url, { correlationId }));
       eligible = all.map(c => ({
@@ -360,19 +355,31 @@ async function retrieve(
     if (allPathsMissed(results)) note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
     // Shared page work is already paid for. Debit returned text against
     // the same occurrence that paid for its query vector, including retries.
-    const owners = outputBudgets ?? partitionQueries(queries).map(slot => slot.child);
+    const owners = settlement.slots;
     results.forEach((entry, i) => {
       const bytes = entry.results.reduce(
         (sum, chunk) => sum + textBytes(chunk.text) + textBytes(chunk.sectionPath),
         0
       );
-      const owner = owners[requested[i]?.index] ?? budget;
-      if (queries.length > 1 && bytes > owner.remaining('textBytes')) {
+      const owner = owners[requested[i]?.index]?.child ?? budget;
+      if (requested.length > 1 && bytes > owner.remaining('textBytes')) {
         // Ranking completed. Preserve its method, outcome and warnings.
         entry.results = [];
         entry.note = 'limit_exceeded';
       } else owner.charge('textBytes', bytes);
     });
+    if (requested.length && !budget.allowance)
+      deliverEvidence(
+        results.map((entry, occurrence) => ({
+          query: entry.query,
+          source: url,
+          occurrence,
+          chunks: entry.results,
+          truncate: () => {
+            entry.note = 'truncated';
+          },
+        }))
+      );
     const payload: ReadFromPageOutputType = {
       url: input.url,
       title: document.metadata ? document.metadata.title : document.title ?? null,
@@ -382,7 +389,8 @@ async function retrieve(
       note,
       ...(warnings.length && { warnings }),
     };
-    await context?.sendProgress(100, 100, 'completed');
+    const notify = async () => context?.sendProgress(100, 100, 'completed');
+    void notify().catch(() => {});
     return {
       content: [
         {

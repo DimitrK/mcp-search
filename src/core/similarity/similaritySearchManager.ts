@@ -1,5 +1,5 @@
 import { settleQueries } from './retrieval';
-import { withCall, scope, type Budget } from '../security/budget';
+import { withCall, scope, type Settlement, type Budget } from '../security/budget';
 import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
 import { HttpStatusError } from '../errors';
 import type pino from 'pino';
@@ -261,11 +261,13 @@ export class SimilaritySearchManager {
     queries: string[],
     url: string,
     maxResults: number,
-    options: SimilaritySearchOptions & { concurrency?: number } = {}
+    options: SimilaritySearchOptions & { concurrency?: number } = {},
+    settlement?: Settlement
   ): Promise<SearchBatch> {
     return withCall(async () => {
       const { budget } = scope();
-      budget.validateQueries(queries);
+      if (queries.length > 1) budget.validateQueryShape(queries);
+      else budget.validateQueries(queries);
       const concurrency = Math.min(
         options.concurrency ?? budget.limits.concurrency,
         budget.limits.concurrency
@@ -280,7 +282,7 @@ export class SimilaritySearchManager {
 
       const { attempts, budgets } = await withTiming(childLogger, 'manager.searchMultiple', () =>
         settleQueries(
-          queries,
+          settlement ?? queries,
           query => this.searchSimilar(url, query, maxResults, options, true),
           concurrency
         )

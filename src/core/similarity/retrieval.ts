@@ -1,18 +1,22 @@
 import type { ReadFromPageOutputType, RelevantChunkType } from '../../mcp/schemas';
-import { checkDeadline, settleQueryBatch } from '../security/budget';
+import { checkDeadline, Settlement, settleQueryBatch } from '../security/budget';
+export { settleEvidence } from './evidence';
 
 type Entry = ReadFromPageOutputType['queries'][number];
 export type SemanticChunk = RelevantChunkType & { sourceChunkIds?: string[] };
 export type SemanticAttempts = (SemanticChunk[] | undefined)[];
 
 export async function settleQueries<T>(
-  queries: string[],
+  input: string[] | Settlement,
   rank: (query: string) => Promise<T>,
   concurrency?: number
 ) {
-  // Semantic batches have no rate gate, so every occurrence has a slot,
-  // even when ranking fails or times out. Keep it through lexical fallback.
-  const { settled, slots } = await settleQueryBatch(queries, rank, concurrency);
+  // The page resolver already owns the mapping back to requested positions.
+  // Direct callers need that mapping here, including unfunded occurrences.
+  const { settled, slots } =
+    input instanceof Settlement
+      ? { settled: await input.run(rank, concurrency), slots: input.slots }
+      : await settleQueryBatch(input, rank, concurrency);
   return {
     attempts: settled.map(result => (result.status === 'fulfilled' ? result.value : undefined)),
     budgets: slots.map(slot => slot.child),

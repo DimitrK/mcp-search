@@ -1,5 +1,6 @@
 import { withCall, scope, checkDeadline, settleQueryBatch } from '../core/security/budget';
 import { flows, snapshotAdmissions } from '../core/security/policy';
+import { deliverEvidence } from '../core/similarity/evidence';
 import type pino from 'pino';
 import {
   SearchInput,
@@ -129,6 +130,7 @@ export async function handleWebSearch(
       {
         result: SearchProviderResult;
         warnings: Set<WarningCode>;
+        links: number[];
         next: number;
       }
     >();
@@ -158,11 +160,20 @@ export async function handleWebSearch(
       if (items) result.items = items;
       // Publish before the first crawl. A child timer can reject the whole
       // callback at any await, including while a later page drains.
-      const state = { result, warnings: new Set<WarningCode>(), next: 0 };
+      // Choose crawl order independently from provider presentation order.
+      const links = (items ?? [])
+        .map((_, i) => i)
+        .sort((a, b) => {
+          const left = String(items![a].link),
+            right = String(items![b].link);
+          return left < right ? -1 : left > right ? 1 : a - b;
+        })
+        .slice(0, 3);
+      const state = { result, warnings: new Set<WarningCode>(), links, next: 0 };
       accepted.set(position, state);
       if (items && input.enableSimilaritySearch !== false) {
-        for (; state.next < Math.min(items.length, 3); state.next++) {
-          const index = state.next;
+        for (; state.next < links.length; state.next++) {
+          const index = links[state.next];
           const item = items[index];
           const link = item.link;
           if (typeof link !== 'string') continue;
@@ -232,9 +243,9 @@ export async function handleWebSearch(
       const error = attempt.status === 'rejected' ? toToolError(attempt.reason) : attempt.value;
       if (!state)
         return { query, error: minimalError(error ?? toToolError(undefined), input.minimal) };
-      const { result, next } = state;
+      const { result, next, links } = state;
       if (error && result.items) {
-        for (let i = next; i < Math.min(result.items.length, 3); i++) {
+        for (const i of links.slice(next)) {
           result.items[i] = { ...result.items[i], error: minimalError(error, input.minimal) };
         }
       }
@@ -253,6 +264,25 @@ export async function handleWebSearch(
     if (enhancedResults.length > 0 && enhancedResults.every(entry => entry.error)) {
       return toolErrorResult(undefined, { code: 'all_queries_failed' }, enhancedResults);
     }
+    deliverEvidence(
+      enhancedResults.flatMap(({ query, result }, occurrence) =>
+        (result?.items ?? []).flatMap(item => {
+          const refs = item.inPageMatchingReferences;
+          if (!refs) return [];
+          return [
+            {
+              query,
+              occurrence,
+              source: normalizeUrl(item.link),
+              chunks: refs.relevantChunks,
+              truncate: () => {
+                item.truncated = true;
+              },
+            },
+          ];
+        })
+      )
+    );
     const payload: SearchOutputType = {
       queries: enhancedResults,
       ...(warnings.size && { warnings: [...warnings].sort() }),

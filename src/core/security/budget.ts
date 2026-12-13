@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { configurationGeneration, getEnvironment } from '../../config/environment';
 import { TimeoutError } from '../../mcp/errors';
 import { ControlError } from '../errors';
-import { operatorLimits, reduceLimits, type Limits } from './limits';
+import { ceilings, operatorLimits, reduceLimits, type Limits } from './limits';
 
 type Unit = 'queries' | 'pages' | 'chunks' | 'embeddingInputs' | 'textBytes' | 'images';
 export interface QueryRate {
@@ -55,7 +55,8 @@ export class Budget {
   }
   remaining(unit: Unit): number {
     // A partition may be empty even though configured limits are positive.
-    const capacity = this.allowance?.[unit] ?? this.limits[unit];
+    if (this.allowance) return this.allowance[unit] - this.used[unit];
+    const capacity = this.limits[unit];
     return Math.min(capacity - this.used[unit], this.parent?.remaining(unit) ?? Infinity);
   }
   charge(unit: Unit, count = 1) {
@@ -106,7 +107,7 @@ export class Budget {
     requireLimit(this[key] < this.limits.concurrency);
     this[key]++;
     try {
-      return await (this.parent ? this.parent.slot(work, pages) : work());
+      return await (this.parent && !this.allowance ? this.parent.slot(work, pages) : work());
     } finally {
       this[key]--;
     }
@@ -120,6 +121,7 @@ interface Scope {
   startup?: Set<Promise<unknown>>;
   pending?: Set<Promise<unknown>>;
   cleanupFailed?: boolean;
+  releases?: Set<Promise<void>>;
   page?: { requests: number };
 }
 const scopes = new AsyncLocalStorage<Scope>();
@@ -220,10 +222,9 @@ function timed<T>(
   work: () => Promise<T>,
   parent?: AbortSignal,
   page?: Scope['page'],
-  extra?: AbortSignal,
-  drainInParent = false
+  extra?: AbortSignal
 ): Promise<T> {
-  const task = runTimed(budget, ms, work, parent, page, extra, drainInParent);
+  const task = runTimed(budget, ms, work, parent, page, extra);
   return scopes.getStore() ? track(task) : task;
 }
 
@@ -233,8 +234,7 @@ async function runTimed<T>(
   work: () => Promise<T>,
   parent?: AbortSignal,
   page?: Scope['page'],
-  extra?: AbortSignal,
-  drainInParent = false
+  extra?: AbortSignal
 ) {
   const controller = new AbortController();
   const end = Math.min(performance.now() + ms, scopes.getStore()?.end ?? Infinity);
@@ -266,17 +266,41 @@ async function runTimed<T>(
     extra?.removeEventListener('abort', cancel);
     parent?.removeEventListener('abort', cancel);
     controller.abort(completed);
-    try {
+    if (budget.allowance && current.parent) {
+      // Query clocks only cover work. Collect outstanding releases at the
+      // outermost call, outside page slots, ranking and result publication.
       if (current.pending?.size || current.cleanupFailed) {
-        // Settle search results on expiry. The enclosing call still owns
-        // the bounded release barrier and propagates cleanup failures.
-        if (drainInParent) track(drain(current));
-        else await drain(current);
+        let root = current.parent;
+        while (root.parent) root = root.parent;
+        const releases = (root.releases ??= new Set());
+        const release = drain(current).catch(() => {});
+        releases.add(release);
+        void release.then(() => releases.delete(release));
       }
-    } finally {
-      // trackStartup already registers each native open with every ancestor.
-      if (!drainInParent && current.startup?.size) await Promise.allSettled(current.startup);
+    } else {
+      try {
+        if (current.pending?.size || current.cleanupFailed) await drain(current);
+        if (current.releases?.size) await waitForReleases(current.releases, end);
+      } finally {
+        if (current.startup?.size) await Promise.allSettled(current.startup);
+      }
     }
+  }
+}
+
+async function waitForReleases(releases: Set<Promise<void>>, end: number) {
+  const ms = Math.min(700, Math.floor(end - performance.now()));
+  if (ms <= 0) return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      Promise.all(releases),
+      new Promise(resolve => {
+        timer = setTimeout(resolve, ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 async function drain(current: Scope) {
@@ -409,123 +433,193 @@ export function lexicalReserveMs() {
   return Math.min(500, Math.ceil(budget.limits.pageMs / 4));
 }
 
-async function settlementTime(size: number, concurrency: number, rate?: QueryRate) {
-  // Leave the enclosing scope time to publish successful work, including
-  // when the final batch runs to expiry. Page ranking already reserves this.
-  const remaining = scope().end - performance.now();
-  const reserve = scope().page ? lexicalReserveMs() : Math.min(500, Math.ceil(remaining / 10));
-  let available = Math.floor(remaining - reserve);
-  const batches = (n: number) => Math.ceil(n / concurrency);
-  const durations: number[] = [];
-  let initialPoints = 0;
-  let maxSlice = Infinity;
-  const allocate = (n: number, ms: number) => {
-    const slice = Math.min(maxSlice, Math.floor(ms / batches(n)));
-    for (let i = 0; i < n; i++) durations.push(slice);
-    size -= n;
-    available -= ms;
-  };
-  if (rate && size) {
-    const current = await rate.current();
-    if (current && current.remainingPoints < size && current.msBeforeNext > 0) {
-      const wait = current.msBeforeNext;
-      // Keep the residual window separate until every synchronized
-      // batch could have a full interval. Cap earlier allocations at
-      // that same interval so synchronization cannot shrink a slice.
-      if (current.remainingPoints && available - wait < rate.intervalMs * batches(size)) {
-        initialPoints = current.remainingPoints;
-        maxSlice = rate.intervalMs;
-        allocate(initialPoints, Math.min(available, wait));
-      } else {
-        if (wait >= available) return { durations, initialPoints };
-        await delay(wait);
-        available -= wait;
-      }
-    }
-    // A partial last window can only shorten its own slots. Once equal
-    // slices span a full rate interval, normal batching needs no rate wait.
-    while (
-      size > rate.points &&
-      available * batches(rate.points) < rate.intervalMs * batches(size)
-    ) {
-      if (available <= 0) return { durations, initialPoints };
-      allocate(rate.points, Math.min(available, rate.intervalMs));
-    }
-  }
-  // Even a zero-length semantic slice owns its lexical output allowance.
-  if (size && (available > 0 || !rate)) allocate(size, Math.max(0, available));
-  return { durations, initialPoints };
+// Funding and scheduling are separate. A later rate window can add time,
+// but the set of owners and their shares are independent of the clock.
+interface Slot {
+  readonly index: number;
+  readonly rank: number;
+  readonly child: Budget;
 }
 
-// Allocate indivisible remainders by query text, with stable occurrence order
-// for duplicates. Dispatch and return in caller order. Only usage debits ancestors.
-export function partitionQueries(queries: string[], count = queries.length) {
-  const { budget, page } = scope();
-  const order = queries
-    .map((_, i) => i)
-    .sort((a, b) => (queries[a] < queries[b] ? -1 : queries[a] > queries[b] ? 1 : 0));
-  const slots = order.slice(0, count).sort((a, b) => a - b);
-  return slots.map(index => {
-    const rank = order.indexOf(index);
-    const share = (unit: Unit) => {
+export class Settlement {
+  private readonly parent = scope();
+  readonly requested: { query: string; index: number }[];
+  readonly queries: string[] = [];
+  private readonly ranks: number[] = [];
+  private issued?: Slot[];
+
+  static forPage(input?: string | string[]) {
+    const list = Array.isArray(input) ? input : input === undefined ? [] : [input];
+    requireLimit(list.length <= ceilings.queries);
+    return new Settlement(list.filter(q => q.trim()));
+  }
+
+  chargeLexical() {
+    for (const { index, child } of this.slots) child.queries(this.queries[index]);
+  }
+
+  constructor(
+    input: string[],
+    private readonly rate?: QueryRate
+  ) {
+    const { budget } = this.parent;
+    requireLimit(input.length <= ceilings.queries);
+    const order = input
+      .map((query, index) => ({ query, index }))
+      .filter(({ query }) => Buffer.byteLength(query) <= budget.limits.queryBytes)
+      .sort((a, b) => (a.query < b.query ? -1 : a.query > b.query ? 1 : a.index - b.index))
+      .slice(0, budget.remaining('queries'));
+    this.requested = input.map((query, position) => {
+      const rank = order.findIndex(row => row.index === position);
+      if (rank < 0)
+        return {
+          query: Buffer.byteLength(query) <= budget.limits.queryBytes ? query : '',
+          index: -1,
+        };
+      this.ranks.push(rank);
+      return { query, index: this.queries.push(query) - 1 };
+    });
+  }
+
+  // Page extraction and shared document embedding precede query work.
+  // Snapshot once at this boundary, including for lexical-only reads.
+  get slots(): readonly Slot[] {
+    if (this.issued) return this.issued;
+    const { budget, page } = this.parent;
+    const count = this.queries.length;
+    if (!count) return [];
+    const split = (unit: Unit) => {
       const total = budget.remaining(unit);
-      return Math.floor(total / count) + Number(rank < total % count);
+      const base = Math.floor(total / count);
+      const remainder = total % count;
+      return (rank: number) => {
+        // For small provider budgets prefer a 100-token response in rank
+        // order. The last partial share is still usable by a short result.
+        if (this.rate && unit === 'textBytes' && base < 400)
+          return Math.max(0, Math.min(400, total - rank * 400));
+        return base + Number(rank < remainder);
+      };
     };
-    const allowance: QueryAllowance = {
-      queries: share('queries'),
-      embeddingInputs: share('embeddingInputs'),
-      pages: share('pages'),
-      chunks: share('chunks'),
-      textBytes: share('textBytes'),
-      images: share('images'),
-      lexicalTimeReserved: !!page,
-    };
-    return { index, rank, child: new Budget({ concurrency: 1 }, budget, allowance) };
-  });
+    const queries = split('queries'),
+      embeddingInputs = split('embeddingInputs'),
+      pages = split('pages'),
+      chunks = split('chunks'),
+      textBytes = split('textBytes'),
+      images = split('images');
+    this.issued = this.ranks.map((rank, index) => {
+      const allowance = Object.freeze({
+        queries: queries(rank),
+        embeddingInputs: embeddingInputs(rank),
+        pages: pages(rank),
+        chunks: chunks(rank),
+        textBytes: textBytes(rank),
+        images: images(rank),
+        lexicalTimeReserved: !!page,
+      });
+      return { index, rank, child: new Budget({ concurrency: 1 }, budget, allowance) };
+    });
+    return this.issued;
+  }
+
+  private async schedule(concurrency: number) {
+    const slots = [...this.slots];
+    const { page, end } = this.parent;
+    const rate = this.rate;
+    const current = rate && (await rate.current());
+    const remaining = Math.floor(end - performance.now());
+    // Concurrent batches can all expire together. Leave room for their
+    // releases without taking time away from short rate windows.
+    const publish = Math.min(500, Math.ceil(remaining / 10));
+    const reserve = page
+      ? lexicalReserveMs()
+      : concurrency === 1
+        ? publish
+        : Math.max(publish, Math.min(700, remaining - 2000));
+    const available = Math.max(0, remaining - reserve);
+    const residual =
+      current && current.msBeforeNext > 0 && current.remainingPoints < slots.length
+        ? current
+        : null;
+    const points = rate?.points ?? slots.length;
+    const initial = residual?.remainingPoints ?? points;
+    const delayMs = initial ? 0 : residual!.msBeforeNext;
+    const waves: { slots: Slot[]; ms: number }[] = [];
+    // Each wave starts after its predecessors and the rate gate. Below
+    // saturation, fill the earlier windows first. Above it, equal slices
+    // already cover every wait. Both functions agree at the crossover.
+    const windows: Slot[][] = [];
+    if (initial) windows.push(slots.splice(0, initial));
+    while (slots.length) windows.push(slots.splice(0, points));
+    const batches = windows.map(window => Math.ceil(window.length / concurrency));
+    const total = batches.reduce((a, b) => a + b, 0);
+    const fair = Math.floor((available - delayMs) / total);
+    let offset = delayMs;
+    windows.forEach((window, i) => {
+      const width = i === 0 && residual && initial ? residual.msBeforeNext : rate?.intervalMs ?? 0;
+      const duration =
+        windows.length === 1 || fair >= (rate?.intervalMs ?? 0)
+          ? fair
+          : Math.floor(Math.min(width, available - offset) / batches[i]);
+      while (window.length) waves.push({ slots: window.splice(0, concurrency), ms: duration });
+      offset += width;
+    });
+    // Equal slices are interchangeable. Keep the provider's submission
+    // order in that case, including the relative order of duplicate inputs.
+    if (waves.some(wave => wave.ms !== waves[0].ms)) {
+      const ranked = [...this.slots].sort((a, b) => a.rank - b.rank);
+      for (const wave of waves) wave.slots = ranked.splice(0, wave.slots.length);
+    }
+    return waves;
+  }
+
+  async run<T>(
+    work: (query: string, index: number) => Promise<T>,
+    concurrency = this.parent.budget.limits.concurrency
+  ) {
+    const { signal, budget, page } = this.parent;
+    requireLimit(
+      Number.isSafeInteger(concurrency) &&
+        concurrency > 0 &&
+        concurrency <= budget.limits.concurrency
+    );
+    const settled: PromiseSettledResult<T>[] = [];
+    if (!this.queries.length) return settled;
+    for (const wave of await this.schedule(concurrency)) {
+      const results = await Promise.allSettled(
+        wave.slots.map(async ({ index, child }) => {
+          if (wave.ms <= 0) throw new TimeoutError('timeout', 0);
+          checkDeadline();
+          if (this.rate) await this.rate.reserve(child);
+          return timed(child, wave.ms, () => work(this.queries[index], index), signal, page);
+        })
+      );
+      results.forEach((result, i) => {
+        settled[wave.slots[i].index] = result;
+      });
+    }
+    return settled;
+  }
 }
 
 export async function settleQueryBatch<T>(
   queries: string[],
   work: (query: string, index: number) => Promise<T>,
-  concurrency = scope().budget.limits.concurrency,
+  concurrency?: number,
   rate?: QueryRate
 ) {
-  const { budget, page, signal } = scope();
-  requireLimit(
-    Number.isSafeInteger(concurrency) && concurrency > 0 && concurrency <= budget.limits.concurrency
+  const settlement = new Settlement(queries, rate);
+  const positions = settlement.requested.flatMap(({ index }, position) =>
+    index < 0 ? [] : [position]
   );
-  const { durations, initialPoints } = await settlementTime(queries.length, concurrency, rate);
-  const slots = partitionQueries(queries, durations.length);
-  // Dispatch unequal windows by stable rank so the full window never
-  // waits behind the partial one. Results always retain input order.
-  if (durations.some(ms => ms !== durations[0])) slots.sort((a, b) => a.rank - b.rank);
-  const plans = slots.map(({ index, rank, child }) => {
-    const durationMs = durations[rank];
-    const query = queries[index];
-    return async () => {
-      checkDeadline();
-      if (rate) requireLimit(child.remaining('queries') > 0);
-      if (durationMs <= 0) throw new TimeoutError('timeout', 0);
-      if (rate) await rate.reserve(child);
-      return timed(child, durationMs, () => work(query, index), signal, page, undefined, !page);
-    };
-  });
-  const settled: PromiseSettledResult<T>[] = queries.map(() => ({
-    status: 'rejected',
-    reason: new TimeoutError('timeout', 0),
-  }));
-  for (let i = 0; i < plans.length; ) {
-    const batch = plans.slice(
-      i,
-      i < initialPoints ? Math.min(i + concurrency, initialPoints) : i + concurrency
-    );
-    const results = await Promise.allSettled(batch.map(start => start()));
-    results.forEach((result, j) => {
-      settled[slots[i + j].index] = result;
-    });
-    i += batch.length;
-  }
-  return { settled, slots };
+  const attempts = await settlement.run((query, i) => work(query, positions[i]), concurrency);
+  const settled = settlement.requested.map(
+    ({ index }): PromiseSettledResult<T> =>
+      attempts[index] ?? {
+        status: 'rejected',
+        reason: new ControlError('limit_exceeded'),
+      }
+  );
+  return { settled, slots: settlement.slots };
 }
 
 export function withRequest<T>(work: () => Promise<T>, timeoutMs?: number) {
