@@ -281,3 +281,42 @@ test('permutation invariance across 2048 generated settlements', async () => {
   }
   if (Object.keys(failures).length) throw new Error(JSON.stringify(failures));
 }, 120000);
+
+test.each([
+  { unit: 'queries', order: ['a', 'b', 'c'], capacity: 4 },
+  { unit: 'embeddingInputs', order: ['a', 'b'], capacity: 3 },
+] as const)(
+  'odd $unit remainder follows the query across permutations',
+  async ({ unit, order, capacity }) => {
+    const scenario = { concurrency: 2, limits: { [unit]: capacity } };
+    const forward = await run([...order], scenario);
+    const reverse = await run([...order].reverse(), scenario);
+    expect(forward.outcomes[0].items[0].outcome).toEqual('hybrid_match');
+    expect(forward.outcomes[1].items[0].outcome).not.toEqual('hybrid_match');
+    expect(reverse.outcomes).toEqual(forward.outcomes);
+  }
+);
+
+test('one remaining rate point under a sub-second deadline follows its owner (#59)', async () => {
+  const scenario = { concurrency: 2, callMs: 750, freeSlots: 1 };
+  const forward = await run(pair, scenario);
+  const reverse = await run([...pair].reverse(), scenario);
+  expect(forward.outcomes[0].items).toMatchObject([{ title: 'a', outcome: 'hybrid_match' }]);
+  expect(forward.outcomes[1].error).toBe('timeout');
+  expect(reverse.outcomes).toEqual(forward.outcomes);
+});
+
+test('the last crawl cannot revoke either accepted response at the call boundary (#60)', async () => {
+  const result = await run(pair, {
+    concurrency: 2,
+    callMs: 3000,
+    timeout: { a: 3000, b: 3000 },
+    failed: pair,
+  });
+  expect(result.warnings).toEqual(['embedding_unavailable']);
+  for (const { items } of result.outcomes)
+    expect(items).toMatchObject([
+      { outcome: 'lexical_match', warnings: ['embedding_unavailable'], score: 0.5 },
+      { outcome: 'timeout' },
+    ]);
+});

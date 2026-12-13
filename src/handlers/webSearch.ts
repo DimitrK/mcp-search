@@ -115,7 +115,15 @@ export async function handleWebSearch(
     await context?.sendProgress(0, 100, 'search_started');
     // Keep the provider submission, retries and every enriched item under the
     // same query's allowance, even when a page read embeds a mixed batch.
-    const searchQuery = async (query: string) => {
+    const accepted = new Map<
+      number,
+      {
+        result: SearchProviderResult;
+        warnings: Set<WarningCode>;
+        next: number;
+      }
+    >();
+    const searchQuery = async (query: string, position: number) => {
       const response = await provider.search(query, {
         resultsPerQuery: input.resultsPerQuery,
         topic: input.topic,
@@ -123,14 +131,12 @@ export async function handleWebSearch(
         timeRange: input.timeRange,
       });
       const entry = response.queries.find(item => item.query === query);
-      const warnings = new Set<WarningCode>();
       checkDeadline();
       if (entry?.error || !entry?.result) {
-        const error = minimalError(entry?.error ?? toToolError(undefined), input.minimal);
-        return { entry: { query, error }, warnings };
+        return entry?.error ?? toToolError(undefined);
       }
 
-      const result: Record<string, unknown> = { ...entry.result };
+      const result = { ...entry.result };
       const items = Array.isArray(entry.result.items)
         ? entry.result.items.map(item => {
             const { metadata: _metadata, ...providerItem } = item;
@@ -138,9 +144,14 @@ export async function handleWebSearch(
           })
         : undefined;
 
+      if (items) result.items = items;
+      // Publish before the first crawl. A child timer can reject the whole
+      // callback at any await, including while a later page drains.
+      const state = { result, warnings: new Set<WarningCode>(), next: 0 };
+      accepted.set(position, state);
       if (items && input.enableSimilaritySearch !== false) {
-        const enhancedItems = [...items];
-        for (let index = 0; index < Math.min(items.length, 3); index++) {
+        for (; state.next < Math.min(items.length, 3); state.next++) {
+          const index = state.next;
           const item = items[index];
           const link = item.link;
           if (typeof link !== 'string') continue;
@@ -148,24 +159,26 @@ export async function handleWebSearch(
           try {
             normalizedUrl = normalizeUrl(link);
           } catch {
-            enhancedItems[index] = {
+            items[index] = {
               ...item,
               error: minimalError(toToolError(inputUrlError(link)), input.minimal),
             };
             continue;
           }
           await context?.sendProgress(20 + Math.round((index / 3) * 70), 100, 'page_fetch');
+          checkDeadline();
           const page = await fetchAndSearchUrl(
             normalizedUrl,
             entry.query,
             childLogger,
             input.includeMetadata && !input.minimal
           );
+          checkDeadline();
           if (page.error) {
-            enhancedItems[index] = { ...item, error: minimalError(page.error, input.minimal) };
+            items[index] = { ...item, error: minimalError(page.error, input.minimal) };
             continue;
           }
-          for (const warning of page.warnings ?? []) warnings.add(warning);
+          for (const warning of page.warnings ?? []) state.warnings.add(warning);
           const consolidatedChunks = page.chunks.map(chunk => ({
             id: chunk.id,
             text: chunk.text,
@@ -174,7 +187,7 @@ export async function handleWebSearch(
             sourceScores: chunk.sourceScores,
             section_path: chunk.sectionPath?.join('|'),
           }));
-          enhancedItems[index] = {
+          items[index] = {
             ...item,
             ...(page.warnings?.length && { warnings: page.warnings }),
             ...(page.retrieval && { retrieval: page.retrieval }),
@@ -187,40 +200,52 @@ export async function handleWebSearch(
             }),
           };
         }
-        result.items = enhancedItems;
-      } else if (items) {
-        result.items = items;
       }
-      const output = (
-        input.minimal ? minimizeProviderResult(result) : result
-      ) as SearchProviderResult;
-      return { entry: { query, result: output }, warnings };
+      return undefined;
     };
 
     // Retained pages serialize by URL. Start each query's clock after the
     // preceding read releases its lock, even if both providers return one URL.
     const serial = flows().retain && input.enableSimilaritySearch !== false;
-    const settled = await settleQueryBatch(queries, searchQuery, serial ? 1 : undefined);
+    const settled = await settleQueryBatch(
+      queries,
+      searchQuery,
+      serial ? 1 : undefined,
+      provider.rate
+    );
     checkDeadline();
     const warnings = new Set<WarningCode>();
     const enhancedResults: SearchResultWithSimilarityType[] = settled.map((attempt, index) => {
-      if (attempt.status === 'rejected') {
-        return {
-          query: queries[index],
-          error: minimalError(toToolError(attempt.reason), input.minimal),
-        };
+      const query = queries[index];
+      const state = accepted.get(index);
+      const error = attempt.status === 'rejected' ? toToolError(attempt.reason) : attempt.value;
+      if (!state)
+        return { query, error: minimalError(error ?? toToolError(undefined), input.minimal) };
+      const { result, next } = state;
+      if (error && result.items) {
+        for (let i = next; i < Math.min(result.items.length, 3); i++) {
+          result.items[i] = { ...result.items[i], error: minimalError(error, input.minimal) };
+        }
       }
-      for (const warning of attempt.value.warnings) warnings.add(warning);
-      return attempt.value.entry;
+      for (const warning of state.warnings) warnings.add(warning);
+      return {
+        query,
+        result: input.minimal ? (minimizeProviderResult(result) as SearchProviderResult) : result,
+      };
     });
 
-    await context?.sendProgress(100, 100, 'completed');
+    // A progress sink failing after acceptance cannot revoke a result.
+    try {
+      await context?.sendProgress(100, 100, 'completed');
+    } catch (error) {
+      if (!accepted.size) throw error;
+    }
     if (enhancedResults.length > 0 && enhancedResults.every(entry => entry.error)) {
       return toolErrorResult(undefined, { code: 'all_queries_failed' }, enhancedResults);
     }
     const payload: SearchOutputType = {
       queries: enhancedResults,
-      ...(warnings.size && { warnings: [...warnings] }),
+      ...(warnings.size && { warnings: [...warnings].sort() }),
     };
     return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }] };
   }).catch(cause => toolErrorResult(cause));

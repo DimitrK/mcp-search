@@ -1,4 +1,12 @@
-import { withCall, withRequest, scope, delay } from '../security/budget';
+import {
+  withCall,
+  withRequest,
+  scope,
+  delay,
+  settleQueryBatch,
+  type QueryRate,
+  type Budget,
+} from '../security/budget';
 import type pino from 'pino';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
 import { withTiming } from '../../utils/logger';
@@ -44,6 +52,7 @@ export interface SearchProviderResponse {
 }
 
 export interface SearchProvider {
+  readonly rate?: QueryRate;
   readonly name: SearchProviderName;
   readonly displayName: string;
   search(
@@ -56,6 +65,8 @@ export abstract class BatchedSearchProvider implements SearchProvider {
   abstract readonly name: SearchProviderName;
   abstract readonly displayName: string;
 
+  readonly rate: QueryRate;
+  private readonly reserved = new WeakSet<Budget>();
   private readonly limiter: RateLimiterMemory;
 
   protected constructor(
@@ -63,6 +74,15 @@ export abstract class BatchedSearchProvider implements SearchProvider {
     protected readonly logger?: pino.Logger
   ) {
     this.limiter = new RateLimiterMemory({ points: concurrency, duration: 1 });
+    this.rate = {
+      points: concurrency,
+      intervalMs: 1000,
+      current: () => this.limiter.get(this.name),
+      reserve: async child => {
+        await this.acquireRateLimit();
+        this.reserved.add(child);
+      },
+    };
   }
 
   async search(
@@ -79,36 +99,24 @@ export abstract class BatchedSearchProvider implements SearchProvider {
         'Starting batched search provider requests'
       );
 
-      const results: SearchQueryResult[] = [];
-
-      for (let i = 0; i < queries.length; i += concurrency) {
-        const batch = queries.slice(i, i + concurrency);
-        const batchNumber = Math.floor(i / concurrency) + 1;
-        const settled = await withTiming(
-          this.logger ?? (console as unknown as pino.Logger),
-          `${this.name}.search.batch`,
-          async () =>
-            Promise.allSettled(batch.map(q => this.searchSingleWithRateLimit(q, options))),
-          { batchNumber, batchSize: batch.length, provider: this.name }
+      const run = (q: string) => this.searchSingleWithRateLimit(q, options);
+      const settled = await withTiming(
+        this.logger ?? (console as unknown as pino.Logger),
+        `${this.name}.search.batch`,
+        () =>
+          queries.length > 1
+            ? settleQueryBatch(queries, run, concurrency, this.rate)
+            : Promise.allSettled(queries.map(run))
+      );
+      const results = settled.map((result, index) => {
+        if (result.status === 'fulfilled') return result.value;
+        const error = toToolError(result.reason);
+        this.logger?.error(
+          { provider: this.name, reason: error.code },
+          'Search provider request failed'
         );
-
-        for (const [index, result] of settled.entries()) {
-          if (result.status === 'fulfilled') {
-            results.push(result.value);
-          } else {
-            results.push({ query: batch[index], error: toToolError(result.reason) });
-            this.logger?.error(
-              {
-                provider: this.name,
-                batchNumber,
-                reason: toToolError(result.reason).code,
-              },
-              'Search provider request failed'
-            );
-          }
-        }
-      }
-
+        return { query: queries[index], error };
+      });
       return { queries: results };
     });
   }
@@ -122,7 +130,7 @@ export abstract class BatchedSearchProvider implements SearchProvider {
     query: string,
     options?: SearchProviderOptions
   ): Promise<SearchQueryResult> {
-    await this.acquireRateLimit();
+    if (!this.reserved.delete(scope().budget)) await this.acquireRateLimit();
     return withRequest(async () => {
       const result = await this.searchSingle(query, options);
       // Completed batches and extracted pages share the retained text pool.

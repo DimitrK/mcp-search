@@ -6,10 +6,13 @@ import { ControlError } from '../errors';
 import { operatorLimits, reduceLimits, type Limits } from './limits';
 
 type Unit = 'queries' | 'pages' | 'chunks' | 'embeddingInputs' | 'textBytes' | 'images';
-interface QueryAllowance {
-  readonly queries: number;
-  readonly embeddingInputs: number;
-  readonly durationMs: number;
+export interface QueryRate {
+  readonly points: number;
+  readonly intervalMs: number;
+  current(): Promise<{ remainingPoints: number; msBeforeNext: number } | null>;
+  reserve(child: Budget): Promise<void>;
+}
+interface QueryAllowance extends Readonly<Record<Unit, number>> {
   readonly lexicalTimeReserved: boolean;
 }
 export function requireLimit(ok: boolean): asserts ok {
@@ -51,10 +54,8 @@ export class Budget {
     this.limits = reductions ? reduceLimits(base, reductions) : base;
   }
   remaining(unit: Unit): number {
-    // A partition may have zero inputs even though configured limits are positive.
-    const share =
-      unit === 'queries' || unit === 'embeddingInputs' ? this.allowance?.[unit] : undefined;
-    const capacity = Math.min(this.limits[unit], share ?? Infinity);
+    // A partition may be empty even though configured limits are positive.
+    const capacity = this.allowance?.[unit] ?? this.limits[unit];
     return Math.min(capacity - this.used[unit], this.parent?.remaining(unit) ?? Infinity);
   }
   charge(unit: Unit, count = 1) {
@@ -395,43 +396,91 @@ export function lexicalReserveMs() {
   return Math.min(500, Math.ceil(budget.limits.pageMs / 4));
 }
 
-// Partition at settlement, before starting even the first batch. Quotas follow
-// input positions (including duplicates). Only actual submissions debit ancestors.
+async function settlementTime(size: number, concurrency: number, rate?: QueryRate) {
+  // Leave the enclosing scope time to publish successful work, including
+  // when the final batch runs to expiry. Page ranking already reserves this.
+  const remaining = scope().end - performance.now();
+  const reserve = scope().page ? lexicalReserveMs() : Math.min(500, Math.ceil(remaining / 10));
+  let available = Math.floor(remaining - reserve);
+  let count = size;
+  if (rate) {
+    // A reused adapter may start partway through a window. Synchronize before
+    // dispatch if possible, otherwise assign its remaining points by rank.
+    const current = await rate.current();
+    if (current && current.remainingPoints < size && current.msBeforeNext > 0) {
+      if (current.msBeforeNext >= available) count = current.remainingPoints;
+      else {
+        await delay(current.msBeforeNext);
+        available -= current.msBeforeNext;
+      }
+    }
+    const windows = Math.max(0, Math.ceil(available / rate.intervalMs));
+    count = Math.min(count, windows * rate.points);
+  }
+  const batches = Math.ceil(count / concurrency);
+  let durationMs = count ? Math.floor(available / batches) : 0;
+  if (rate && count) {
+    // When a window is longer than a batch, the last window still needs
+    // enough time for all its batches. Rate waits precede the child clock.
+    const windows = Math.floor((count - 1) / rate.points);
+    const last = Math.ceil((count - windows * rate.points) / concurrency);
+    durationMs = Math.min(durationMs, Math.floor((available - windows * rate.intervalMs) / last));
+  }
+  return { count, durationMs };
+}
+
+// Allocate indivisible remainders by query text, with stable occurrence order
+// for duplicates. Dispatch and return in caller order. Only usage debits ancestors.
 export async function settleQueryBatch<T>(
   queries: string[],
-  work: (query: string) => Promise<T>,
-  concurrency = scope().budget.limits.concurrency
+  work: (query: string, index: number) => Promise<T>,
+  concurrency = scope().budget.limits.concurrency,
+  rate?: QueryRate
 ): Promise<PromiseSettledResult<T>[]> {
-  const { budget, end, page, signal } = scope();
+  const { budget, page, signal } = scope();
   requireLimit(
     Number.isSafeInteger(concurrency) && concurrency > 0 && concurrency <= budget.limits.concurrency
   );
   if (!queries.length) return [];
-  const batches = Math.ceil(queries.length / concurrency);
-  const available = end - performance.now() - lexicalReserveMs();
-  const durationMs = Math.floor(available / batches);
-  const submissions = budget.remaining('queries');
-  const inputs = budget.remaining('embeddingInputs');
-  const share = (total: number, index: number) =>
-    Math.floor(total / queries.length) + Number(index < total % queries.length);
-  const plans = queries.map((query, index) => {
-    const allowance = {
-      queries: share(submissions, index),
-      embeddingInputs: share(inputs, index),
-      durationMs,
+  const order = queries
+    .map((_, i) => i)
+    .sort((a, b) => (queries[a] < queries[b] ? -1 : queries[a] > queries[b] ? 1 : 0));
+  const { count, durationMs } = await settlementTime(queries.length, concurrency, rate);
+  const slots = order.slice(0, count).sort((a, b) => a - b);
+  const plans = slots.map(index => {
+    const query = queries[index];
+    const rank = order.indexOf(index);
+    const share = (unit: Unit) => {
+      const total = budget.remaining(unit);
+      return Math.floor(total / count) + Number(rank < total % count);
+    };
+    const allowance: QueryAllowance = {
+      queries: share('queries'),
+      embeddingInputs: share('embeddingInputs'),
+      pages: share('pages'),
+      chunks: share('chunks'),
+      textBytes: share('textBytes'),
+      images: share('images'),
       lexicalTimeReserved: !!page,
     };
     const child = new Budget({ concurrency: 1 }, budget, allowance);
     return async () => {
       checkDeadline();
-      if (allowance.durationMs <= 0) throw new TimeoutError('timeout', 0);
-      return timed(child, allowance.durationMs, () => work(query), signal, page);
+      if (durationMs <= 0) throw new TimeoutError('timeout', 0);
+      if (rate) await rate.reserve(child);
+      return timed(child, durationMs, () => work(query, index), signal, page);
     };
   });
-  const settled: PromiseSettledResult<T>[] = [];
+  const settled: PromiseSettledResult<T>[] = queries.map(() => ({
+    status: 'rejected',
+    reason: new TimeoutError('timeout', 0),
+  }));
   for (let i = 0; i < plans.length; i += concurrency) {
     const batch = plans.slice(i, i + concurrency);
-    settled.push(...(await Promise.allSettled(batch.map(start => start()))));
+    const results = await Promise.allSettled(batch.map(start => start()));
+    results.forEach((result, j) => {
+      settled[slots[i + j]] = result;
+    });
   }
   return settled;
 }
