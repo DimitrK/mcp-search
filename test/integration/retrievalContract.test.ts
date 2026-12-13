@@ -601,3 +601,53 @@ test.each(['google', 'tavily'])(
     });
   }
 );
+
+describe.each(routes)('%s unit cosine (#56)', route => {
+  test.each([
+    { scale: 'FLOAT subnormal', vector: [8e-46, 7e-46, 7e-46, 7e-46] },
+    { scale: 'roundoff', vector: [1, 1, 1, 1, 1] },
+    { scale: 'minimum DOUBLE', vector: [Number.MIN_VALUE, Number.MIN_VALUE] },
+    { scale: 'maximum DOUBLE', vector: [Number.MAX_VALUE, Number.MAX_VALUE] },
+  ])('parallel $scale vectors stay bounded and match', async ({ vector }) => {
+    const { read } = await fixture(route, {}, vector);
+    const result = await read(['synonym']);
+    expect(result.queries[0].outcome).toBe('semantic_match');
+    const score = result.queries[0].results[0].score!;
+    expect(score).toBeLessThanOrEqual(1);
+    expect(1 - score).toBeLessThanOrEqual(1e-6);
+    expect(result.note).toBeUndefined();
+    expect(result.warnings).toBeUndefined();
+  });
+
+  test('changing only query scale preserves an oblique cosine', async () => {
+    const { read, replies } = await fixture(route, {}, [4, 3]);
+    replies.set('synonym', [[1e300, 0]]);
+    const result = await read(['synonym']);
+    expect(result.queries[0].outcome).toBe('semantic_match');
+    expect(Math.abs(result.queries[0].results[0].score! - 0.8)).toBeLessThanOrEqual(1e-6);
+  });
+});
+
+test('legacy FLOAT indexes are rebuilt from new embeddings, even at the same width (#56)', async () => {
+  const { url, index } = await fixture('fresh');
+  await index([['legacy', 'old', [1, 0]]]);
+  const pool = await getPool();
+  await pool.runInTransaction(async conn => {
+    await promisifyRun(conn, "DELETE FROM meta WHERE key='embedding_format'");
+    await promisifyRun(conn, 'UPDATE chunks SET embedding = [1e-45, 0]::FLOAT[2]');
+  });
+  const other = url + '/new';
+  await replaceChunksForUrl(
+    other,
+    [{ id: 'new', text: 'new', tokens: 1, embedding: [8e-46, 7e-46] }],
+    {
+      embeddingConfig: { modelName: original.EMBEDDING_MODEL_NAME!, dimension: 2 },
+    }
+  );
+  expect(await getDocument(url)).toBeNull();
+  expect(await similaritySearch(url, [1, 0], 1)).toEqual([]);
+  expect(await similaritySearch(other, [8, 7], 1)).toMatchObject([{ score: expect.closeTo(1, 6) }]);
+  await index([['rebuilt', 'old', [8e-46, 7e-46]]]);
+  for (const key of [url, other])
+    expect(await similaritySearch(key, [8, 7], 1)).toMatchObject([{ score: expect.closeTo(1, 6) }]);
+});
