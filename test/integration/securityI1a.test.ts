@@ -2612,8 +2612,16 @@ test('inline cancellation drains and closes an already submitted native open', a
       await wait(30);
       return { closeSync } as unknown as DuckDBInstance;
     });
-    await expect(withCall(() => Promise.all([getPool(), sibling]))).rejects.toThrow('sibling');
-    expect(closeSync).toHaveBeenCalledTimes(1);
+    let opening!: ReturnType<typeof getPool>;
+    await expect(
+      withCall(() => {
+        opening = getPool();
+        return Promise.all([opening, sibling]);
+      })
+    ).rejects.toThrow('sibling');
+    const closedAtReturn = closeSync.mock.calls.length;
+    await opening.catch(() => {});
+    expect(closedAtReturn).toBe(1);
   }));
 
 test.each(['ensure', 'clear'])(
