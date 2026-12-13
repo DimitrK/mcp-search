@@ -2,7 +2,8 @@ import '../fixtures/publicDeployment';
 import { clearEnvironmentCache } from '../../src/config/environment';
 import { BatchedSearchProvider } from '../../src/core/search/searchProvider';
 import { createSearchProviderFromEnvironment } from '../../src/core/search/searchProviderFactory';
-import { onCancel, scope, withCall, type Budget } from '../../src/core/security/budget';
+import { onCancel, scope, withCall, withPage, type Budget } from '../../src/core/security/budget';
+import { settleQueries } from '../../src/core/similarity/retrieval';
 import { ceilings } from '../../src/core/security/limits';
 import { fetchUrl } from '../../src/core/content/httpContentFetcher';
 import { serviceRequest } from '../../src/core/security/fetchGuard';
@@ -69,7 +70,7 @@ async function run(order: string[], scenario: Scenario) {
     timeout = {},
     callMs = 45000,
   } = scenario;
-  const tokens: Record<string, Budget['used']> = {};
+  const tokens = new Map<string, Budget['used'][]>();
   const starts: Record<string, number> = {};
   const slices: Record<string, number> = {};
   const released: string[] = [];
@@ -83,7 +84,8 @@ async function run(order: string[], scenario: Scenario) {
       const { budget, end } = scope();
       starts[query] = performance.now();
       slices[query] = end - performance.now();
-      tokens[query] = budget.used;
+      if (!tokens.has(query)) tokens.set(query, []);
+      tokens.get(query)!.push(budget.used);
       budget.queries(query);
       if (latency[query]) await wait(latency[query]);
       const items = Array.from({ length: query in timeout ? 2 : 1 }, (_, index) => ({
@@ -147,27 +149,29 @@ async function run(order: string[], scenario: Scenario) {
     .then(payload => ({ payload, drained: [...released].sort() }));
   await jest.runAllTimersAsync();
   const { payload, drained } = await result;
-  const entries = Object.fromEntries(
-    (payload.queries ?? []).map((entry: { query: string }) => [entry.query, entry])
-  );
-  const outcomes = [...order].sort().map(query => {
-    const entry = entries[query];
-    return {
-      query,
-      error: entry?.error?.code ?? (entry ? undefined : payload.error?.code),
-      items: entry?.result?.items.map((item: any) => ({
-        title: item.title,
-        outcome: item.retrieval?.outcome ?? item.error?.code,
-        method: item.retrieval?.method,
-        score: item.inPageMatchingReferences?.relevantChunks[0].score,
-        scores: item.inPageMatchingReferences?.relevantChunks.map(
-          (chunk: { score: number }) => chunk.score
-        ),
-        warnings: item.warnings,
-      })),
-      tokens: tokens[query],
-    };
-  });
+  // Match by position before stable sorting. Identical strings can own
+  // different shares and must never overwrite one another in the oracle.
+  const outcomes = order
+    .map((query, index) => {
+      const entry = payload.queries?.[index];
+      if (entry && entry.query !== query) throw new Error('query order changed');
+      return {
+        query,
+        error: entry?.error?.code ?? (entry ? undefined : payload.error?.code),
+        items: entry?.result?.items.map((item: any) => ({
+          title: item.title,
+          outcome: item.retrieval?.outcome ?? item.error?.code,
+          method: item.retrieval?.method,
+          score: item.inPageMatchingReferences?.relevantChunks[0].score,
+          scores: item.inPageMatchingReferences?.relevantChunks.map(
+            (chunk: { score: number }) => chunk.score
+          ),
+          warnings: item.warnings,
+        })),
+        tokens: tokens.get(query)?.shift(),
+      };
+    })
+    .sort((a, b) => a.query.localeCompare(b.query));
   jest.clearAllMocks();
   return {
     outcomes,
@@ -180,6 +184,22 @@ async function run(order: string[], scenario: Scenario) {
 }
 
 const pair = ['a', 'b'];
+test('lexical fallback retains output shares when no time remains for ranking (#65)', async () => {
+  const rank = jest.fn(async () => []);
+  const result = withCall(
+    () =>
+      withPage(async () => {
+        await wait(800);
+        const batch = await settleQueries(pair, rank);
+        return batch.budgets.map(budget => budget.remaining('textBytes'));
+      }),
+    undefined,
+    { pageMs: 1000, textBytes: 501 }
+  );
+  await jest.runAllTimersAsync();
+  expect(await result).toEqual([251, 250]);
+  expect(rank).not.toHaveBeenCalled();
+});
 test.each([
   { concurrency: 1, freeSlots: 1, count: 2 },
   { concurrency: 2, freeSlots: 1, count: 2 },
@@ -262,6 +282,51 @@ test('embedding success cannot displace a provider item at 1837 bytes (#62)', as
 });
 
 const seeds = [56, 59, 60, 61, 62, 543, 6001, 20261213];
+test.each(seeds)(
+  'duplicate web occurrences retain their own method and debits seed %i (#67)',
+  async seed => {
+    const latency = { a: 10 + (seed % 30), b: 80 + (seed % 20) };
+    const settings = { concurrency: 1 + (seed % 2), latency };
+    const order = ['a', 'a', 'b'];
+    const base = await run(order, settings);
+    expect(base.outcomes).toMatchObject([
+      {
+        query: 'a',
+        items: [{ method: 'hybrid', scores: [1] }],
+        tokens: { queries: 2, embeddingInputs: 2 },
+      },
+      {
+        query: 'a',
+        items: [{ outcome: 'not_attempted', method: undefined, scores: undefined }],
+        tokens: { queries: 1, embeddingInputs: 0 },
+      },
+      {
+        query: 'b',
+        items: [{ outcome: 'not_attempted', method: undefined, scores: undefined }],
+        tokens: { queries: 1, embeddingInputs: 0 },
+      },
+    ]);
+    for (const permuted of [
+      ['a', 'b', 'a'],
+      ['b', 'a', 'a'],
+    ]) {
+      const result = await run(permuted, settings);
+      expect(result.outcomes).toEqual(base.outcomes);
+      expect(result.warnings).toEqual(base.warnings);
+    }
+    const raced = await run(order, { ...settings, latency: { a: latency.b, b: latency.a } });
+    expect(raced.outcomes).toEqual(base.outcomes);
+    const duplicates = await run(['a', 'a'], { ...settings, limits: { embeddingInputs: 3 } });
+    expect(duplicates.outcomes).toMatchObject([
+      { items: [{ method: 'hybrid', scores: [1] }], tokens: { embeddingInputs: 2 } },
+      {
+        items: [{ method: 'lexical', scores: [0.5], warnings: ['embedding_unavailable'] }],
+        tokens: { embeddingInputs: 0 },
+      },
+    ]);
+  }
+);
+
 test('permutation invariance across 2048 generated settlements', async () => {
   const failures: Record<string, string[]> = {};
   for (const seed of seeds) {

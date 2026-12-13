@@ -452,7 +452,8 @@ async function settlementTime(size: number, concurrency: number, rate?: QueryRat
       allocate(rate.points, Math.min(available, rate.intervalMs));
     }
   }
-  if (size && available > 0) allocate(size, available);
+  // Even a zero-length semantic slice owns its lexical output allowance.
+  if (size && (available > 0 || !rate)) allocate(size, Math.max(0, available));
   return { durations, initialPoints };
 }
 
