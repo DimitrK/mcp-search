@@ -161,3 +161,32 @@ All five isolated mutations failed their named Jest assertions. Each substitutio
 | 137 | #19 | Replace `blocked.length ? blocked :` with `false ? blocked :`. | `webSearch.test.ts:1039` lost the three affordable sibling matches when one reference was too large. |
 | 132 | #20 | Change only `timeout: childTimeout` to `timeout: 5_000` in the child options. | `runAgent.test.ts:115` received 5,000 ms where it expected 30,000 ms after the child succeeded. |
 | 138 | #21 | Restore only the final paragraph of `i1a-offline.md` from `88caf4a`. | `i1a-offline.test.ts:7` rejected the unqualified +8.59% gate claim. |
+
+## Round 4
+
+At a shared reservation boundary, try higher scores first and break ties by original query position. Within a query, keep the existing offer order for equal scores. Each trial includes earlier successful references and the first complete UTF-8 character of a new reference. Only failed openings move to the next offer. The original groups retain omitted offers so delivery reports truncation.
+
+The handler fixtures use four 300-byte links, 500-byte snippets and 64-character IDs unless noted. Each row gives the actual serialized response size before and after the fix. The four counts in each cell are UTF-8 bytes in query order. Both output representations agreed. All these responses reported truncation.
+
+| Case | Serialized bytes | At `3899628` | Round 4 |
+| --- | ---: | --- | --- |
+| #19, all IDs 64 characters | 7,444 | 0.99 matches 3/3/3/3, snippets 10/10/10/10 | Unchanged |
+| #19, only the first ID extended to 142 characters | 7,444 | 0.99 matches 0/0/0/0, snippets 244/244/244/244 | 0.99 matches 3/3/3/0, snippets 49/48/48/51 |
+| #22, four-byte `best` before three-byte `hit` | 7,444 | 0.999 matches 4/4/4/4, snippets 8/8/8/8 | Unchanged |
+| #22, same offers below the four-reference minimum | 7,352 | 0.999 matches 0/0/0/0, 0.99 matches 2/2/1/1, snippets 0/0/0/0 | 0.999 matches 4/4/4/0, 0.99 matches 3/0/0/0, snippets 22/25/24/28 |
+
+The longer ID costs 156 extra bytes across the two representations. Four full #19 matches would take 7,520 bytes before snippets. For #22 the test also checks the 7,356-byte minimum for one byte of each top match. At 7,352 bytes the extra 0.99 match in query one shares an existing container. A fourth top reference needs a new one.
+
+Two earlier fixtures had assumed the entire tie would be dropped. At 8,000 bytes the four 0.99 matches now coexist with two complete 0.95 matches and 16/16/19/19 snippet bytes. With 600-character IDs, three queries retain 30/29/29 match bytes and the fourth receives 29 snippet bytes.
+
+Each substitution below was applied alone to `src/mcp/results/allocation.ts` and restored before the next run. All five produced assertion failures in `test/unit/handlers/webSearch.test.ts` using `npm test -- --runInBand --runTestsByPath test/unit/handlers/webSearch.test.ts -t '<title filter>'`.
+
+| ID | Finding | Single mutation | Failing assertion |
+| ---: | --- | --- | --- |
+| 139 | #19, #22 | Replace `deferred.push(entry)` with `deferred.push(...active.filter(a => a.opening && a.next.score === entry.next.score))`. | Both `a longer first ID` and `a tied first choice` reproduced the pre-fix losses shown above. |
+| 140 | #19, #22 | Reverse the tiebreak from `a.i - b.i` to `b.i - a.i`. | Both tests lost the first query's top match and kept the fourth instead. |
+| 141 | Score priority | Replace the score comparator and tiebreak with `a.i - b.i` alone. | `a higher score wins even` lost the last query's 0.999 match to the third query's 0.99 match. |
+| 142 | UTF-8 ordering | Replace `value = first` with `value = ''` in the first-code-point trial. | `a higher score wins even` lost the four-byte character before score comparison. |
+| 143 | Omission reporting | Replace `const candidates = groups.slice()` with `const candidates = groups`. | `an omitted tied reference` received `complete` when all four 10-byte snippets fit but one 142-character reference did not. |
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` exited successfully. The restored code passed `npm test -- --runInBand` with 63 suites passed and 1 skipped out of 64, 810 tests passed and 37 skipped out of 847, zero failures and zero snapshots. The offline latency measurement was not run.
