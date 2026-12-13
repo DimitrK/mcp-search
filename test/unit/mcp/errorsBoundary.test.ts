@@ -158,6 +158,7 @@ describe('MCP error boundary', () => {
     const error = { code, message };
     await expect(callRead({ url: 'https://example.com' })).resolves.toEqual({
       isError: true,
+      _meta:expect.objectContaining({capabilities:expect.objectContaining({httpExtraction:true})}),
       structuredContent: { error },
       content: [{ type: 'text', text: JSON.stringify({ error }) }],
     });

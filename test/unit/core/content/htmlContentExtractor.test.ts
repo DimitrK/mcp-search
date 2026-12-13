@@ -1,4 +1,6 @@
-import { describe, test, expect, beforeAll, afterAll } from '@jest/globals';
+import * as addresses from '../../../../src/core/security/publicHttpUrl';
+import {probeBrowser} from '../../../../src/core/security/capabilities';
+import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
 import { createServer } from 'http';
 import { toToolError } from '../../../../src/core/errors';
 import { extractContent } from '../../../../src/core/content/htmlContentExtractor';
@@ -53,6 +55,11 @@ describe('HTMLContentExtractor Integration', () => {
     const address = pageServer.address();
     if (!address || typeof address === 'string') throw new Error('Missing test port');
     emptyPageUrl = `http://127.0.0.1:${address.port}/empty`;
+    if(process.env.MCP_SEARCH_RUN_BROWSER_TESTS==='true') {
+      await probeBrowser();
+      const validate=addresses.assertPublicHttpUrl;
+      jest.spyOn(addresses,'assertPublicHttpUrl').mockImplementation(value=>new URL(value).origin===new URL(emptyPageUrl).origin?value:validate(value));
+    }
   });
   afterAll(async () => {
     await new Promise<void>(resolve => pageServer.close(() => resolve()));

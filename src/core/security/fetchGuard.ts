@@ -108,7 +108,7 @@ async function exchange({
 
 export async function publicRequest(url: URL, headers: Record<string, string>, browser = false) {
   for (let hop = 0; ; hop++) {
-    if (browser) browserRequest();
+    if (browser && hop > 0) browserRequest();
     const response = await exchange({
       url,
       method: 'GET',

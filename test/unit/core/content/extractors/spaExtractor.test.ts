@@ -1,3 +1,5 @@
+import * as addresses from '../../../../../src/core/security/publicHttpUrl';
+import {probeBrowser} from '../../../../../src/core/security/capabilities';
 import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
 import { BrowserFailureError, toToolError } from '../../../../../src/core/errors';
 import { existsSync } from 'fs';
@@ -151,6 +153,7 @@ describe('SpaExtractor', () => {
     response.end('<html><body></body></html>');
   });
   let emptyPageUrl: string;
+  const localPages=new Set<string>();
   // Synthetic HTML tests intentionally render the provided HTML in place.
   beforeAll(async () => {
     SPA_EXTRACTION_OPTIONS.shellTextThreshold = 0;
@@ -159,6 +162,12 @@ describe('SpaExtractor', () => {
     const address = emptyPageServer.address();
     if (!address || typeof address === 'string') throw new Error('Missing test port');
     emptyPageUrl = `http://127.0.0.1:${address.port}/empty`;
+    if(process.env.MCP_SEARCH_RUN_BROWSER_TESTS==='true') {
+      await probeBrowser();
+      const validate=addresses.assertPublicHttpUrl;
+      localPages.add(new URL(emptyPageUrl).origin);
+      jest.spyOn(addresses,'assertPublicHttpUrl').mockImplementation(value=>localPages.has(new URL(value).origin)?value:validate(value));
+    }
   });
   afterAll(async () => {
     SPA_EXTRACTION_OPTIONS.shellTextThreshold = defaultShellThreshold;
@@ -228,6 +237,7 @@ describe('SpaExtractor', () => {
       try {
         const address = server.address();
         if (!address || typeof address === 'string') throw new Error('Missing test port');
+        localPages.add(`http://127.0.0.1:${address.port}`);
         SPA_EXTRACTION_OPTIONS.shellTextThreshold = defaultShellThreshold;
         SPA_EXTRACTION_OPTIONS.navigationSettleMs = defaultNavigationSettleMs;
         const result = await extractWithSpa(shellHtml, {
@@ -623,7 +633,7 @@ describe('SpaExtractor', () => {
     `;
 
       const cause = await extractWithSpa(insufficientContentHtml, {
-        url: 'data:text/html,<main>Tiny</main>',
+        url: emptyPageUrl,
       }).catch((error: unknown) => error);
 
       expect(cause).toHaveProperty(
