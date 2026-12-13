@@ -2097,3 +2097,37 @@ test('transient retry charges only the query prefix of a mixed batch', async () 
     expect(scope().budget.used).toMatchObject({ queries: 2, embeddingInputs: 4 });
   });
 });
+
+test.each([false, true])(
+  'fresh find uses the exact title allowance with metadata %s',
+  async includeMetadata => {
+    const html = '<title>Seven77</title><article>' + 'needle '.repeat(22) + '</article>';
+    const url = (await fixture((_req, res) => res.end(html), true)) + '/';
+    const read = () =>
+      handleReadFromPage({ url, find: { pattern: 'absent' }, includeMetadata }, logger);
+    const { extraction, metadata } = await withCall(() => preparePage(html, url, true, 512));
+    const result = body(await read());
+    expect(result).toMatchObject({ title: 'Seven77', matches: [] });
+    expect(!!result.metadata).toBe(includeMetadata);
+    const total = textBytes(extraction) + textBytes(metadata) + textBytes(result);
+    expect(body(await withCall(read, undefined, { textBytes: total }))).toEqual(result);
+    expect(body(await withCall(read, undefined, { textBytes: total - 1 })).error.code).toBe(
+      'limit_exceeded'
+    );
+  }
+);
+
+test('direct inline raw fallback spends no second page when browser is unavailable', async () => {
+  const stop = jest.spyOn(Worker.prototype, 'terminate');
+  await withCall(
+    () =>
+      withPage(async () => {
+        const result = await extractContent('<main>needle</main>', 'https://example.test/');
+        expect(result).toMatchObject({ textContent: 'needle', extractionMethod: 'raw' });
+        expect(scope().budget.used.pages).toBe(1);
+        expect(stop).not.toHaveBeenCalled();
+      }),
+    undefined,
+    { pages: 1 }
+  );
+});

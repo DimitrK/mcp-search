@@ -142,7 +142,7 @@ async function processPage(job: Job, render: () => Promise<ExtractionResult>) {
   let bytes = textBytes(extraction);
   requireLimit(bytes <= maxText);
   const metadata = extractMetadata(extraction.renderedHtml ?? html, { url, extraction });
-  bytes += textBytes(metadata) + textBytes(metadata.title);
+  bytes += textBytes(metadata) + (job.find ? 0 : textBytes(metadata.title));
   requireLimit(bytes <= maxText);
   const chunks = job.find
     ? []

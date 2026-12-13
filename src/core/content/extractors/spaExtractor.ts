@@ -6,7 +6,7 @@ import {
   scope,
   requireLimit,
 } from '../../security/budget';
-import { withBrowser } from '../../security/capabilities';
+import { capabilityState, withBrowser } from '../../security/capabilities';
 import { ControlError } from '../../errors';
 import { assertPublicHttpUrl } from '../../security/publicHttpUrl';
 import { randomUUID } from 'node:crypto';
@@ -371,6 +371,7 @@ export async function extractWithSpa(
   html: string,
   options: ExtractorOptions
 ): Promise<ExtractionResult> {
+  if (!capabilityState().capabilities.browserExtraction) throw new BrowserFailureError();
   return withPage(async token => {
     const { prepareSpa } = await import('../pageProcessor');
     return prepareSpa(html, options.url, token);
