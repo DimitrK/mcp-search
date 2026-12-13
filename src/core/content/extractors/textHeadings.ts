@@ -1,49 +1,66 @@
-import { load } from 'cheerio';
-import type { AnyNode } from 'domhandler';
-import type { HeadingInfo, SemanticInfo } from './markdownConverter';
+import { randomUUID } from 'node:crypto';
+import { MarkdownConverter, type HeadingInfo } from './markdownConverter';
 
-// Markdown positions include markup, links and separators absent from textContent.
-// Walk the same cleaned document in order, accounting for whitespace collapsed
-// or inserted by the text extractor. A heading title may also appear in prose.
-export function textHeadings(
-  source: string | AnyNode,
-  text: string,
-  { headings, codeBlocks }: SemanticInfo
-): HeadingInfo[] {
-  if (!headings.length) return [];
-  // The Markdown heading scan also picks up example headings inside fenced code.
-  let block = 0;
-  headings = headings.filter(({ position }) => {
-    while (
-      block < codeBlocks.length &&
-      position >= codeBlocks[block].position + codeBlocks[block].length
-    )
-      block++;
-    return block === codeBlocks.length || position < codeBlocks[block].position;
-  });
-  const $ = load(typeof source === 'string' ? source : '', {}, false);
-  const root = typeof source === 'string' ? $.root()[0] : source;
-  const stack = [root];
-  const result: HeadingInfo[] = [];
+// Walk Turndown's own DOM so every text node advances the plain-text offset,
+// including text in headings that an enclosing rule will quote or discard.
+function headingOffsets(document: Document, text: string) {
+  const offsets = new Map<Node, number>();
+  const walker = document.createTreeWalker(document);
   let position = 0;
-  while (stack.length && result.length < headings.length) {
-    const node = stack.pop()!;
-    if (node.type === 'text') {
-      for (const char of node.data) {
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === node.TEXT_NODE) {
+      for (const char of node.nodeValue ?? '') {
         if (/\s/.test(char)) continue;
         while (/\s/.test(text.charAt(position))) position++;
         if (text.startsWith(char, position)) position += char.length;
       }
-    } else if ('children' in node) {
-      const heading = headings[result.length];
-      if (node.type === 'tag' && node.name === 'h' + heading.level) {
-        // Turndown omits empty headings. Don't assign the next title to their offset.
-        if (!$.text([node]).trim()) continue;
-        while (/\s/.test(text.charAt(position))) position++;
-        result.push({ ...heading, position });
-      }
-      for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+    } else if (/^H[1-6]$/.test(node.nodeName) && node.textContent?.trim()) {
+      while (/\s/.test(text.charAt(position))) position++;
+      offsets.set(node, position);
     }
   }
-  return result;
+  return offsets;
+}
+
+export function convertWithTextHeadings(html: string, text: string) {
+  // Carry each heading's source offset through Turndown. Even identical titles
+  // can have different fates inside blockquotes, lists or code blocks.
+  const marker = randomUUID();
+  let offsets: Map<Node, number> | undefined;
+  const converter = new MarkdownConverter(element => {
+    offsets ??= headingOffsets(element.ownerDocument, text);
+    const offset = offsets.get(element);
+    return offset === undefined ? '' : marker + offset + marker;
+  });
+  const marked = converter.convertToMarkdown(html);
+  // Strip the markers before scanning Markdown. Only a heading starting at
+  // these exact hashes can claim the corresponding plain-text offset.
+  const textOffsetByMarkdownOffset = new Map<number, number>();
+  let removed = 0;
+  const markdownContent = marked.replace(
+    new RegExp(`(#{1,6} )${marker}(\\d+)${marker}`, 'g'),
+    (match, prefix, offset, index) => {
+      textOffsetByMarkdownOffset.set(index - removed, Number(offset));
+      removed += match.length - prefix.length;
+      return prefix;
+    }
+  );
+
+  const semanticInfo = converter.extractSemanticInfo(markdownContent);
+  const textHeadings: HeadingInfo[] = [];
+  const { headings, codeBlocks } = semanticInfo;
+  let block = 0;
+  for (const heading of headings) {
+    const position = textOffsetByMarkdownOffset.get(heading.position);
+    if (position === undefined) continue;
+    while (
+      block < codeBlocks.length &&
+      heading.position >= codeBlocks[block].position + codeBlocks[block].length
+    )
+      block++;
+    if (block === codeBlocks.length || heading.position < codeBlocks[block].position) {
+      textHeadings.push({ ...heading, position });
+    }
+  }
+  return { markdownContent, semanticInfo, textHeadings };
 }

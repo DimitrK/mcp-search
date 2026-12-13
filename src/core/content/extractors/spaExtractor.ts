@@ -1,4 +1,4 @@
-import { textHeadings } from './textHeadings';
+import { convertWithTextHeadings } from './textHeadings';
 import * as cheerio from 'cheerio';
 import { BrowserFailureError } from '../../errors';
 import type { ExtractionResult, ExtractorOptions } from '../types/extraction';
@@ -12,7 +12,6 @@ import {
   CONTENT_SELECTORS,
 } from './selectors';
 import { cleanRenderedCssFromText } from './textCleaner';
-import { MarkdownConverter } from './markdownConverter';
 import { browserContextOptions, installBrowserInitScript } from './browserContext';
 
 const TIMEOUTS = {
@@ -483,18 +482,13 @@ export async function extractWithSpa(
 
         const cleanedTextContent = cleanRenderedCssFromText(extractedData.textContent);
         const finalTextContent = cleanedTextContent.trim() || extractedData.textContent;
-        const markdownConverter = new MarkdownConverter();
-        const markdownContent = markdownConverter.convertToMarkdown(
-          extractedData.cleanedHtml || `<div>${finalTextContent}</div>`
-        );
-        const semanticInfo = markdownConverter.extractSemanticInfo(markdownContent);
-
         return {
           ...extractedData,
           textContent: finalTextContent,
-          markdownContent,
-          semanticInfo,
-          textHeadings: textHeadings(extractedData.cleanedHtml, finalTextContent, semanticInfo),
+          ...convertWithTextHeadings(
+            extractedData.cleanedHtml || `<div>${finalTextContent}</div>`,
+            finalTextContent
+          ),
           extractionMethod: 'browser' as const,
           browserSettled,
           note: 'Content extracted using browser rendering for JavaScript-heavy page',

@@ -209,6 +209,38 @@ test('uses the section at the match start immediately before, on and after a hea
   ]);
 });
 
+test('a blockquote heading leaves matches in the current section until the next real heading', async () => {
+  const html = `<main><h1>Guide</h1><h2>First</h2>
+    <blockquote><h2>Quoted</h2><p>hit</p></blockquote>
+    <p>hit</p><h2>Next</h2><p>hit</p></main>`;
+  const extraction = await extractWithCheerio(html, { url });
+  jest.mocked(extractContent).mockResolvedValue(extraction);
+  expect((await find('hit')).matches).toMatchObject([
+    { sectionPath: ['Guide', 'First'] },
+    { sectionPath: ['Guide', 'First'] },
+    { sectionPath: ['Guide', 'Next'] },
+  ]);
+  expect(extraction.textHeadings).toEqual([
+    { level: 1, text: 'Guide', position: 0 },
+    { level: 2, text: 'First', position: 6 },
+    { level: 2, text: 'Next', position: extraction.textContent.indexOf('Next') },
+  ]);
+  expect(extraction.markdownContent).toContain('> ## Quoted');
+});
+
+test('a heading rendered as plain text in pre does not claim a later heading with the same title', async () => {
+  const html = `<main><pre><h2>Results</h2></pre> <p>hit</p> <h2>Results</h2> <p>hit</p></main>`;
+  const extraction = await extractWithCheerio(html, { url });
+  jest.mocked(extractContent).mockResolvedValue(extraction);
+  expect(extraction.textHeadings).toEqual([
+    { level: 2, text: 'Results', position: 'Results hit '.length },
+  ]);
+  expect((await find('hit')).matches).toMatchObject([
+    { sectionPath: [] },
+    { sectionPath: ['Results'] },
+  ]);
+});
+
 test('a second h2 closes the first and its children even without an h1', async () => {
   const html = `<main><h2>First</h2><h3>Child</h3><p>hit</p>
     <h2>Second</h2><p>hit</p></main>`;
