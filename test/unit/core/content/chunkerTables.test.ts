@@ -39,7 +39,7 @@ describe('SemanticChunker table detection', () => {
       'The pattern /yes|no/ accepts either answer.',
     ];
 
-    expect(chunkText([table, ...prose].join('\n'))).toEqual([[table, ...prose].join('\n\n')]);
+    expect(chunkText([table, ...prose].join('\n'))).toEqual([`${table}\n\n${prose.join('\n')}`]);
   });
 
   it('keeps adjacent pipe-containing prose in its own blocks above and below a table', () => {
@@ -47,12 +47,23 @@ describe('SemanticChunker table detection', () => {
     const after = ['Use --flag | tee to save output.', 'The output goes to a log.'];
     const document = extractionResult([...before, table, ...after].join('\n'));
 
-    expect(semanticChunker['parseIntoBlocks'](document)).toMatchObject([
-      { type: 'paragraph', text: before[0] },
-      { type: 'paragraph', text: before[1] },
-      { type: 'table', text: table },
-      { type: 'paragraph', text: after[0] },
-      { type: 'paragraph', text: after[1] },
+    const blocks = semanticChunker['parseIntoBlocks'](document);
+    expect(blocks).toMatchObject([
+      { type: 'paragraph', text: before.join('\n'), position: 0 },
+      { type: 'table', text: table, position: document.markdownContent.indexOf(table) },
+      {
+        type: 'paragraph',
+        text: after.join('\n'),
+        position: document.markdownContent.indexOf(after[0]),
+      },
+    ]);
+    for (const { position, text } of blocks) {
+      expect(document.markdownContent.slice(position, position + text.length)).toBe(text);
+    }
+    expect(chunkText(document.markdownContent, 24)).toEqual([
+      before.join('\n'),
+      table,
+      after.join('\n'),
     ]);
   });
 
