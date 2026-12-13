@@ -5,7 +5,6 @@ import { loadPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
 import { createSearchProviderFromEnvironment } from '../../../src/core/search/searchProviderFactory';
 import type { Item, SearchPayload } from '../../../src/mcp/results/contract';
-
 import type { SearchProvider, SearchProviderName } from '../../../src/core/search/searchProvider';
 
 jest.mock('../../../src/core/search/searchProviderFactory');
@@ -27,18 +26,7 @@ const MockedCreateSearchProvider = createSearchProviderFromEnvironment as jest.M
 >;
 const mockLoadPage = loadPage as jest.MockedFunction<typeof loadPage>;
 
-function page(data: {
-  queries: {
-    query?: string;
-    results: { id: string; text: string; score?: number; sectionPath?: string[] }[];
-  }[];
-  lastCrawled: string;
-  url?: string;
-  title?: string;
-  metadata?: unknown;
-  note?: string;
-}) {
-  const url = data.url ?? 'https://example.com';
+function page(url: string, query: string, refs: Entry['refs']) {
   return {
     input: { url, maxResults: 30, forceRefresh: false, includeMetadata: false },
     hash: 'fixture',
@@ -49,14 +37,11 @@ function page(data: {
       lexicalCoverage: 'not_run',
     } as const,
     payload: {
-      ...data,
+      lastCrawled: '2026',
       url,
       sourceId: 's1',
-      title: data.title ?? null,
-      queries: data.queries.map(q => ({
-        query: q.query ?? '',
-        results: q.results.map(c => ({ ...c, sourceId: 's1' })),
-      })),
+      title: null,
+      queries: [{ query, results: refs.map(c => ({ ...c, sourceId: 's1' })) }],
     },
   };
 }
@@ -100,7 +85,7 @@ async function searchFixture(
   MockedCreateSearchProvider.mockReturnValue({ name: provider, displayName: provider, search });
   mockLoadPage.mockImplementation(async ({ url, query }) => {
     const entry = groups[qs.indexOf(String(query))].find(x => x.raw.link === url)!;
-    return page({ queries: [{ results: entry.refs }], lastCrawled: '2026' });
+    return page(url, String(query), entry.refs);
   });
   const query = qs.length === 1 ? qs[0] : qs;
   return withCall(
@@ -302,6 +287,7 @@ test('#27 rank labels by the highest scoring surviving reference', async () => {
   const control = await reversed([[a, x], [z]], limits, { display: true });
   expect([control.labels, control.bytes]).toEqual(['a', 3628]);
   expect([got.labels, got.bytes, got.ids]).toEqual(['a', 3628, 'abc']);
+  expect([reordered.labels, reordered.bytes]).toEqual(['a', 3628]);
   expect(reordered.wire).toBe(got.wire);
 });
 

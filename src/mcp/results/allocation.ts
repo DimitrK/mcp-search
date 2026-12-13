@@ -104,24 +104,21 @@ function reserve(groups: Offer[][], allowed: Set<string>, fitsPreference: () => 
   return lengths;
 }
 
-export function allocate(
-  plan: Plan,
+export function allocate(plan: Plan, groups: Offer[][]) {
+  return allocateOffers(groups, plan.sources, () => fits(plan));
+}
+
+export function allocateOffers(
   groups: Offer[][],
-  {
-    sources = plan.sources,
-    fitsPreference = () => fits(plan),
-  }: {
-    sources?: Plan['sources'];
-    fitsPreference?: () => boolean;
-  } = {}
+  sources: Plan['sources'],
+  accepts: (preference: boolean) => boolean
 ) {
-  // Search projects a source into the plan only while it has selected evidence.
   const allowed = new Set(sources.filter(eligible).map(s => s.sourceId));
   // A single search query has no competing floor. Grow in rank order directly.
   const lengths =
     groups.length === 1 && groups[0][0]?.searchField
       ? new Map<Offer, number>()
-      : reserve(groups, allowed, fitsPreference);
+      : reserve(groups, allowed, () => accepts(true));
   const allowance = effectiveLimits().sourceTokens * 4;
   const grow = (offer: Offer) => {
     checkDeadline();
@@ -133,7 +130,7 @@ export function allocate(
       const value = prefix(text, n);
       if (Buffer.byteLength(value.slice(start)) > allowance) return false;
       set(value);
-      return fits(plan);
+      return accepts(false);
     });
     const value = prefix(text, end);
     set(value);
