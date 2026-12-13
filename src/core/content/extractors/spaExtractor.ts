@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { convertWithTextHeadings } from './textHeadings';
 import * as cheerio from 'cheerio';
 import { BrowserFailureError } from '../../errors';
@@ -112,7 +113,8 @@ interface SpaPage {
 
 interface RenderedPageData {
   title?: string;
-  textContent: string;
+  markedText: string;
+  marker: string;
   excerpt?: string;
   sectionPaths: string[];
   lang?: string;
@@ -187,6 +189,7 @@ async function navigate(
 async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
   // Keep the rendered metadata before the text extractor removes head and scripts.
   const renderedHtml = await page.content();
+  const marker = randomUUID();
   const extractedData = await page.evaluate(
     (selectors: {
       allNonTextual: string;
@@ -195,6 +198,7 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
       content: string;
       headings: string;
       bodyTextThreshold: number;
+      marker: string;
     }) => {
       const title = document.title || undefined;
       const lang =
@@ -231,17 +235,36 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
         }
       }
 
-      const normalize = (text: string) => text.replace(/\s+/g, ' ').trim();
-      let textContent = normalize(contentElement.textContent || '');
+      // Read heading boundaries together with the text, including Chromium's
+      // transformations and omissions when the visible body wins.
+      const headings = document.querySelectorAll('h1,h2,h3,h4,h5,h6');
+      const markers = Array.from(headings, (heading, index): HTMLSpanElement => {
+        const span = document.createElement('span');
+        span.style.textTransform = 'none';
+        span.textContent = `~${selectors.marker}~${index}~`;
+        heading.prepend(span);
+        return span;
+      });
+      const pattern = new RegExp(`~${selectors.marker}~\\d+~`, 'g');
+      const normalize = (text: string): string =>
+        text.replace(pattern, '').replace(/\s+/g, ' ').trim();
+      let markedText = contentElement.textContent || '';
+      let textContent = normalize(markedText);
       // Some sites place the useful text outside the first matching content
       // selector. Use visible body text and its HTML when it is more complete.
       if (textContent.length < selectors.bodyTextThreshold) {
-        const bodyText = normalize(document.body.innerText || '');
+        const markedBody = document.body.innerText;
+        const bodyText = normalize(markedBody);
         if (bodyText.length > textContent.length) {
           contentElement = document.body;
           textContent = bodyText;
+          markedText = markedBody;
         }
       }
+      markers.forEach((span, index) => {
+        span.remove();
+        headings[index].setAttribute('data-' + selectors.marker, String(index));
+      });
 
       const sectionPaths: string[] = [];
       contentElement.querySelectorAll(selectors.headings).forEach(heading => {
@@ -257,7 +280,7 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
 
       return {
         title,
-        textContent,
+        markedText,
         excerpt:
           textContent.length > 300
             ? textContent.substring(0, 300).trim() + '...'
@@ -275,9 +298,31 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
       content: CONTENT_SELECTORS,
       headings: HEADING_SELECTORS,
       bodyTextThreshold: SPA_EXTRACTION_OPTIONS.bodyTextThreshold,
+      marker,
     }
   );
-  return { ...extractedData, renderedHtml };
+  return { ...extractedData, renderedHtml, marker };
+}
+
+function stripHeadingMarkers(
+  text: string,
+  marker: string
+): { textContent: string; headingOffset: (heading: Element) => number | undefined } {
+  const offsets = new Map<string, number>();
+  const parts = text.split(new RegExp(`~${marker}~(\\d+)~`));
+  let textContent = parts[0];
+  // Whitespace on either side of a marker becomes a single word boundary.
+  for (let i = 1; i < parts.length; i += 2) {
+    const tail = parts[i + 1];
+    if (textContent && !textContent.endsWith(' ') && tail.startsWith(' ')) textContent += ' ';
+    offsets.set(parts[i], textContent.length);
+    textContent += tail.trimStart();
+  }
+  return {
+    textContent: textContent.trimEnd(),
+    headingOffset: (heading): number | undefined =>
+      offsets.get(heading.getAttribute('data-' + marker) ?? ''),
+  };
 }
 
 export async function extractWithSpa(
@@ -480,15 +525,17 @@ export async function extractWithSpa(
           'SPA content extraction completed successfully'
         );
 
-        const cleanedTextContent = cleanRenderedCssFromText(extractedData.textContent);
-        const finalTextContent = cleanedTextContent.trim() || extractedData.textContent;
+        const { markedText, marker, cleanedHtml, ...data } = extractedData;
+        const normalized = markedText.replace(/\s+/g, ' ').trim();
+        const cleaned = stripHeadingMarkers(cleanRenderedCssFromText(normalized), marker);
+        const { textContent, headingOffset } = cleaned.textContent
+          ? cleaned
+          : stripHeadingMarkers(normalized, marker);
         return {
-          ...extractedData,
-          textContent: finalTextContent,
-          ...convertWithTextHeadings(
-            extractedData.cleanedHtml || `<div>${finalTextContent}</div>`,
-            finalTextContent
-          ),
+          ...data,
+          textContent,
+          cleanedHtml: cleanedHtml.replace(new RegExp(` data-${marker}="\\d+"`, 'g'), ''),
+          ...convertWithTextHeadings(cleanedHtml || `<div>${textContent}</div>`, headingOffset),
           extractionMethod: 'browser' as const,
           browserSettled,
           note: 'Content extracted using browser rendering for JavaScript-heavy page',

@@ -9,6 +9,9 @@ import {
   SPA_EXTRACTION_OPTIONS,
 } from '../../../../../src/core/content/extractors/spaExtractor';
 import { extractContent } from '../../../../../src/core/content/htmlContentExtractor';
+import { findOnPage } from '../../../../../src/core/content/findOnPage';
+import { extractMetadata } from '../../../../../src/core/content/metadata';
+import { rememberPageText } from '../../../../../src/core/content/pageTextCache';
 
 type PlaywrightModule = Pick<typeof import('playwright'), 'chromium'>;
 
@@ -209,6 +212,39 @@ describe('SpaExtractor', () => {
         SPA_EXTRACTION_OPTIONS.navigationSettleMs = 0;
         await new Promise<void>(resolve => server.close(() => resolve()));
       }
+    },
+    30000
+  );
+
+  browserTest(
+    'keeps find matches under the CSS-transformed heading until the next visible heading',
+    async () => {
+      const url = 'https://example.com/transformed';
+      const html = `<main><h1>Guide</h1></main>
+        <h2 style="text-transform: uppercase">Straße</h2>
+        <p>needle</p><h2>Next</h2><p>needle ${'More article text. '.repeat(40)}</p>`;
+      const extraction = await extractWithSpa(html, { url });
+      expect(extraction.textContent).toContain('Guide STRASSE needle Next needle');
+      const page = rememberPageText(url, extraction, extractMetadata(html, { url, extraction }));
+      const { matches } = findOnPage(page, {
+        pattern: 'needle',
+        caseSensitive: true,
+        wholeWord: true,
+        contextChars: 20,
+        maxResults: 2,
+      });
+      expect(matches).toMatchObject([
+        { text: 'needle', sectionPath: ['Guide', 'Straße'] },
+        { text: 'needle', sectionPath: ['Guide', 'Next'] },
+      ]);
+      for (const { offset, text } of matches) {
+        expect(extraction.textContent.slice(offset, offset + text.length)).toBe(text);
+      }
+      expect(extraction.textHeadings).toEqual([
+        { level: 1, text: 'Guide', position: 0 },
+        { level: 2, text: 'Straße', position: extraction.textContent.indexOf('STRASSE') },
+        { level: 2, text: 'Next', position: extraction.textContent.indexOf('Next') },
+      ]);
     },
     30000
   );

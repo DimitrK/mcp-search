@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { MarkdownConverter, type HeadingInfo } from './markdownConverter';
+import { MarkdownConverter, type HeadingInfo, type SemanticInfo } from './markdownConverter';
 
 // Walk Turndown's own DOM so every text node advances the plain-text offset,
 // including text in headings that an enclosing rule will quote or discard.
-function headingOffsets(document: Document, text: string) {
+function headingOffsets(document: Document, text: string): Map<Node, number> {
   const offsets = new Map<Node, number>();
   const walker = document.createTreeWalker(document);
   let position = 0;
@@ -22,14 +22,21 @@ function headingOffsets(document: Document, text: string) {
   return offsets;
 }
 
-export function convertWithTextHeadings(html: string, text: string) {
+export function convertWithTextHeadings(
+  html: string,
+  source: string | ((heading: Element) => number | undefined)
+): { markdownContent: string; semanticInfo: SemanticInfo; textHeadings: HeadingInfo[] } {
   // Carry each heading's source offset through Turndown. Even identical titles
   // can have different fates inside blockquotes, lists or code blocks.
   const marker = randomUUID();
   let offsets: Map<Node, number> | undefined;
-  const converter = new MarkdownConverter(element => {
-    offsets ??= headingOffsets(element.ownerDocument, text);
-    const offset = offsets.get(element);
+  const getOffset = (element: Element): number | undefined => {
+    if (typeof source === 'function') return source(element);
+    offsets ??= headingOffsets(element.ownerDocument, source);
+    return offsets.get(element);
+  };
+  const converter = new MarkdownConverter((element): string => {
+    const offset = getOffset(element);
     return offset === undefined ? '' : marker + offset + marker;
   });
   const marked = converter.convertToMarkdown(html);
@@ -48,19 +55,9 @@ export function convertWithTextHeadings(html: string, text: string) {
 
   const semanticInfo = converter.extractSemanticInfo(markdownContent);
   const textHeadings: HeadingInfo[] = [];
-  const { headings, codeBlocks } = semanticInfo;
-  let block = 0;
-  for (const heading of headings) {
+  for (const heading of semanticInfo.headings) {
     const position = textOffsetByMarkdownOffset.get(heading.position);
-    if (position === undefined) continue;
-    while (
-      block < codeBlocks.length &&
-      heading.position >= codeBlocks[block].position + codeBlocks[block].length
-    )
-      block++;
-    if (block === codeBlocks.length || heading.position < codeBlocks[block].position) {
-      textHeadings.push({ ...heading, position });
-    }
+    if (position !== undefined) textHeadings.push({ ...heading, position });
   }
   return { markdownContent, semanticInfo, textHeadings };
 }

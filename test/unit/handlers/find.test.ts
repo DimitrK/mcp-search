@@ -261,3 +261,24 @@ test('heading-like code does not change the path of a later real section', async
   jest.mocked(extractContent).mockResolvedValue(await extract(html, url));
   expect((await find('Inspect')).matches).toMatchObject([{ sectionPath: ['Manual', 'Results'] }]);
 });
+
+test('two fenced code blocks leave the real heading between them in the find path', async () => {
+  const html = `<main><h1>Manual</h1>
+    <pre><code>## First example
+print("\`\`\`")</code></pre>
+    <p>needle before</p>
+    <h2>Results</h2><p>needle inside</p>
+    <pre><code>## Second example</code></pre>
+    <p>needle after</p></main>`;
+  const extraction = await extractWithCheerio(html, { url });
+  jest.mocked(extractContent).mockResolvedValue(extraction);
+  expect((await find('needle')).matches).toMatchObject([
+    { sectionPath: ['Manual'] },
+    { sectionPath: ['Manual', 'Results'] },
+    { sectionPath: ['Manual', 'Results'] },
+  ]);
+  expect(extraction.textHeadings).toEqual([
+    { level: 1, text: 'Manual', position: 0 },
+    { level: 2, text: 'Results', position: extraction.textContent.indexOf('Results') },
+  ]);
+});
