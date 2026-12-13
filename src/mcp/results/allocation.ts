@@ -30,7 +30,7 @@ function maximum(low: number, high: number, accepts: (n: number) => boolean) {
 export function reserve(plan: Plan, groups: Offer[][]) {
   const allowed = new Set(plan.sources.filter(eligible).map(s => s.sourceId));
   const lengths = new Map<Offer, number>();
-  let candidates = groups;
+  const candidates = groups.slice();
   const preference = 100 * 4;
   const caps = groups.map(() => preference);
   const trial = (bytes: number) => {
@@ -58,28 +58,45 @@ export function reserve(plan: Plan, groups: Offer[][]) {
     }
     return fits(plan);
   };
-  if (trial(preference)) return lengths;
-  // If reference containers alone crowd out a query, reserve provider text
-  // instead. All matches still compete by score for the remaining space.
-  if (!trial(4) && groups.some(group => group.some(o => o.searchField === 'chunk'))) {
-    candidates = groups.map(group => {
-      const provider = group.filter(o => o.searchField === 'provider' && o.text);
-      return provider.length ? provider : group;
-    });
-  }
   let shared = maximum(0, preference, trial);
   while (shared < preference) {
+    // Compare the first failed trial with the last affordable one. A
+    // partial UTF-8 character may not have opened its container yet.
+    trial(shared + 1);
+    const attempted = new Set(lengths.keys());
     trial(shared);
-    // At least one query cannot take the next byte. Freeze only those
-    // queries and repeat the joint search for the rest. A partial UTF-8
-    // character costs nothing until the whole code point fits.
     const active = candidates.flatMap((group, i) => {
       if (caps[i] !== preference) return [];
       caps[i] = shared;
       const next = group.find(o => (lengths.get(o) ?? 0) < o.text.length);
-      return next ? [{ i, score: next.score }] : [];
+      return next ? [{ i, next }] : [];
     });
-    for (const { i } of active.sort((a, b) => b.score - a.score)) {
+    // A new reference has a fixed cost. Keep every accepted prefix and
+    // try the next ranked alternative only where the new chunk cannot fit.
+    // Deferred chunks still compete during score growth.
+    const references = active.filter(
+      ({ next }) => next.searchField === 'chunk' && attempted.has(next) && !lengths.has(next)
+    );
+    for (const { i } of references) caps[i] = preference;
+    if (references.length && !trial(shared + 1)) {
+      for (const { i } of references) caps[i] = shared;
+      const blocked = references.filter(({ i }) => {
+        caps[i] = preference;
+        const affordable = trial(shared + 1);
+        caps[i] = shared;
+        return !affordable;
+      });
+      // If only the combination is too expensive, give equal-ranked
+      // queries the same fallback instead of favoring request order.
+      const lowest = Math.min(...references.map(a => a.next.score));
+      const defer = blocked.length ? blocked : references.filter(a => a.next.score === lowest);
+      for (const { i, next } of defer) candidates[i] = candidates[i].filter(o => o !== next);
+      for (const { i } of active) caps[i] = preference;
+      shared = maximum(0, preference, trial);
+      continue;
+    }
+    // Freeze saturated queries and continue reserving for the others.
+    for (const { i } of active.sort((a, b) => b.next.score - a.next.score)) {
       caps[i] = preference;
       if (!trial(shared + 1)) caps[i] = shared;
     }

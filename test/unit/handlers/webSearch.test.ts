@@ -1011,6 +1011,47 @@ describe('search projection and admission', () => {
     expect(Buffer.byteLength(JSON.stringify(result))).toBe(2764);
   });
 
+  test.each([8000, 7444])(
+    'a second chunk cannot displace four affordable best matches at %i bytes',
+    async limit => {
+      const query = fourLinks([300, 300, 300, 300], () => 's'.repeat(500));
+      const best = { id: 'a'.repeat(64), text: 'hit', score: 0.99 };
+      const next = { id: 'b'.repeat(64), text: 'more', score: 0.95 };
+      mockLoadPage.mockResolvedValue(
+        page({ queries: [{ results: [best, next] }], lastCrawled: '2026-01-01T00:00:00.000Z' })
+      );
+      const run = () => handleWebSearch({ query, minimal: true }, log);
+      const result =
+        limit === 8000 ? await run() : await withCall(run, undefined, { resultTokens: limit / 4 });
+      const body = JSON.parse(result.content[0].text);
+      expect(body).toEqual(result.structuredContent);
+      const sizes = [];
+      for (const q of body.payload.queries) {
+        const first = q.result.items[0];
+        sizes.push(Buffer.byteLength(first.snippet));
+        expect(first.inPageMatchingReferences?.relevantChunks[0]).toMatchObject(best);
+      }
+      expect(sizes).toEqual(limit === 8000 ? [80, 80, 79, 79] : [10, 10, 10, 10]);
+      expect(Buffer.byteLength(JSON.stringify(result))).toBe(limit);
+    }
+  );
+
+  test('only an unaffordable reference falls back to the next ranked chunk', async () => {
+    const query = fourLinks([300, 300, 300, 300], () => 's'.repeat(500));
+    const best = { id: 'a'.repeat(64), text: 'hit', score: 0.99 };
+    const next = { id: 'b'.repeat(64), text: 'alt', score: 0.95 };
+    const lastCrawled = '2026-01-01T00:00:00.000Z';
+    mockLoadPage
+      .mockResolvedValueOnce(
+        page({ queries: [{ results: [{ ...best, id: 'x'.repeat(4000) }, next] }], lastCrawled })
+      )
+      .mockResolvedValue(page({ queries: [{ results: [best] }], lastCrawled }));
+    const result = await handleWebSearch({ query, minimal: true }, log);
+    const matches = [];
+    for (const q of JSON.parse(result.content[0].text).payload.queries)
+      matches.push(q.result.items[0].inPageMatchingReferences?.relevantChunks[0]);
+    expect(matches).toMatchObject([next, best, best, best]);
+  });
   test('two links and both 176-byte snippets fit a 100-token pool', async () => {
     const query = ['1', '2'];
     equalQueries(query);
