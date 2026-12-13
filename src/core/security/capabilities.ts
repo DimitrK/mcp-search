@@ -2,7 +2,7 @@ import type { Browser } from 'playwright';
 import { getEnvironment, type Environment } from '../../config/environment';
 import { BrowserFailureError, ControlError } from '../errors';
 import { flows, pinned } from './policy';
-import { checkDeadline, scope } from './budget';
+import { checkDeadline, scope, onCancel } from './budget';
 
 type BrowserStatus = 'sandbox_unverified' | 'browser_missing' | 'verified' | 'probe_pending';
 const status = new WeakMap<Environment, BrowserStatus>();
@@ -30,6 +30,7 @@ export function capabilityState() {
 
 async function launch(timeout = 10000): Promise<Browser> {
   const { chromium } = await import('playwright');
+  checkDeadline();
   return chromium.launch({
     // Full Chromium supports chrome://sandbox, unlike the default headless shell.
     channel: 'chromium',
@@ -118,13 +119,12 @@ export async function retryBrowserProbe() {
 export async function withBrowser<T>(work: (browser: Browser) => Promise<T>) {
   if (!capabilityState().capabilities.browserExtraction)
     throw new ControlError('capability_unavailable');
-  const { signal } = scope();
   checkDeadline();
 
   let closing: Promise<void> | undefined;
   const close = () => (closing ??= launching.then(browser => browser.close()).catch(() => {}));
-  signal.addEventListener('abort', close, { once: true });
   const launching = launch(Math.max(1, Math.min(10000, scope().end - performance.now())));
+  const detach = onCancel(close);
   try {
     const env = getEnvironment();
     let browser: Browser;
@@ -145,7 +145,7 @@ export async function withBrowser<T>(work: (browser: Browser) => Promise<T>) {
     }
     return await work(browser);
   } finally {
-    signal.removeEventListener('abort', close);
     await close();
+    detach();
   }
 }

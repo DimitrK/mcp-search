@@ -115,18 +115,17 @@ export function track<T>(operation: Promise<T>) {
   operation.then(remove, remove);
   return operation;
 }
-async function drain(pending: Promise<unknown>[]) {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    await Promise.race([
-      Promise.allSettled(pending),
-      new Promise<void>(resolve => {
-        timer = setTimeout(resolve, 500);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
+// Register the actual release operation in its owning scope, even when
+// cancellation is delivered from another async context.
+export function onCancel(release: () => Promise<unknown>) {
+  const signal = currentSignal();
+  if (!signal) return () => {};
+  const cancel = AsyncLocalStorage.bind(() => {
+    track(release());
+  });
+  signal.addEventListener('abort', cancel, { once: true });
+  if (signal.aborted) cancel();
+  return () => signal.removeEventListener('abort', cancel);
 }
 export function checkDeadline() {
   const current = scopes.getStore();
@@ -141,7 +140,19 @@ export function delay(ms: number) {
   return sleep(ms, undefined, { signal: scopes.getStore()?.signal });
 }
 const completed = new TimeoutError('timeout', 0);
-async function timed<T>(
+function timed<T>(
+  budget: Budget,
+  ms: number,
+  work: () => Promise<T>,
+  parent?: AbortSignal,
+  page?: Scope['page'],
+  extra?: AbortSignal
+): Promise<T> {
+  const task = runTimed(budget, ms, work, parent, page, extra);
+  return scopes.getStore() ? track(task) : task;
+}
+
+async function runTimed<T>(
   budget: Budget,
   ms: number,
   work: () => Promise<T>,
@@ -166,11 +177,10 @@ async function timed<T>(
   if (parent?.aborted || extra?.aborted) controller.abort(new TimeoutError('timeout', ms));
   const { signal } = controller;
   const current: Scope = { budget, end, signal, page };
-  let operation: Promise<T> | undefined;
   try {
     return await scopes.run(current, async () => {
       checkDeadline();
-      operation = work();
+      const operation = work();
       const result = await Promise.race([operation, expired]);
       checkDeadline();
       return result;
@@ -179,13 +189,10 @@ async function timed<T>(
     clearTimeout(timer);
     extra?.removeEventListener('abort', cancel);
     parent?.removeEventListener('abort', cancel);
-    const cancelled = signal.aborted;
     controller.abort(completed);
-    if (cancelled || current.pending?.size) {
-      const pending = Array.from(current.pending ?? []);
-      if (cancelled && operation) pending.push(operation);
-      await drain(pending);
-    }
+    // Detached application callbacks may never settle. Wait for their resources
+    // and nested scopes, including releases registered during cancellation.
+    while (current.pending?.size) await Promise.allSettled([...current.pending]);
   }
 }
 export async function withCall<T>(

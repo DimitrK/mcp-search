@@ -87,37 +87,39 @@ async function exchange({
   body,
 }: ServiceRequest & { url: URL; lookup: LookupFunction }) {
   const { signal, budget } = scope();
-  return budget.slot(async () => {
-    const client = new Client(url.origin, {
-      connect: { lookup, signal },
-      pipelining: 0,
-      maxHeaderSize: 16384,
-    });
-    try {
-      const response = await client.request({
-        path: url.pathname + url.search,
-        method,
-        headers,
-        body,
-        signal,
+  return track(
+    budget.slot(async () => {
+      const client = new Client(url.origin, {
+        connect: { lookup, signal },
+        pipelining: 0,
+        maxHeaderSize: 16384,
       });
-      const { statusCode, headers: received } = response;
-      const location = received.location;
-      if ((redirects.has(statusCode) && location) || statusCode === 304) {
-        response.body.on('error', () => {}).destroy();
-        return {
-          statusCode,
-          headers: received,
-          bytes: Buffer.alloc(0),
-          location: Array.isArray(location) ? location[0] : location,
-        };
+      try {
+        const response = await client.request({
+          path: url.pathname + url.search,
+          method,
+          headers,
+          body,
+          signal,
+        });
+        const { statusCode, headers: received } = response;
+        const location = received.location;
+        if ((redirects.has(statusCode) && location) || statusCode === 304) {
+          response.body.on('error', () => {}).destroy();
+          return {
+            statusCode,
+            headers: received,
+            bytes: Buffer.alloc(0),
+            location: Array.isArray(location) ? location[0] : location,
+          };
+        }
+        const bytes = await readBody(response.body, String(received['content-encoding'] ?? ''));
+        return { statusCode, headers: received, bytes };
+      } finally {
+        await client.destroy();
       }
-      const bytes = await readBody(response.body, String(received['content-encoding'] ?? ''));
-      return { statusCode, headers: received, bytes };
-    } finally {
-      await client.destroy();
-    }
-  });
+    })
+  );
 }
 
 export async function publicRequest(

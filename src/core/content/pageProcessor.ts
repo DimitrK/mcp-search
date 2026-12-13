@@ -6,7 +6,14 @@ import { extractContent } from './htmlContentExtractor';
 import { renderSpa, convertRendered, getVisibleHtmlTextLength } from './extractors/spaExtractor';
 import { extractMetadata } from './metadata';
 import { semanticChunker } from './chunker';
-import { type PageToken, checkDeadline, requireLimit, scope, track } from '../security/budget';
+import {
+  type PageToken,
+  checkDeadline,
+  onCancel,
+  requireLimit,
+  scope,
+  track,
+} from '../security/budget';
 import { ControlError, BrowserFailureError } from '../errors';
 import { ExtractionError } from '../../mcp/errors';
 import type { ExtractionResult } from './types/extraction';
@@ -71,7 +78,7 @@ async function isolated(
   );
   let stopped: Promise<number> | undefined;
   const stop = () => (stopped ??= worker.terminate());
-  signal.addEventListener('abort', stop, { once: true });
+  const detach = onCancel(stop);
   try {
     return await new Promise<Processed | ExtractionResult>((resolve, reject) => {
       const fail = () => reject(new ExtractionError('processing_failed'));
@@ -100,8 +107,8 @@ async function isolated(
       });
     });
   } finally {
-    signal.removeEventListener('abort', stop);
     await stop();
+    detach();
   }
 }
 

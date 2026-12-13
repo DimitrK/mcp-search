@@ -130,16 +130,41 @@ export async function authorizeEndpoints() {
 // the exact URL match. No connection pooling across operations or retry attempts.
 function socketLookup(check: (addresses: string[]) => void): LookupFunction {
   return (name, options, callback) => {
-    const { signal } = scope();
+    const { signal, page } = scope();
     let finish!: () => void;
     track(
       new Promise<void>(resolve => {
         finish = resolve;
       })
     );
-    lookup(name, { all: true }, (err, records) => {
+    // dns.lookup cannot be interrupted. Revoke its socket callback immediately
+    // on page cancellation so a delayed answer cannot spend fallback time.
+    let revoked = false;
+    const revoke = () => {
+      revoked = true;
       finish();
-      if (signal.aborted) return callback(new ControlError('endpoint_denied'), []);
+      callback(new ControlError('endpoint_denied'), []);
+    };
+    if (signal.aborted) return revoke();
+    // Standalone calls allow an already-running lookup a short grace period.
+    // The aborted signal always forbids a late connection.
+    let grace: NodeJS.Timeout | undefined;
+    const abort = () => {
+      if (page) revoke();
+      else grace = setTimeout(revoke, 100);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    lookup(name, { all: true }, (err, records) => {
+      if (revoked) return;
+      clearTimeout(grace);
+      signal.removeEventListener('abort', abort);
+      finish();
+      if (signal.aborted) return revoke();
+      try {
+        checkDeadline();
+      } catch {
+        return revoke();
+      }
 
       if (err || !records.length) return callback(new ControlError('endpoint_denied'), []);
       try {

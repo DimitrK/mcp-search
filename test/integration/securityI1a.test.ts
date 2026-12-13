@@ -569,6 +569,66 @@ test('embedding retries and successive batches cannot exceed the input ceiling',
   expect(hits).toBe(1);
 });
 
+test('a rejected sibling waits for DOM termination', async () => {
+  const stop = jest.spyOn(Worker.prototype, 'terminate');
+  await expect(
+    withCall(() =>
+      Promise.all([
+        preparePage('x'.repeat(257), 'https://example.test/', true, 512),
+        Promise.reject(new Error('sibling')),
+      ])
+    )
+  ).rejects.toThrow('sibling');
+  expect(stop.mock.contexts.map(w => w.threadId)).toEqual([-1]);
+});
+test('browser close is acknowledged beyond the former cleanup cutoff', async () => {
+  const b = fakeBrowser(
+    jest
+      .fn()
+      .mockResolvedValue(
+        'Seccomp-BPF sandbox Yes\nPID namespaces Yes\nYou are adequately sandboxed.'
+      )
+  );
+  jest
+    .mocked(chromium.launch)
+    .mockResolvedValueOnce(b)
+    .mockImplementationOnce(async () => {
+      await wait(650);
+      return b;
+    });
+  await probeBrowser();
+  const close = jest.spyOn(b, 'close');
+  await expect(
+    withCall(() => withPage(() => withBrowser(jest.fn())), undefined, { pageMs: 30 })
+  ).rejects.toThrow(TimeoutError);
+  expect(close).toHaveBeenCalledTimes(1);
+});
+test('unresolved embedding DNS cannot consume lexical recovery time', async () => {
+  const page = await fixture((_req, res) => res.end('<main>needle visible</main>'), true);
+  let hits = 0;
+  const endpoint = (
+    await fixture((_req, res) => {
+      hits++;
+      res.end('{}');
+    })
+  ).replace('127.0.0.1', 'service.test');
+  const lookup = jest.spyOn(dns as { lookup: LookupFunction }, 'lookup');
+  lookup.mockImplementation((_h, _o, done) => done(null, [{ family: 4, address: '127.0.0.1' }]));
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, REQUEST_TIMEOUT_MS: '1200' });
+  await authorizeEndpoints();
+  let resolve!: () => void;
+  lookup.mockImplementation((_h, _o, done) => {
+    resolve = () => done(null, [{ family: 4, address: '127.0.0.1' }]);
+  });
+  const result = body(await handleReadFromPage({ url: page, query: 'needle' }, logger));
+  expect(resolve).toBeDefined();
+  resolve();
+  await wait(30);
+  expect(hits).toBe(0);
+  expect(result.queries?.[0].results[0].text).toContain('visible');
+  expect(result.warnings).toContain('embedding_unavailable');
+});
+
 test('cached find charges the separate title alongside returned metadata', async () => {
   const title = 'x'.repeat(500);
   const url =
