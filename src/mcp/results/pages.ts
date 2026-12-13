@@ -23,16 +23,26 @@ export function findPage(payload: FindPayload) {
     if (full) return full;
   }
   plan.truncated = payload.truncated = true;
-  const matches = payload.matches;
+  const { matches, title } = payload;
   payload.matches = [];
-  if ((payload.title && large(payload.title)) || !fits(plan)) payload.title = null;
+  payload.title = null;
   for (const match of matches) {
-    if (oversized(match)) break;
-    payload.matches.push(match);
+    if (large(match.text) || large(match.context)) break;
+    payload.matches.push({ ...match, sectionPath: [] });
     if (!fits(plan)) {
       payload.matches.pop();
       break;
     }
+  }
+  for (const [i, match] of payload.matches.entries()) {
+    const path = matches[i].sectionPath;
+    if (!path.length || path.some(large)) continue;
+    match.sectionPath = path;
+    if (!fits(plan)) match.sectionPath = [];
+  }
+  if (title && !large(title)) {
+    payload.title = title;
+    if (!fits(plan)) payload.title = null;
   }
   return publish(plan);
 }

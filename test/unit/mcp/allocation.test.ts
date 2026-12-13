@@ -1,7 +1,7 @@
 import { withCall, scope } from '../../../src/core/security/budget';
 import { clearEnvironmentCache } from '../../../src/config/environment';
 import { allocate } from '../../../src/mcp/results/allocation';
-import { readPage } from '../../../src/mcp/results/pages';
+import { findPage, readPage } from '../../../src/mcp/results/pages';
 import { record, type Plan } from '../../../src/mcp/results/envelope';
 import { publish, tryPublish, evidence, withinLimits } from '../../../src/mcp/results/publish';
 import { beginRead, issue, resume, type PageState } from '../../../src/core/security/continuations';
@@ -102,7 +102,7 @@ test('duplicate titles and snippets count even without enrichment', () => {
   const item = { sourceId: 's1', link: 'https://example.org/', title: 'abc', snippet: 'defgh' };
   expect(
     evidence({ queries: [{ query: 'q', result: { provider: 'google', items: [item, item] } }] })
-  ).toEqual({ peak: 4, tokens: 4 });
+  ).toEqual({ peak: 14, tokens: 14 });
 });
 test('coexisting method coverage and delivery conditions survive both channels', async () => {
   const env = process.env;
@@ -173,3 +173,37 @@ test('image bytes count only against the serialized limit', () =>
     expect(scope().budget.used.resultTextBytes).toBe(scope().budget.used.resultBytes - jpeg.length);
     expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
   }));
+test('a provider link alone can exceed the source ceiling', () =>
+  withCall(async () => {
+    const item = {
+      sourceId: 's1',
+      link: 'https://example.org/' + 'a'.repeat(3181),
+      title: 'abc',
+      snippet: 'defghi',
+    };
+    const plan: Plan = {
+      sources: [record('s1')],
+      payload: {
+        queries: [{ query: 'q', result: { provider: 'google', items: [item] } }],
+      },
+    };
+    expect(evidence(plan.payload)).toEqual({ tokens: 803, peak: 803 });
+    expect(tryPublish(plan)).toBeUndefined();
+  }));
+test('literal match and context outrank the optional title', async () => {
+  process.env.MAX_EVIDENCE_TOKENS = '3';
+  clearEnvironmentCache();
+  await withCall(async () => {
+    const matches = [{ sourceId: 's1', text: 'hit', context: 'a hit', offset: 2, sectionPath: [] }];
+    const result = findPage({
+      url: 'https://example.org/',
+      sourceId: 's1',
+      title: 't'.repeat(12),
+      matches,
+      totalMatches: 1,
+      truncated: false,
+    });
+    expect(result.structuredContent.payload).toMatchObject({ title: null, matches });
+    expect(result.structuredContent.delivery.outcome).toBe('truncated');
+  });
+});

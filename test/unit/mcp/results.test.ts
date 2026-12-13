@@ -1,3 +1,4 @@
+import { clearEnvironmentCache } from '../../../src/config/environment';
 import { withCall, scope } from '../../../src/core/security/budget';
 import {
   envelope,
@@ -241,3 +242,26 @@ test.each([
     expect(() => publish({ ...ordinary(), ...delta })).toThrow('invalid_result');
   })
 );
+test('combined response cost trims findings below the logical cap', () =>
+  withCall(async () => {
+    const plan = ordinary();
+    plan.sources[0].findings = Array(30).fill(finding);
+    expect(envelope(plan).bytes).toBeLessThan(4096);
+    const result = publish(plan);
+    expect(result.structuredContent.security.findingsOmitted).toBe(30);
+    expect(result.structuredContent.security.sources[0]).toMatchObject({ findingsOmitted: 30 });
+    expect(result.structuredContent.payload).toEqual(plan.payload);
+    expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+  }));
+test('the wire and per-source ceilings stay fixed when the evidence pool is reduced', () => {
+  const env = process.env;
+  process.env = { ...env, MAX_EVIDENCE_TOKENS: '1' };
+  clearEnvironmentCache();
+  try {
+    expect(withinLimits(4096, 24576, 9000000, 1, 800, 2000)).toBe(true);
+    expect(withinLimits(1, 1, 1, 2, 1)).toBe(false);
+  } finally {
+    process.env = env;
+    clearEnvironmentCache();
+  }
+});

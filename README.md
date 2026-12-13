@@ -809,7 +809,9 @@ A read without a query returns a page in document order. Large chunks may contin
 
 Cursors require public classifications and explicit retention permission. If the server cannot keep an eligible continuation, look for `delivery.outcome` of `truncated` and `delivery.reason` of `continuation_unavailable`. Search, literal windows and screenshots are bounded without continuations. Acquisition limits produce errors before pagination.
 
-The logical envelope including the notice has a 4 KiB ceiling. `delivery.envelopeTokens` estimates its cost at one token per four UTF-8 bytes, rounded up. Both copies, JSON escaping, capability metadata and image descriptions count toward the earlier of 24 KiB and 2,000 estimated tokens. JPEG data counts toward the 9 MB serialized ceiling. `MAX_EVIDENCE_TOKENS` defaults to 2,400 and accepts 1 through 2,400. Remaining response space can reduce it further. Each source shares 800 estimated tokens across queries, including duplicates. Allocation prefers up to 100 tokens per successful query before ranking the remainder.
+The logical envelope including the notice has a 4 KiB ceiling. `delivery.envelopeTokens` estimates its cost at one token per four UTF-8 bytes, rounded up. Both copies, JSON escaping, capability metadata and image descriptions count toward the earlier of 24 KiB and 2,000 estimated tokens. JPEG data counts toward the 9 MB serialized ceiling. `MAX_EVIDENCE_TOKENS` defaults to 2,400 and accepts 1 through 2,400. Remaining response space can reduce it further. Each source shares 800 estimated tokens across queries, including duplicates. Allocation prefers up to 100 tokens per successful query before ranking the remainder. Provider links, display labels, titles and snippets all consume evidence space.
+
+The response byte and token ceilings, logical envelope ceiling and per-source ceiling are fixed in this release. They define one wire contract for all clients and leave room for mandatory decisions, notices and recovery information even on errors. Operators can reduce the evidence pool with `MAX_EVIDENCE_TOKENS` without shrinking that space. The acquisition limits above apply separately.
 
 ### Recovery
 

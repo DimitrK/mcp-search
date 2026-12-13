@@ -59,7 +59,14 @@ export function evidence(payload: Payload | null) {
           for (const c of q.results) add(c.sourceId, c.text, ...(c.sectionPath ?? []));
         } else
           for (const item of q.result?.items ?? []) {
-            add(item.sourceId, item.title, item.snippet, item.displayLink, item.formattedUrl);
+            add(
+              item.sourceId,
+              item.link,
+              item.title,
+              item.snippet,
+              item.displayLink,
+              item.formattedUrl
+            );
             for (const c of item.inPageMatchingReferences?.relevantChunks ?? [])
               add(c.sourceId, c.text, ...(c.sectionPath ?? []));
           }
@@ -171,7 +178,6 @@ export function publish(plan: Plan, jpeg?: string): Published {
   return output;
 }
 export function tryPublish(plan: Plan, jpeg?: string) {
-  if (plan.sources.some(s => s.findings?.length)) trimFindings(plan);
   let image: Image | undefined;
   if (jpeg !== undefined) {
     image = imageBlock.parse({ type: 'image', mimeType: 'image/jpeg', data: jpeg });
@@ -181,6 +187,8 @@ export function tryPublish(plan: Plan, jpeg?: string) {
         Buffer.byteLength(jpeg, 'base64') === plan.payload.bytes
     );
   }
+  if (plan.sources.some(s => s.findings?.length))
+    trimFindings(plan, () => assemble(plan, false, image).ok);
   const { output, bytes, total, textBytes, cost, ok } = assemble(plan, true, image);
   if (!ok) return;
   const { budget } = scope();

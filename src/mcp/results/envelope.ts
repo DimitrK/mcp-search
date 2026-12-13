@@ -191,12 +191,12 @@ function renderEnvelope(plan: Plan, compact: boolean) {
 }
 
 // Mandatory records win over coordinates. Keep the omissions on the affected source.
-export function trimFindings(plan: Plan) {
-  if (envelope(plan).bytes <= caps.envelope) return;
+export function trimFindings(plan: Plan, fits = () => envelope(plan).bytes <= caps.envelope) {
+  if (fits()) return;
   for (const source of [...plan.sources].reverse()) {
     if (!source.findings?.length) continue;
     source.findingsOmitted += source.findings.length;
     delete source.findings;
-    if (envelope(plan).bytes <= caps.envelope) break;
+    if (fits()) break;
   }
 }
