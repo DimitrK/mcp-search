@@ -78,7 +78,15 @@ export async function probeBrowser() {
       (error.name === 'TimeoutError' || /ENOMEM|EAGAIN|EMFILE/.test(error.message))
     )
       status.set(env, 'probe_timeout');
-    else status.set(env, browser ? 'sandbox_unverified' : 'browser_missing');
+    else if (
+      !browser &&
+      error instanceof Error &&
+      /executable (doesn't exist|not found)|ENOENT|Cannot find (module|package)/i.test(
+        error.message
+      )
+    )
+      status.set(env, 'browser_missing');
+    else status.set(env, 'sandbox_unverified');
   } finally {
     await browser?.close().catch(() => {});
   }

@@ -617,3 +617,20 @@ test('concurrent transient calls share neither partial content nor a failure', a
   expect((await read()).matches[0].context).toContain('version 3');
   expect(getPageText(url + '/')).toBeUndefined();
 });
+
+test.each([
+  ['Chromium sandboxing failed!', 'sandbox_unverified'],
+  ["Executable doesn't exist", 'browser_missing'],
+])(
+  'permanent startup failure %s has a bounded reason and is not retried',
+  async (message, reason) => {
+    jest.mocked(chromium.launch).mockRejectedValueOnce(new Error(message));
+    await probeBrowser();
+    expect(capabilityState()).toMatchObject({
+      capabilities: { httpExtraction: true, browserExtraction: false, screenshots: false },
+      reasons: { browserExtraction: reason, screenshots: reason },
+    });
+    await expect(withPage(() => withBrowser(jest.fn()))).rejects.toThrow('capability_unavailable');
+    expect(chromium.launch).toHaveBeenCalledTimes(1);
+  }
+);
