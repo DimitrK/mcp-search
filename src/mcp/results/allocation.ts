@@ -7,7 +7,6 @@ import { fits } from './publish';
 export interface Offer {
   sourceId: string;
   score: number;
-  searchField?: 'provider' | 'chunk';
   text: string;
   set: (prefix: string) => void;
 }
@@ -25,129 +24,102 @@ function maximum(low: number, high: number, accepts: (n: number) => boolean) {
   return low;
 }
 
-// Measure all queries together, including links, reference containers, JSON
-// escaping and per-source rounding. Short queries leave their unused space free.
-function reserve(groups: Offer[][], allowed: Set<string>, fitsPreference: () => boolean) {
+const preference = 100 * 4;
+
+function nextScalar(text: string, start: number) {
+  return start + (text.codePointAt(start)! > 0xffff ? 2 : 1);
+}
+
+// Each queue is already in canonical order. Advance its cursor exactly once
+// per field. A query earns its next byte of preference from the bytes actually
+// returned, including all of a multibyte opening. After 400 bytes only rank
+// matters. A failed search opening consumes neither bytes nor a source.
+export function allocateFields(groups: Offer[][], accepts: () => boolean, paged = false) {
   const lengths = new Map<Offer, number>();
-  const candidates = groups.slice();
-  const preference = 100 * 4;
-  const caps = groups.map(() => preference);
-  const trial = (bytes: number) => {
-    checkDeadline();
-    for (const offer of [...lengths.keys()].reverse()) offer.set('');
-    lengths.clear();
-    for (const [i, group] of candidates.entries()) {
-      const target = Math.min(bytes, caps[i]);
-      let left = target;
-      for (const offer of group) {
-        if (left <= 0 || !allowed.has(offer.sourceId)) break;
-        const text = offer.text;
-        const end = maximum(
-          0,
-          Math.min(left, text.length),
-          n => Buffer.byteLength(prefix(text, n)) <= left
-        );
-        let value = prefix(text, end);
-        // Price opening a reference at its first complete code point. Waiting
-        // for a multibyte character would let a lower score open first.
-        if (!value && text && offer.searchField === 'chunk') {
-          const first = String.fromCodePoint(text.codePointAt(0)!);
-          if (target - left + Buffer.byteLength(first) <= preference) value = first;
-        }
-        if (value) {
-          offer.set(value);
-          lengths.set(offer, value.length);
-          left -= Buffer.byteLength(value);
-        }
-        if (value.length < text.length) break;
-      }
-    }
-    return fitsPreference();
-  };
-  let shared = maximum(0, preference, trial);
-  while (shared < preference) {
-    trial(shared);
-    const active = candidates.flatMap((group, i) => {
-      if (caps[i] !== preference) return [];
-      caps[i] = shared;
-      const next = group.find(o => (lengths.get(o) ?? 0) < o.text.length);
-      if (!next) return [];
-      const opening = !!next.searchField && !lengths.has(next);
-      return [{ i, next, opening }];
-    });
-    // Rank by score, then original query position, independent of ID length.
-    // Leave successful caps open so each trial pays for all earlier winners.
-    active.sort((a, b) => b.next.score - a.next.score || a.i - b.i);
-    let deferred = false;
-    for (const entry of active) {
-      caps[entry.i] = preference;
-      if (trial(shared + 1)) continue;
-      caps[entry.i] = shared;
-      if (entry.opening && lengths.has(entry.next)) {
-        // A fallback can outrank a later winner and change what still fits.
-        // Reprice it before rejecting another opening. Keep the original
-        // offers for score growth and truncation reporting.
-        candidates[entry.i] = candidates[entry.i].filter(o => o !== entry.next);
-        deferred = true;
-        break;
-      }
-    }
-    if (deferred) {
-      for (const { i } of active) caps[i] = preference;
-      shared = maximum(0, preference, trial);
-      continue;
-    }
-    if (!caps.includes(preference)) break;
-    shared = maximum(shared + 1, preference, trial);
-  }
-  trial(shared);
-  return lengths;
-}
-
-export function allocate(plan: Plan, groups: Offer[][]) {
-  return allocateOffers(groups, plan.sources, () => fits(plan)).lengths;
-}
-
-export function allocateOffers(
-  groups: Offer[][],
-  sources: Plan['sources'],
-  accepts: (preference: boolean) => boolean
-) {
-  const allowed = new Set(sources.filter(eligible).map(s => s.sourceId));
-  // A single search query has no competing floor. Grow in rank order directly.
-  const reserved =
-    groups.length === 1 && groups[0][0]?.searchField
-      ? new Map<Offer, number>()
-      : reserve(groups, allowed, () => accepts(true));
-  // Search tie trials need to distinguish protected text from score growth.
-  const lengths = new Map(reserved);
-  const allowance = effectiveLimits().sourceTokens * 4;
-  const grow = (offer: Offer) => {
-    checkDeadline();
-    if (!allowed.has(offer.sourceId)) return;
-    const { text, set } = offer;
+  const limit = effectiveLimits().sourceTokens * 4;
+  const queries = groups.map(group => ({ group, index: 0, bytes: 0 }));
+  const head = (q: (typeof queries)[number]) => q.group[q.index];
+  const level = (q: (typeof queries)[number]) => Math.min(preference, q.bytes);
+  const advance = (q: (typeof queries)[number], value: string) => {
+    const offer = head(q);
     const start = lengths.get(offer) ?? 0;
-    // Bound even the first trial on a multi-megabyte single section.
-    const end = maximum(start, Math.min(text.length, start + allowance), n => {
-      const value = prefix(text, n);
-      if (Buffer.byteLength(value.slice(start)) > allowance) return false;
-      set(value);
-      return accepts(false);
-    });
-    const value = prefix(text, end);
-    set(value);
+    offer.set(value);
+    q.bytes += Buffer.byteLength(value.slice(start));
     lengths.set(offer, value.length);
+    if (value.length === offer.text.length) q.index++;
+    else if (value.length === start) q.index = paged ? q.group.length : q.index + 1;
   };
 
-  // Only paged reads must stop at a partial chunk to preserve cursor order.
-  const queues = groups.map(group =>
-    group.filter(offer => (lengths.get(offer) ?? 0) < offer.text.length)
-  );
-  while (queues.some(q => q.length)) {
-    const queue = queues.filter(q => q.length).sort((a, b) => b[0].score - a[0].score)[0];
-    const offer = queue.shift()!;
-    grow(offer);
-    if (!offer.searchField && lengths.get(offer) !== offer.text.length) queue.length = 0;
+  while (true) {
+    checkDeadline();
+    const active = queries.filter(head);
+    if (!active.length) return lengths;
+    // Query order breaks equal scores. Within a query the next field cannot
+    // overtake a partial prefix of a higher ranked field.
+    const first = active.reduce((a, b) =>
+      level(a) === level(b) ? (head(a).score >= head(b).score ? a : b) : level(a) < level(b) ? a : b
+    );
+    const offer = head(first);
+    const start = lengths.get(offer) ?? 0;
+    const competing = active.length > 1 && level(first) < preference;
+    if (competing && start) {
+      // Batch equal increments on already admitted fields up to the next
+      // field boundary. No new candidate is considered by these size probes.
+      const peers = active.filter(q => q.bytes === first.bytes);
+      if (peers.every(q => lengths.has(head(q)))) {
+        const ceiling = Math.min(
+          preference,
+          ...active.filter(q => q.bytes > first.bytes).map(level)
+        );
+        const values = peers.map(q => {
+          const { text } = head(q);
+          const from = lengths.get(head(q))!;
+          return { text, from, bytes: Buffer.byteLength(text.slice(from, from + preference)) };
+        });
+        const max = Math.min(ceiling - first.bytes, ...values.map(v => v.bytes));
+        const grow = (bytes: number) =>
+          values.map(({ text, from }) =>
+            prefix(
+              text,
+              maximum(
+                from,
+                Math.min(text.length, from + bytes),
+                n => Buffer.byteLength(prefix(text, n).slice(from)) <= bytes
+              )
+            )
+          );
+        const amount = maximum(0, max, n => {
+          const trial = grow(n);
+          peers.forEach((q, i) => head(q).set(trial[i]));
+          return accepts();
+        });
+        const fields = grow(amount);
+        peers.forEach((q, i) => head(q).set(fields[i]));
+        if (fields.every((v, i) => v.length > values[i].from)) {
+          peers.forEach((q, i) => advance(q, fields[i]));
+          continue;
+        }
+        peers.forEach((q, i) => head(q).set(values[i].text.slice(0, values[i].from)));
+      }
+    }
+    const { text } = offer;
+    const end = competing ? nextScalar(text, start) : Math.min(text.length, start + limit);
+    const n = maximum(start, end, n => {
+      const value = prefix(text, n);
+      if (value.length === start || Buffer.byteLength(value.slice(start)) > limit) return false;
+      offer.set(value);
+      return accepts();
+    });
+    advance(first, prefix(text, n));
   }
-  return { lengths, reserved };
+}
+
+// Paged reads preserve document order and stop at the first missing prefix.
+export function allocate(plan: Plan, groups: Offer[][]) {
+  const allowed = new Set(plan.sources.filter(eligible).map(s => s.sourceId));
+  return allocateFields(
+    groups.map(group => group.filter(o => allowed.has(o.sourceId))),
+    () => fits(plan),
+    true
+  );
 }

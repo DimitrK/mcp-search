@@ -117,7 +117,7 @@ export function withinLimits(
 
 // A serialized JSON fragment contains no raw control characters or lone
 // surrogates. Only quotes and backslashes expand in the outer text string.
-function bothCopies(json: string) {
+export function bothCopies(json: string) {
   let bytes = 2 * Buffer.byteLength(json);
   for (let i = json.indexOf('"'); i >= 0; i = json.indexOf('"', i + 1)) bytes++;
   for (let i = json.indexOf('\\'); i >= 0; i = json.indexOf('\\', i + 1)) bytes++;
@@ -211,6 +211,13 @@ function assemble(plan: Plan, final: boolean, image?: Image) {
 }
 export function fits(plan: Plan) {
   return assemble(plan, false).ok;
+}
+
+export function remainingTextBytes(plan: Plan) {
+  const limits = effectiveLimits();
+  return (
+    Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - assemble(plan, false).textBytes
+  );
 }
 
 export function publish(plan: Plan, jpeg?: string): Published {

@@ -132,7 +132,8 @@ export async function handleWebSearch(
         link: raw.link,
         title: raw.title,
         snippet: raw.snippet,
-        ...(score !== undefined && { score }),
+        // The implicit neutral score has one representation, including on aliases.
+        ...(score !== undefined && score !== 0.5 && { score }),
       };
       const enrich = query.trim() && rank < 3 && input.enableSimilaritySearch !== false;
       if (enrich && confidential) {
@@ -153,7 +154,11 @@ export async function handleWebSearch(
             item.inPageMatchingReferences = {
               sourceId,
               lastCrawled: page.payload.lastCrawled,
-              relevantChunks: chunks.map(c => ({ ...c, sourceId })),
+              relevantChunks: chunks.map(({ score, ...c }) => ({
+                ...c,
+                sourceId,
+                ...(score !== undefined && score !== 0.5 && { score }),
+              })),
             };
         } catch (cause) {
           const error = toToolError(cause);

@@ -172,7 +172,7 @@ function renderEnvelope(plan: Plan, compact: boolean) {
           ? 'partial_return'
           : 'complete',
     envelopeTokens: 0,
-    ...(conditions.size && { conditions: [...conditions] }),
+    ...(conditions.size && { conditions: [...conditions].sort() }),
     ...(withheld && { withheldSources: withheld, returnedSources: sources.length - withheld }),
     ...(truncated && {
       budgetTruncated: true,
