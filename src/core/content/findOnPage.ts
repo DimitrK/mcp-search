@@ -29,7 +29,7 @@ function contextWindow(text: string, start: number, end: number, size: number): 
 
 // KMP retains the longest matching prefix, even after a hit. Repetitive input
 // and overlapping matches therefore take linear time without rescanning text.
-function prefixLengths(pattern: string[]): number[] {
+function prefixLengths(pattern: (number | string)[]): number[] {
   const lengths = [0];
   let length = 0;
   for (let i = 1; i < pattern.length; i++) {
@@ -41,10 +41,15 @@ function prefixLengths(pattern: string[]): number[] {
 }
 
 export function findOnPage({ text, headings }: PageText, options: FindInputType) {
-  // Fold each code point separately. A lowercase expansion such as İ → i + ◌̇
-  // stays one comparison key and cannot shift indices in the original string.
-  const key = (char: string) => (options.caseSensitive ? char : char.toLowerCase());
-  const pattern = Array.from(options.pattern, key);
+  // Compare numeric code points in the hot loop. Keep case expansions
+  // such as İ → i + ◌̇ together so original offsets never shift.
+  const key = (point: number) => {
+    if (options.caseSensitive) return point;
+    if (point < 128) return point >= 65 && point <= 90 ? point + 32 : point;
+    const folded = String.fromCodePoint(point).toLowerCase();
+    return folded.length === 1 ? folded.charCodeAt(0) : folded;
+  };
+  const pattern = Array.from(options.pattern, char => key(char.codePointAt(0)!));
   const prefixes = prefixLengths(pattern);
   const ranges: { start: number; end: number }[] = [];
   let totalMatches = 0;
@@ -52,10 +57,11 @@ export function findOnPage({ text, headings }: PageText, options: FindInputType)
   let end = 0;
   let length = 0;
   let checkpoint = 0;
-  for (const char of text) {
+  while (end < text.length) {
     if ((checkpoint++ & 4095) === 0) checkDeadline();
-    const current = key(char);
-    end += char.length;
+    const point = text.codePointAt(end)!;
+    const current = key(point);
+    end += point > 0xffff ? 2 : 1;
     while (length && current !== pattern[length]) length = prefixes[length - 1];
     if (current === pattern[length]) length++;
     if (length !== pattern.length) continue;

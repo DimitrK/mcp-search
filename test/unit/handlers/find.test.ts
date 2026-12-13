@@ -75,6 +75,19 @@ test('case sensitivity preserves spelling, accents and original UTF-16 offsets',
   expect((await find('😀')).matches).toMatchObject([{ text: '😀', offset: 1 }]);
 });
 
+test('literal folding preserves offsets across Kelvin signs, expansions and astral letters', async () => {
+  page('İK k 𐐀𐐨');
+  expect((await find('k')).matches).toMatchObject([
+    { text: 'K', offset: 1 },
+    { text: 'k', offset: 3 },
+  ]);
+  expect((await find('𐐨')).matches).toMatchObject([
+    { text: '𐐀', offset: 5 },
+    { text: '𐐨', offset: 7 },
+  ]);
+  expect((await find('i')).matches).toEqual([]);
+});
+
 test('whole words exclude Unicode letters, marks, digits and underscores on either side', async () => {
   page('égo goé _go go2 go\u0301 (Go) go');
   expect((await find('go', { wholeWord: true })).matches).toMatchObject([
