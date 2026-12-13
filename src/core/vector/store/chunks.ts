@@ -117,7 +117,9 @@ export async function replaceChunksForUrl(
   // A later insert may roll back the table replacement. Publish only after commit.
   if (deployment === getEnvironment()) {
     if (recreated) invalidateIndexes();
-    admitRecord('index:' + url, identity, dimension);
+    // A standalone schema installation does not attest to the model that
+    // produced these rows. Keep document access separate from ranking.
+    admitRecord('index:' + url, identity, opts?.embeddingConfig ? dimension : 0);
   }
 }
 
@@ -137,21 +139,15 @@ async function writeChunkBatches(
     const batch = chunks.slice(start, start + batchSize);
     const embeddingDim = batch[0]?.embedding?.length || 1536;
     const values = batch
-      .map((chunk, index) => {
-        const base = index * 5;
+      .map((_, index) => {
+        const base = index * 6;
         // DuckDB's default now() is constant within a transaction. Store the input order
         // in microsecond increments so document order is independent of physical row order.
         const timestamp = ordered
           ? `, CURRENT_TIMESTAMP::TIMESTAMP + INTERVAL ${start + index} MICROSECOND`
           : '';
-        // The unranked CRUD writer accepts an all-zero placeholder. It
-        // invalidates admission, and stores no vector for that row.
-        // Direct DECIMAL -> FLOAT conversion can move a unit component by one ULP.
-        const embedding =
-          !ordered && chunk.embedding.every(n => n === 0)
-            ? 'NULL'
-            : `[${unitVector(chunk.embedding, embeddingDim).join(', ')}]::DOUBLE[${embeddingDim}]::FLOAT[${embeddingDim}]`;
-        return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, ${embedding}${timestamp})`;
+        const fields = Array.from({ length: 6 }, (_, i) => '$' + (base + i + 1));
+        return `(${fields.join(', ')}${timestamp})`;
       })
       .join(', ');
     const params = batch.flatMap(chunk => [
@@ -160,6 +156,10 @@ async function writeChunkBatches(
       chunk.section_path ?? null,
       chunk.text,
       chunk.tokens,
+      // Unranked CRUD accepts a zero placeholder and invalidates admission.
+      !ordered && chunk.embedding.every(n => n === 0)
+        ? null
+        : unitVector(chunk.embedding, embeddingDim),
     ]);
     await promisifyRunParams(conn, `${insert} INTO chunks(${columns}) VALUES ${values}`, params);
   }
@@ -179,7 +179,6 @@ export async function similaritySearch(
   const dimension = admittedIndexDimension(url);
   if (!dimension) return [];
   const query = unitVector(embedding, dimension);
-  const embeddingLiteral = `[${query.join(', ')}]::DOUBLE[${dimension}]`;
   const pool = await getPool();
   // Rebuilds use the same transaction queue. Read the hash and width in the
   // ranking snapshot, since a queued replacement can preserve the hash.
@@ -198,14 +197,19 @@ export async function similaritySearch(
       (document.embedding_dim != null && Number(document.embedding_dim) !== dimension)
     )
       throw new EmbeddingError('Index dimension changed during ranking');
-    // Accumulate both unit directions in DOUBLE after FLOAT quantization.
-    const sql = `SELECT id, text, section_path,
-       1 - (embedding::DOUBLE[${dimension}] <=> ${embeddingLiteral}) AS score
-     FROM chunks
-     WHERE url = $1
-     ORDER BY score DESC, created_at, id
+    // Widen the two identical FLOAT representations for accumulation only.
+    // Distance can round two distinct similarities to the same value.
+    // Break those ties and filter thresholds with the direct cosine.
+    const sql = `WITH candidates AS (
+       SELECT id, text, section_path, created_at,
+              embedding::DOUBLE[${dimension}] AS doc, $3::DOUBLE[${dimension}] AS query_vector
+       FROM chunks WHERE url = $1
+     )
+     SELECT id, text, section_path, array_cosine_similarity(doc, query_vector) AS score
+     FROM candidates
+     ORDER BY doc <=> query_vector, score DESC, created_at, id
      LIMIT $2`;
-    const rows = await promisifyAll<SimilarChunkRow>(conn, sql, [url, limit]);
+    const rows = await promisifyAll<SimilarChunkRow>(conn, sql, [url, limit, query]);
     return eligibleRecord('index:' + url, identity)
       ? rows.map(row => ({ ...row, score: boundedCosine(row.score) }))
       : [];

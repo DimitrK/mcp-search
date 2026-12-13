@@ -110,6 +110,7 @@ function getWorker() {
     const cp = spawn(process.execPath, [workerPath], {
       env: { ...process.env, DB_PATH: dbPath },
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      serialization: 'advanced',
     });
     cp.on('error', () => {
       rejectAllInflightOperations();
