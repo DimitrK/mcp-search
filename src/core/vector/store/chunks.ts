@@ -171,7 +171,7 @@ export async function similaritySearch(
   const dimension = admittedIndexDimension(url);
   if (!dimension) return [];
   validateVector(embedding, dimension);
-  const embeddingLiteral = `[${embedding.join(', ')}]::FLOAT[${dimension}]`;
+  const embeddingLiteral = `[${embedding.join(', ')}]::DOUBLE[${dimension}]`;
   const pool = await getPool();
   // Rebuilds use the same transaction queue. Read the hash and width in the
   // ranking snapshot, since a queued replacement can preserve the hash.
@@ -190,8 +190,11 @@ export async function similaritySearch(
       (document.embedding_dim != null && Number(document.embedding_dim) !== dimension)
     )
       throw new EmbeddingError('Index dimension changed during ranking');
+    // Components must be finite and the vector nonzero at FLOAT storage precision.
+    // Compute cosine in DOUBLE on both sides so squared norms cannot underflow
+    // or overflow for admitted vectors, matching transient arithmetic.
     const sql = `SELECT id, text, section_path,
-       1 - (embedding <=> ${embeddingLiteral}) AS score
+       1 - (embedding::DOUBLE[${dimension}] <=> ${embeddingLiteral}) AS score
      FROM chunks
      WHERE url = $1
      ORDER BY score DESC, created_at, id
