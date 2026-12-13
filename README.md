@@ -145,7 +145,7 @@ A star indicates credentials required only for an enabled service.
 | `CONCURRENCY`              | ❌       | 2               | Max concurrent requests             |
 | `ENABLE_SIMILARITY_SEARCH` | ❌       | `true`          | Enable semantic enrichment for search results |
 | `VECTOR_DB_MODE`           | ❌       | `inline`        | `inline`, `thread` or `process`     |
-| `VECTOR_DB_RESTART_ON_CRASH` | ❌     | `false`         | Restart vector DB worker after worker crashes |
+| `VECTOR_DB_RESTART_ON_CRASH` | ❌     | `true`          | Allow the next request to restart a crashed thread or process worker |
 
 `duckduckgo` uses DuckDuckGo's instant answer API and does not require a provider API key.
 Provider hints are adapter-specific: `timeRange` is sent to Google, Brave, and Tavily; `topic=news` is sent to Brave; Tavily supports `topic`, `searchDepth` (`basic`, `advanced`, `fast`, `ultra-fast`), and `timeRange`.
@@ -154,7 +154,7 @@ Provider hints are adapter-specific: `timeRange` is sent to Google, Brave, and T
 
 ### How Embeddings Are Stored
 
-With permission for both retention and embeddings, MCP Search stores vectors locally in **DuckDB**. The database file is isolated per embedding model.
+With permission for both retention and embeddings, MCP Search stores vectors locally in **DuckDB**. The database filename uses the normalized embedding model name.
 
 **Database File**: `{DATA_DIR}/db/mcp-{sanitized-model-name}.duckdb`
 
@@ -286,11 +286,7 @@ Logs contain bounded reason codes and opaque correlation IDs. Do not rely on a v
 
 ### Data Isolation & Multi-Tenancy
 
-**Per-Model Database Isolation** (v0.1.4+):
-- Each embedding model automatically gets its own database file within `DATA_DIR/db/`
-- Database filename includes sanitized model name: `mcp-{model-name}.duckdb`
-- Safe to switch between models without data loss or conflicts
-- Different models can coexist in the same `DATA_DIR`
+Database filenames use lowercase model names with runs of non-alphanumeric characters replaced by a hyphen and leading or trailing hyphens removed. Different names can collide. For example, `Acme/V1` and `acme-v1` both select `mcp-acme-v1.duckdb`. A stored model mismatch rejects indexing. Use separate `DATA_DIR` values for colliding names or for isolation.
 
 **Example Database Files**:
 ```
@@ -300,10 +296,7 @@ Logs contain bounded reason codes and opaque correlation IDs. Do not rely on a v
 └── mcp-embed-english-v3-0.duckdb        # Cohere model
 ```
 
-Each `DATA_DIR` can contain **multiple model databases**:
-- No cross-contamination between models
-- Dimension changes only affect that model's database
-- Easy A/B testing by switching `EMBEDDING_MODEL_NAME`
+Models with distinct normalized names can share a `DATA_DIR` and use separate files.
 
 **Example - Single Instance, Multiple Models**:
 ```bash

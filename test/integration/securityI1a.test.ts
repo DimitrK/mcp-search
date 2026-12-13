@@ -2392,3 +2392,20 @@ test('timed out worker read holds the lease through retirement', async () => {
     await pool.close();
   }
 });
+
+test('storage guidance identifies colliding model filenames', async () => {
+  configure({ EMBEDDING_MODEL_NAME: 'Acme/V1' });
+  const first = getDatabasePath();
+  configure({ EMBEDDING_MODEL_NAME: 'acme-v1' });
+  expect(getDatabasePath()).toBe(first);
+  const readme = await (await import('node:fs/promises')).readFile('README.md', 'utf8');
+  expect(readme).toContain('both select `mcp-acme-v1.duckdb`');
+  expect(readme).not.toMatch(
+    /isolated per embedding model|automatically gets its own database|without data loss or conflicts|No cross-contamination/
+  );
+});
+
+test('restart guidance lists the default for both worker modes', async () => {
+  const readme = await (await import('node:fs/promises')).readFile('README.md', 'utf8');
+  expect(readme).toMatch(/\|\s*`VECTOR_DB_RESTART_ON_CRASH`\s*\|[^|]*\|\s*`true`/);
+});
