@@ -7,7 +7,7 @@ import TurndownService from 'turndown';
 export class MarkdownConverter {
   private turndownService: TurndownService;
 
-  constructor() {
+  constructor(private readonly headingMarker?: (element: Element) => string) {
     this.turndownService = new TurndownService({
       // Preserve semantic structure for chunking
       headingStyle: 'atx', // # ## ### style (better for chunking)
@@ -33,7 +33,9 @@ export class MarkdownConverter {
         const element = node as Element;
         const level = parseInt(element.tagName.charAt(1), 10);
         const hashes = '#'.repeat(level);
-        return `\n\n${hashes} ${content.trim()}\n\n`;
+        const title = content.trim();
+        const marker = title && this.headingMarker?.(element);
+        return `\n\n${hashes} ${marker ?? ''}${title}\n\n`;
       },
     });
 

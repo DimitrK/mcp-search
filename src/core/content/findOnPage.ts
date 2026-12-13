@@ -1,0 +1,96 @@
+import type { PageText } from './pageTextCache';
+import type { FindInputType, FindPageOutputType } from '../../mcp/schemas';
+
+function wordAt(text: string, offset: number): boolean {
+  const point = text.codePointAt(offset);
+  return point !== undefined && /[\p{L}\p{M}\p{N}_]/u.test(String.fromCodePoint(point));
+}
+
+function wordBefore(text: string, offset: number): boolean {
+  // Step back two units only if they form a complete surrogate pair.
+  const pair = text.codePointAt(offset - 2);
+  return wordAt(text, offset - (pair !== undefined && pair > 0xffff ? 2 : 1));
+}
+
+function contextWindow(text: string, start: number, end: number, size: number): string {
+  let left = Math.max(0, start - size);
+  let right = Math.min(text.length, end + size);
+  if (/[\uDC00-\uDFFF]/.test(text.charAt(left))) left++;
+  if (/[\uD800-\uDBFF]/.test(text.charAt(right - 1))) right--;
+
+  let before = text.slice(left, start);
+  let after = text.slice(end, right);
+  // Keep the hard cut if there is no word boundary within the allowance.
+  if (wordBefore(text, left)) before = before.replace(/^[\p{L}\p{M}\p{N}_]+/u, '') || before;
+  if (wordAt(text, right)) after = after.replace(/[\p{L}\p{M}\p{N}_]+$/u, '') || after;
+  return before.trimStart() + text.slice(start, end) + after.trimEnd();
+}
+
+// KMP retains the longest matching prefix, even after a hit. Repetitive input
+// and overlapping matches therefore take linear time without rescanning text.
+function prefixLengths(pattern: string[]): number[] {
+  const lengths = [0];
+  let length = 0;
+  for (let i = 1; i < pattern.length; i++) {
+    while (length && pattern[i] !== pattern[length]) length = lengths[length - 1];
+    if (pattern[i] === pattern[length]) length++;
+    lengths.push(length);
+  }
+  return lengths;
+}
+
+export function findOnPage({ text, headings }: PageText, options: FindInputType) {
+  // Fold each code point separately. A lowercase expansion such as İ → i + ◌̇
+  // stays one comparison key and cannot shift indices in the original string.
+  const key = (char: string) => (options.caseSensitive ? char : char.toLowerCase());
+  const pattern = Array.from(options.pattern, key);
+  const prefixes = prefixLengths(pattern);
+  const ranges: { start: number; end: number }[] = [];
+  let totalMatches = 0;
+  let previousEnd = 0;
+  let end = 0;
+  let length = 0;
+  for (const char of text) {
+    const current = key(char);
+    end += char.length;
+    while (length && current !== pattern[length]) length = prefixes[length - 1];
+    if (current === pattern[length]) length++;
+    if (length !== pattern.length) continue;
+    length = prefixes[length - 1];
+
+    const start = end - options.pattern.length;
+    if (options.wholeWord && (wordBefore(text, start) || wordAt(text, end))) continue;
+    if (start >= previousEnd) {
+      totalMatches++;
+      if (totalMatches <= options.maxResults) ranges.push({ start, end });
+    } else if (totalMatches <= options.maxResults) {
+      ranges[totalMatches - 1].end = end;
+    }
+    previousEnd = end;
+  }
+
+  // Heading levels can skip numbers, so stack depth is not the heading level.
+  let nextHeading = 0;
+  const ancestors: PageText['headings'] = [];
+  const matches: FindPageOutputType['matches'] = ranges.map(({ start, end }) => {
+    while (nextHeading < headings.length && headings[nextHeading].position <= start) {
+      const heading = headings[nextHeading++];
+      while (ancestors.length && ancestors[ancestors.length - 1].level >= heading.level) {
+        ancestors.pop();
+      }
+      ancestors.push(heading);
+    }
+    return {
+      text: text.slice(start, end),
+      offset: start,
+      context: contextWindow(text, start, end, options.contextChars),
+      sectionPath: ancestors.map(heading => heading.text),
+    };
+  });
+  return {
+    matches,
+    totalMatches,
+    truncated: totalMatches > matches.length,
+    ...(totalMatches === 0 && { note: 'No matches found.' }),
+  };
+}

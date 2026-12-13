@@ -1,3 +1,4 @@
+import { convertWithTextHeadings } from './textHeadings';
 import * as cheerio from 'cheerio';
 import type { AnyNode } from 'domhandler';
 import type { ExtractionResult, ExtractorOptions } from '../types/extraction';
@@ -9,7 +10,6 @@ import {
   ALL_NON_TEXTUAL_SELECTORS,
 } from './selectors';
 import { createChildLogger, withTiming } from '../../../utils/logger';
-import { markdownConverter } from './markdownConverter';
 
 export async function extractWithCheerio(
   html: string,
@@ -85,8 +85,6 @@ export async function extractWithCheerio(
 
     // Generate markdown from cleaned HTML (preserves semantic structure)
     const contentHtml = contentElement.html() || '';
-    const markdownContent = markdownConverter.convertToMarkdown(contentHtml);
-    const semanticInfo = markdownConverter.extractSemanticInfo(markdownContent);
 
     // Extract plain text for backward compatibility
     const rawText = contentElement.text();
@@ -104,10 +102,9 @@ export async function extractWithCheerio(
     const result = {
       title,
       textContent,
-      markdownContent,
+      ...convertWithTextHeadings(contentHtml, textContent),
       excerpt,
       sectionPaths,
-      semanticInfo,
       byline: undefined, // Cheerio doesn't have sophisticated byline detection
       lang,
       extractionMethod: 'cheerio' as const,

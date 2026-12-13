@@ -1,16 +1,55 @@
 import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
 import { BrowserFailureError, toToolError } from '../../../../../src/core/errors';
 import { existsSync } from 'fs';
+import { JSDOM } from 'jsdom';
 import { createServer } from 'http';
 import {
   extractWithSpa,
   getVisibleHtmlTextLength,
   SPA_CHROME_STABLE_MAJOR_CEILING,
   SPA_EXTRACTION_OPTIONS,
+  stripHeadingMarkers,
 } from '../../../../../src/core/content/extractors/spaExtractor';
 import { extractContent } from '../../../../../src/core/content/htmlContentExtractor';
+import { findOnPage } from '../../../../../src/core/content/findOnPage';
+import { extractMetadata } from '../../../../../src/core/content/metadata';
+import { rememberPageText } from '../../../../../src/core/content/pageTextCache';
 
 type PlaywrightModule = Pick<typeof import('playwright'), 'chromium'>;
+
+test('strips transformed markers and measures offsets in the normalized output', () => {
+  const { textContent, headingOffset } = stripHeadingMarkers(
+    '~ABC~0~ Guide 🗺️ ~abc~1~ STRASSE~ABC~2~ Next~abc~3~End',
+    'abc'
+  );
+  expect(textContent).toBe('Guide 🗺️ STRASSE NextEnd');
+  const { document } = new JSDOM().window;
+  for (const [id, title] of ['Guide', 'STRASSE', 'Next', 'End'].entries()) {
+    const heading = document.createElement('h2');
+    heading.setAttribute('data-abc', String(id));
+    expect(headingOffset(heading)).toBe(textContent.indexOf(title));
+  }
+});
+
+test('stripping four times as many heading markers stays well below quadratic cost', () => {
+  const marker = '12345678-9abc-4def-89ab-cdef12345678';
+  const span = 'Heading ' + 'article text '.repeat(15);
+  const medianTime = (count: number): number => {
+    const input = Array.from({ length: count }, (_, i) => `~${marker}~${i}~ ${span}`)
+      .join('')
+      .trimEnd();
+    expect(stripHeadingMarkers(input, marker).textContent).toBe(span.repeat(count).trimEnd());
+    // Keep setup and the warm-up above outside the timed samples.
+    const times = Array.from({ length: 7 }, () => {
+      const start = performance.now();
+      stripHeadingMarkers(input, marker);
+      return performance.now() - start;
+    });
+    return times.sort((a, b) => a - b)[3];
+  };
+  const small = medianTime(1000);
+  expect(medianTime(4000)).toBeLessThan(10 * small);
+});
 
 // Mock HTML content that would be rendered by JavaScript
 const jsGeneratedContent = `
@@ -211,6 +250,208 @@ describe('SpaExtractor', () => {
       }
     },
     30000
+  );
+
+  browserTest(
+    'keeps find matches under the CSS-transformed heading until the next visible heading',
+    async () => {
+      const url = 'https://example.com/transformed';
+      const html = `<main><h1>Guide</h1></main>
+        <h2 style="text-transform: uppercase">Straße</h2>
+        <p>needle</p><h2>Next</h2><p>needle ${'More article text. '.repeat(40)}</p>`;
+      const extraction = await extractWithSpa(html, { url });
+      expect(extraction.textContent).toContain('Guide STRASSE needle Next needle');
+      const page = rememberPageText(url, extraction, extractMetadata(html, { url, extraction }));
+      const { matches } = findOnPage(page, {
+        pattern: 'needle',
+        caseSensitive: true,
+        wholeWord: true,
+        contextChars: 20,
+        maxResults: 2,
+      });
+      expect(matches).toMatchObject([
+        { text: 'needle', sectionPath: ['Guide', 'Straße'] },
+        { text: 'needle', sectionPath: ['Guide', 'Next'] },
+      ]);
+      for (const { offset, text } of matches) {
+        expect(extraction.textContent.slice(offset, offset + text.length)).toBe(text);
+      }
+      expect(extraction.textHeadings).toEqual([
+        { level: 1, text: 'Guide', position: 0 },
+        { level: 2, text: 'Straße', position: extraction.textContent.indexOf('STRASSE') },
+        { level: 2, text: 'Next', position: extraction.textContent.indexOf('Next') },
+      ]);
+    },
+    30000
+  );
+
+  browserTest(
+    'uses the rendered offset and original find path for stylesheet uppercase headings in main',
+    async () => {
+      const url = 'https://example.com/uppercase';
+      const html = `<style>
+          .caps, .caps * { text-transform: uppercase !important; font-variant: small-caps }
+          .caps::before { content: "Chapter 2. " }
+        </style>
+        <main><h1>Guide</h1><p>SAME STRASSE</p><h2 class="caps">Same Straße</h2>
+        <p>needle</p><h2>Next</h2><p>${'More article text. '.repeat(180)}</p></main>`;
+      const extraction = await extractWithSpa(html, { url });
+      expect(extraction.textContent).toContain('Guide SAME STRASSE SAME STRASSE needle Next');
+      expect(extraction.textHeadings).toEqual([
+        { level: 1, text: 'Guide', position: 0 },
+        {
+          level: 2,
+          text: 'Same Straße',
+          position: extraction.textContent.lastIndexOf('SAME STRASSE'),
+        },
+        { level: 2, text: 'Next', position: extraction.textContent.indexOf('Next') },
+      ]);
+      const page = rememberPageText(url, extraction, extractMetadata(html, { url, extraction }));
+      const { matches } = findOnPage(page, {
+        pattern: 'needle',
+        caseSensitive: true,
+        wholeWord: true,
+        contextChars: 20,
+        maxResults: 1,
+      });
+      expect(matches).toMatchObject([{ sectionPath: ['Guide', 'Same Straße'] }]);
+    }
+  );
+
+  browserTest(
+    'hidden headings and subtrees neither claim find matches nor shift later offsets',
+    async () => {
+      const url = 'https://example.com/hidden';
+      const html = `<style>
+          .collapsed, main > h2:first-of-type { display: none }
+          .invisible { visibility: hidden }
+        </style>
+        <main><h1>Guide</h1><div class="collapsed"><h2>Collapsed</h2><p>hidden copy</p></div>
+        <p>needle</p><section class="invisible"><h2>Invisible</h2></section>
+        <div><h2 hidden>Hidden</h2></div><h2>First sibling</h2><p>needle</p>
+        <h2 style="display: contents">Next</h2><p>needle ${'More text. '.repeat(60)}</p></main>`;
+      const extraction = await extractWithSpa(html, { url });
+      expect(extraction.textContent).toMatch(/^Guide needle needle Next needle /);
+      expect(extraction.sectionPaths).toEqual(['Guide', 'Next']);
+      expect(extraction.textHeadings).toEqual([
+        { level: 1, text: 'Guide', position: 0 },
+        { level: 2, text: 'Next', position: 'Guide needle needle '.length },
+      ]);
+      const page = rememberPageText(url, extraction, extractMetadata(html, { url, extraction }));
+      const { matches } = findOnPage(page, {
+        pattern: 'needle',
+        caseSensitive: true,
+        wholeWord: true,
+        contextChars: 20,
+        maxResults: 3,
+      });
+      expect(matches.map(match => match.sectionPath)).toEqual([
+        ['Guide'],
+        ['Guide'],
+        ['Guide', 'Next'],
+      ]);
+    }
+  );
+
+  browserTest(
+    'keeps the previous section when a heading contains only a hidden child',
+    async () => {
+      const url = 'https://example.com/hidden-child';
+      const html = `<main><h1>Guide</h1><h2>Setup</h2>
+        <h2><span hidden>Hidden child</span></h2>
+        <p>needle ${'More text. '.repeat(60)}</p></main>`;
+      const extraction = await extractWithSpa(html, { url });
+      expect(extraction.textContent).toMatch(/^Guide Setup needle /);
+      expect(extraction.sectionPaths).toEqual(['Guide', 'Setup']);
+      expect(extraction.textHeadings).toEqual([
+        { level: 1, text: 'Guide', position: 0 },
+        { level: 2, text: 'Setup', position: 'Guide '.length },
+      ]);
+      const page = rememberPageText(url, extraction, extractMetadata(html, { url, extraction }));
+      const { matches } = findOnPage(page, {
+        pattern: 'needle',
+        caseSensitive: true,
+        wholeWord: true,
+        contextChars: 20,
+        maxResults: 1,
+      });
+      expect(matches).toMatchObject([
+        { sectionPath: ['Guide', 'Setup'], offset: 'Guide Setup '.length },
+      ]);
+    }
+  );
+
+  browserTest.each([
+    {
+      heading:
+        '<h2 style="visibility: hidden">Hidden<span style="visibility: visible">Visible</span></h2>',
+      label: 'Visible',
+      hidden: 'Hidden',
+    },
+    {
+      heading: '<h2><span style="visibility: hidden">First</span><span>Second</span></h2>',
+      label: 'Second',
+      hidden: 'First',
+    },
+    {
+      heading: `<h2><a href="/Hidden" style="visibility: hidden">Hidden<span
+        style="display: contents; visibility: visible; text-transform: uppercase">Straße</span></a></h2>`,
+      label: 'Straße',
+      rendered: 'STRASSE',
+      hidden: 'Hidden',
+    },
+  ])(
+    'uses only the visible heading fragment "$label" in Markdown and find paths',
+    async ({ heading, label, hidden, rendered = label }) => {
+      const url = `https://example.com/mixed-${label}`;
+      const html = `<main><h1>Manual</h1>${heading}<p>needle ${'More text. '.repeat(60)}</p></main>`;
+      const extraction = await extractWithSpa(html, { url });
+      const page = rememberPageText(url, extraction, extractMetadata(html, { url, extraction }));
+      const { matches } = findOnPage(page, {
+        pattern: 'needle',
+        caseSensitive: true,
+        wholeWord: true,
+        contextChars: 20,
+        maxResults: 1,
+      });
+      expect(matches).toMatchObject([{ sectionPath: ['Manual', label] }]);
+      expect(extraction.textContent).toContain(`Manual ${rendered} needle`);
+      expect(extraction.markdownContent).toContain(`## ${label}`);
+      expect(extraction.markdownContent).not.toContain(hidden);
+      expect(extraction.sectionPaths).toEqual(['Manual', label]);
+      expect(extraction.textHeadings).toEqual([
+        { level: 1, text: 'Manual', position: 0 },
+        { level: 2, text: label, position: 'Manual '.length },
+      ]);
+    }
+  );
+
+  browserTest.each(['title', 'content'])(
+    'preserves find paths and offsets when MathML matches .%s',
+    async className => {
+      const url = `https://example.com/mathml-${className}`;
+      const html = `<div id="app"><h1>Guide</h1>
+        <p><math><mn class="${className}">42</mn></math></p>
+        <h2>Results</h2><p>needle ${'More text. '.repeat(60)}</p></div>`;
+      const extraction = await extractWithSpa(html, { url });
+      expect(extraction.textContent).toMatch(/^Guide 42 Results needle /);
+      expect(extraction.sectionPaths).toEqual(['Guide', 'Results']);
+      expect(extraction.textHeadings).toEqual([
+        { level: 1, text: 'Guide', position: 0 },
+        { level: 2, text: 'Results', position: 'Guide 42 '.length },
+      ]);
+      const page = rememberPageText(url, extraction, extractMetadata(html, { url, extraction }));
+      const { matches } = findOnPage(page, {
+        pattern: 'needle',
+        caseSensitive: true,
+        wholeWord: true,
+        contextChars: 20,
+        maxResults: 1,
+      });
+      expect(matches).toMatchObject([
+        { text: 'needle', sectionPath: ['Guide', 'Results'], offset: 'Guide 42 Results '.length },
+      ]);
+    }
   );
 
   browserTest(

@@ -31,6 +31,14 @@ function formatPath(path: Path): string {
 
 function describeIssue(issue: Issue, value: unknown): Problem {
   if (value === undefined) return { code: 'required', message: 'Required' };
+  if (
+    (issue.code === 'too_big' || issue.code === 'custom') &&
+    issue.path.length === 2 &&
+    issue.path[0] === 'find' &&
+    issue.path[1] === 'pattern'
+  ) {
+    return { code: 'out_of_bounds', message: issue.message };
+  }
 
   switch (issue.code) {
     case 'invalid_type': {

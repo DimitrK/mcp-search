@@ -836,7 +836,14 @@ Plain HTTP(S) page fetches previously checked only the URL scheme. They now chec
 ```typescript
 interface ReadFromPageInput {
   url: string; // Target URL
-  query?: string | string[]; // Optional. Omit to return all page chunks in document order
+  query?: string | string[]; // Semantic search. Omit both query and find to read all chunks.
+  find?: {
+    pattern: string; // Nonblank literal, up to 1024 UTF-16 code units
+    caseSensitive?: boolean; // Default false
+    wholeWord?: boolean; // Default false
+    contextChars?: number; // 0–400 per side, default 120
+    maxResults?: number; // 1–100, default 20
+  };
   forceRefresh?: boolean; // Skip cache, default false
   maxResults?: number; // 1-50, default 8. Ignored when query is omitted
   includeMetadata?: boolean; // Structured page metadata, default true
@@ -860,6 +867,24 @@ interface ReadFromPageOutput {
   note?: string; // Degradation notices
 }
 ```
+
+For literal search, send `{ "url": "https://example.com", "find": { "pattern": "C++" } }`. Supplying `query` alongside `find` is a validation error. Find returns `url`, `title`, optional metadata, and the following fields in place of `queries` and `lastCrawled`.
+
+```typescript
+interface FindResults {
+  matches: Array<{
+    text: string;
+    offset: number; // Zero-based UTF-16 code units in the extracted plain text
+    context: string; // Includes the match
+    sectionPath: string[]; // Section where the match starts
+  }>;
+  totalMatches: number; // Overlaps merged, before applying find.maxResults
+  truncated: boolean;
+  note?: string;
+}
+```
+
+Matches follow document order. A miss returns an empty list and a note. The extraction snapshot is process-local. If a page is known only to the persistent store, `find` re-fetches it once. Subsequent searches reuse the cached snapshot without an HTTP request while it remains in memory. Use `forceRefresh` for a new copy. See the [page reading specification](specification.md#webreadfrompage-behavior) for cache and matching rules.
 
 ### Tool failures and warnings
 
