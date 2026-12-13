@@ -22,5 +22,7 @@ export function unitVector(vector: number[], dimension?: number): number[] {
 
 export function boundedCosine(score: number) {
   if (!Number.isFinite(score)) throw new EmbeddingError('Invalid cosine');
-  return Math.max(-1, Math.min(1, score));
+  // A product of rounded square roots can put identical directions one
+  // DOUBLE rounding step below 1. Keep the exact threshold of 1 usable.
+  return Math.abs(score) >= 1 - Number.EPSILON ? Math.sign(score) : score;
 }

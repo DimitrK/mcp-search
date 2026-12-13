@@ -619,6 +619,14 @@ describe.each(routes)('%s unit cosine (#56)', route => {
     expect(result.warnings).toBeUndefined();
   });
 
+  test('identical directions survive a threshold of one', async () => {
+    const { read } = await fixture(route, { SIMILARITY_THRESHOLD: '1' }, [1, 1]);
+    expect((await read(['synonym'])).queries[0]).toMatchObject({
+      outcome: 'semantic_match',
+      results: [{ score: 1 }],
+    });
+  });
+
   test('changing only query scale preserves an oblique cosine', async () => {
     const { read, replies } = await fixture(route, {}, [4, 3]);
     replies.set('synonym', [[1e300, 0]]);
