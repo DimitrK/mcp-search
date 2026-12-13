@@ -101,7 +101,9 @@ export async function handleWebSearch(
 ): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
   const input = SearchInput.parse(args);
   return withCall(async () => {
-    scope().budget.validateQueries(input.query);
+    // Validate request shape up front. A partially spent call can still
+    // settle the funded occurrences and report the rest individually.
+    scope().budget.validateQueryShape(input.query);
     if (!flows().search) return toolErrorResult(undefined, { code: 'disclosure_denied' });
     const queries = Array.isArray(input.query) ? input.query : [input.query];
     const childLogger = logger.child({ correlationId: generateCorrelationId() });

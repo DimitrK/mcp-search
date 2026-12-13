@@ -77,9 +77,14 @@ export class Budget {
     this.used.embeddingInputs += inputs;
   }
   validateQueries(input?: string | string[]) {
+    const count = this.validateQueryShape(input);
+    requireLimit(count <= this.remaining('queries'));
+    return count;
+  }
+  validateQueryShape(input?: string | string[]) {
     const list = Array.isArray(input) ? input : input === undefined ? [] : [input];
     requireLimit(
-      list.length <= this.remaining('queries') &&
+      list.length <= this.limits.queries &&
         list.every(q => Buffer.byteLength(q) <= this.limits.queryBytes)
     );
     return list.length;
@@ -466,6 +471,7 @@ export async function settleQueryBatch<T>(
     const child = new Budget({ concurrency: 1 }, budget, allowance);
     return async () => {
       checkDeadline();
+      if (rate) requireLimit(child.remaining('queries') > 0);
       if (durationMs <= 0) throw new TimeoutError('timeout', 0);
       if (rate) await rate.reserve(child);
       return timed(child, durationMs, () => work(query, index), signal, page);
