@@ -158,6 +158,13 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
         Math.min(this.timeoutMs, available)
       );
       if (response.statusCode >= 500 && !isRetry) {
+        // Don't spend a sibling's time backing off for a retry that cannot fit.
+        // Admission still checks and charges the actual submission.
+        const { budget } = scope();
+        requireLimit(
+          queries <= budget.remaining('queries') &&
+            body.input.length <= budget.remaining('embeddingInputs')
+        );
         const backoff = 500 + Math.random() * 1000;
         if (performance.now() + backoff >= end - reserve) throw new EmbeddingError('timeout');
         await delay(backoff);

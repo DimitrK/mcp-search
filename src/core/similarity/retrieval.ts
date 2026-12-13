@@ -1,11 +1,5 @@
 import type { ReadFromPageOutputType, RelevantChunkType } from '../../mcp/schemas';
-import {
-  checkDeadline,
-  lexicalReserveMs,
-  requireLimit,
-  scope,
-  withRequest,
-} from '../security/budget';
+import { checkDeadline, lexicalReserveMs, requireLimit, scope, withCall } from '../security/budget';
 
 type Entry = ReadFromPageOutputType['queries'][number];
 export type SemanticAttempts = (RelevantChunkType[] | undefined)[];
@@ -23,17 +17,29 @@ export async function settleQueries<T>(
       concurrency <= scope().budget.limits.concurrency
   );
   const attempts: (T | undefined)[] = [];
-  const { end, page } = scope();
+  const { budget, end, page } = scope();
   const reserve = lexicalReserveMs();
   for (let i = 0; i < queries.length; i += concurrency) {
     checkDeadline();
     const batches = Math.ceil((queries.length - i) / concurrency);
     const share = Math.max(1, Math.floor((end - performance.now() - reserve) / batches) + reserve);
     const batch = queries.slice(i, i + concurrency);
+    // Reserve one submission per outstanding query before allocating retries.
+    // Allocate spare slots in request order, independent of response timing.
+    // Child limits constrain transport admission without charging unused slots.
+    const pending = queries.length - i;
+    const spareQueries = budget.remaining('queries') - pending;
+    const spareInputs = budget.remaining('embeddingInputs') - pending;
     const settled = await Promise.allSettled(
-      batch.map(async query =>
-        page && batches > 1 ? withRequest(() => rank(query), share) : rank(query)
-      )
+      batch.map(async (query, offset) => {
+        if (pending === 1) return rank(query);
+        return withCall(() => rank(query), undefined, {
+          concurrency: 1,
+          queries: offset < spareQueries ? 2 : 1,
+          embeddingInputs: offset < spareInputs ? 2 : 1,
+          ...(page && batches > 1 && { pageMs: share }),
+        });
+      })
     );
     for (const result of settled)
       attempts.push(result.status === 'fulfilled' ? result.value : undefined);
