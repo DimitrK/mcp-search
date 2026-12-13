@@ -123,7 +123,7 @@ Supply settings from an operator-controlled launcher. Keep the executable, confi
 
 The [example settings](.env.example) list maximum values. Each call allows four queries of 1,024 UTF-8 bytes each, eight pages, two concurrent requests, 32 MiB of processed text, 2,000 chunks and 32 embedding inputs including retries. Each response permits 2 MiB on the wire and 6 MiB after decompression, including errors. Each page gets 20 seconds and 40 browser requests within a 45-second call. Limit violations stop work.
 
-Settings must be positive integers within these ceilings. The page timeout must fit the call timeout. Concurrency cannot exceed both the query and page limits. Wire capacity cannot exceed decoded capacity. The configured text budget plus concurrency times the sum of wire and twice the decoded capacity must fit `MAX_BUFFER_BYTES` (64 MiB by default). This accounts for payload buffers only. Provide additional memory for Node, DOM workers, DuckDB and Chromium.
+Settings must be positive integers within these ceilings. The page timeout must fit the call timeout. Concurrency cannot exceed both the query and page limits. Wire capacity cannot exceed decoded capacity. Reserve the larger of the text budget and the query count times the decoded capacity. Add concurrency times the sum of wire and twice the decoded capacity. The total must fit `MAX_BUFFER_BYTES` (64 MiB by default). Completed search results and extracted page representations share the text budget. Caller reductions undergo the same checks. This accounts for payload buffers only. Synchronous parsing is limited to fragments of at most 256 UTF-8 bytes with at most eight `<` characters, over 250 ms remaining and no verified browser. This bounds inline parser work while avoiding worker startup for tiny responses. Larger documents, short deadlines and browser rendering use disposable workers for parsing and Markdown conversion. Provide additional memory for Node, DOM workers, DuckDB and Chromium.
 
 ### Environment Variables Reference
 
@@ -835,7 +835,7 @@ const shot = await client.callTool({
 
 The first text block contains `url` (the final URL), optional `requestedUrl` after a redirect, `capture`, encoded `width` and `height`, `bytes`, `truncated`, optional `downscaled`, and `warnings`. The second block is `{type: 'image', mimeType: 'image/jpeg', data: '<base64>'}`. Successful screenshots have no `structuredContent`; failures use the standard error envelope and have no image.
 
-The screenshot is limited to 1.15 million pixels, a 1,568 px longest edge, and 1,500,000 base64 characters. `truncated` means page content exceeded the 4,000 CSS px capture limit; `downscaled` means image dimensions were reduced. A near-uniform frame is retried once and may return `possibly_blank`. The tool blocks private, local, and cloud metadata addresses on navigation and subresource requests. Hostname checks do not prevent DNS rebinding; Chromium is launched with its sandbox disabled in this environment.
+The screenshot is limited to 1.15 million pixels, a 1,568 px longest edge, and 1,500,000 base64 characters. `truncated` means page content exceeded the 4,000 CSS px capture limit; `downscaled` means image dimensions were reduced. A near-uniform frame is retried once and may return `possibly_blank`. The tool blocks private, local, and cloud metadata addresses on navigation and subresource requests. The HTTP guard checks DNS answers at connection time. Browser operations require full Chromium with a verified sandbox. The server checks its runtime sandbox report before using remote content and removes screenshots from discovery if verification permanently fails.
 
 #### `web.readFromPage`
 
@@ -892,7 +892,7 @@ interface FindResults {
 }
 ```
 
-Matches follow document order. A miss returns an empty list and a note. The extraction snapshot is process-local. If a page is known only to the persistent store, `find` re-fetches it once. Subsequent searches reuse the cached snapshot without an HTTP request while it remains in memory. Use `forceRefresh` for a new copy. See the [page reading specification](specification.md#webreadfrompage-behavior) for cache and matching rules.
+Matches follow document order. A miss returns an empty list and a note. The extraction snapshot is process-local. Only public deployments with public inputs, public documents and explicit retention permission can reuse a snapshot. Each read charges the text, headings and metadata again. Without an eligible snapshot, `find` fetches the page even if DuckDB contains an older copy. Use `forceRefresh` for a new copy. See the [page reading specification](specification.md#webreadfrompage-behavior) for cache and matching rules.
 
 ### Tool failures and warnings
 
@@ -906,6 +906,10 @@ A tool-level failure returns `isError: true`. `content[0].text` is JSON containi
 
 | Code | Meaning |
 | --- | --- |
+| `limit_exceeded` | A resource ceiling stopped the operation |
+| `disclosure_denied` | Policy forbids the requested disclosure or retention |
+| `endpoint_denied` | A service pin or operation check failed |
+| `capability_unavailable` | The deployment cannot perform this operation |
 | `invalid_url` | URL cannot be parsed or is not HTTP(S) |
 | `unsupported_scheme` | Unsupported URL scheme such as `file:`, `data:`, `javascript:`, or `ftp:` |
 | `blocked_address` | A page fetch, redirect, screenshot, or screenshot subresource targets a private, local, or cloud metadata address |
@@ -924,7 +928,7 @@ A tool-level failure returns `isError: true`. `content[0].text` is JSON containi
 
 `web.search` retains failed crawls as provider items with an `error` field. Failed provider queries remain as ordered `{ query, error }` entries. If every query fails, the whole call has `all_queries_failed` and includes those query entries. With `minimal: true`, per-item and per-query errors omit `message` while retaining `code`, `status`, and `retryAfterMs` when present. Successful degraded page reads keep `note` and add `warnings: ["embedding_unavailable"]` or `["raw_fallback"]`. Unknown tools and schema-invalid arguments remain protocol errors.
 
-`PageMetadata` contains nullable `title`, `siteName`, `byline`, `publishedAt`, `modifiedAt`, `lang`, and `canonicalUrl`; nullable `wordCount` and `truncated`; and `sources` for the seven declared fields. A source is `json-ld`, `meta`, `inferred`, or `null`. Dates are UTC ISO-8601 strings. The metadata title equals the response title. Search adds the same object to each crawled result when `includeMetadata: true` and `minimal: false`, even when no chunks match. `minimal: true` always omits metadata. Old stored rows return `metadata: null`.
+`PageMetadata` contains nullable `title`, `siteName`, `byline`, `publishedAt`, `modifiedAt`, `lang`, and `canonicalUrl`; nullable `wordCount` and `truncated`; and `sources` for the seven declared fields. A source is `json-ld`, `meta`, `inferred`, or `null`. Dates are UTC ISO-8601 strings. The metadata title equals the response title. Search adds the same object to each crawled result when `includeMetadata: true` and `minimal: false`, even when no chunks match. `minimal: true` always omits metadata. Legacy rows have no verifiable eligibility. A restart or deployment change requires fresh acquisition before the server can reuse a stored record.
 
 ## 🏗️ Contributing
 

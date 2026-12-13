@@ -635,6 +635,8 @@ describe('readFromPage Integration', () => {
         throw new Error(`Expected document to be stored for URL: ${testUrl}`);
       }
 
+      expect(mockUndiciRequest.mock.calls.filter(requestTargetsEmbeddings)).toHaveLength(2);
+      mockUndiciRequest.mockClear();
       // Second request - should use cached content (304 Not Modified)
       mockClientRequest.mockResolvedValueOnce({
         statusCode: 304,
@@ -657,11 +659,11 @@ describe('readFromPage Integration', () => {
 
       // Should return valid response structure (cached content or graceful degradation)
       const parsedCachedContent = parseReadFromPageResult(cachedResult);
-      expect(parsedCachedContent.queries[0].results.length).toBeGreaterThanOrEqual(0);
+      expect(parsedCachedContent.queries[0].results).toHaveLength(1);
 
       // Should have fewer HTTP calls (no content re-embedding)
       const embeddingCalls = mockUndiciRequest.mock.calls.filter(requestTargetsEmbeddings);
-      expect(embeddingCalls.length).toBeLessThanOrEqual(2); // Only query embedding
+      expect(embeddingCalls).toHaveLength(1); // Only query embedding
     });
 
     it('should handle forceRefresh correctly', async () => {

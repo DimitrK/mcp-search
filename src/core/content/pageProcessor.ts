@@ -89,6 +89,7 @@ async function isolated(job: Job | SpaJob): Promise<Processed | ExtractionResult
             .catch(fail);
         } else if (message.kind === 'result') resolve(message.value);
         else if (message.kind === 'limit') reject(new ControlError('limit_exceeded'));
+        else if ('spa' in job) reject(new BrowserFailureError());
         else fail();
       });
     });
@@ -139,7 +140,7 @@ export async function preparePage(html: string, url: string, find: boolean, maxT
   const inline =
     Buffer.byteLength(html) <= 256 &&
     (html.match(/</g)?.length ?? 0) <= 8 &&
-    scope().end - performance.now() > 1000 &&
+    scope().end - performance.now() > 250 &&
     !capabilityState().capabilities.browserExtraction;
   requireLimit(job.maxText > 0 && (find || job.maxChunks > 0));
   const result = await (

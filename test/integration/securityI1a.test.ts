@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { clearEnvironmentCache, getEnvironment } from '../../src/config/environment';
 import { createLogger, generateCorrelationId } from '../../src/utils/logger';
-import { authorizeEndpoints, flows, admitRecord } from '../../src/core/security/policy';
+import { providers, authorizeEndpoints, flows, admitRecord } from '../../src/core/security/policy';
 import { serviceRequest } from '../../src/core/security/fetchGuard';
 import { scope, withCall, withPage, Budget, browserRequest } from '../../src/core/security/budget';
 import { capabilityState, probeBrowser, withBrowser } from '../../src/core/security/capabilities';
@@ -30,6 +30,16 @@ import { mcpServer } from '../../src/mcp/mcpServer';
 import { TimeoutError } from '../../src/mcp/errors';
 import type { BrowserContext, Route } from 'playwright';
 import { chromium } from 'playwright';
+import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
+import { Worker } from 'node:worker_threads';
+import { preparePage } from '../../src/core/content/pageProcessor';
+import { WorkerDuckDbPool } from '../../src/core/vector/store/workerPool';
+import { DuckDbPool } from '../../src/core/vector/store/pool';
+import { getAllChunksByUrl, similaritySearch } from '../../src/core/vector/store/chunks';
+import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
+import { dbRun, closeDb } from '../../src/core/vector/store/worker/db-client';
+import * as spa from '../../src/core/content/extractors/spaExtractor';
+import * as headings from '../../src/core/content/extractors/textHeadings';
 
 jest.mock('playwright', () => ({ chromium: { launch: jest.fn() } }));
 const original = process.env;
@@ -196,7 +206,6 @@ test('operator bounds, memory and time combinations, caller reductions and snaps
     b.charge(key, b.limits[key]);
     expect(() => b.charge(key)).toThrow('limit_exceeded');
   }
-  expect(() => b.image(1150001, 1)).toThrow();
 });
 test('a configured Ollama operation accepts only embeddings, never a page URL or proxy request', async () => {
   const requests: string[] = [];
@@ -506,12 +515,15 @@ test('large DOM processing is terminated on expiry and the next invocation fetch
     hits++;
     res.end('<article>' + 'needle sentence. '.repeat(2400) + '</article>');
   }, true);
+  const termination = jest.spyOn(Worker.prototype, 'terminate');
   configure({ REQUEST_TIMEOUT_MS: '150' });
   expect(
     body(await handleReadFromPage({ url, find: { pattern: 'needle' } }, logger)).error.code
   ).toBe('timeout');
+  expect(termination.mock.contexts.map(worker => worker.threadId)).toEqual([-1]);
   configure();
   const next = body(await handleReadFromPage({ url, find: { pattern: 'needle' } }, logger));
+  expect(termination.mock.contexts.map(worker => worker.threadId)).toEqual([-1, -1]);
   expect(next.totalMatches).toBe(2400);
   expect(hits).toBe(2);
   expect(getPageText(url + '/')).toBeUndefined();
@@ -677,7 +689,6 @@ test('round nested acquisitions spend a page each and reductions constrain the p
   );
 });
 
-import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
 test('round direct similarity validates the whole batch and shares embedding inputs', async () => {
   let hits = 0;
   const endpoint = await fixture((_req, res) => {
@@ -744,10 +755,6 @@ test('round late 503 preserves lexical fallback', async () => {
   ).resolves.toBe('lexical');
 });
 
-import { Worker } from 'node:worker_threads';
-import { preparePage } from '../../src/core/content/pageProcessor';
-import { WorkerDuckDbPool } from '../../src/core/vector/store/workerPool';
-import { DuckDbPool } from '../../src/core/vector/store/pool';
 test.each([300, 40000])('round DOM worker exits before timeout is returned (%i)', async n => {
   const termination = jest.spyOn(Worker.prototype, 'terminate');
   const started = performance.now();
@@ -895,8 +902,6 @@ test('round permanent runtime sandbox loss changes discovery', async () => {
   expect(notify).toHaveBeenCalledTimes(1);
 });
 
-import { getAllChunksByUrl, similaritySearch } from '../../src/core/vector/store/chunks';
-import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
 test('round a title cannot enter or leave a snapshot outside the text budget', async () => {
   const url =
     (await fixture(
@@ -1010,7 +1015,6 @@ test('round public deployment cannot serve legacy rows or embed their queries', 
   }
 });
 
-import { dbRun, closeDb } from '../../src/core/vector/store/worker/db-client';
 test.each(['thread', 'process'])('round %s worker errors never expose SQL', async mode => {
   const data = await mkdtemp(join(process.cwd(), '.worker-'));
   configure({
@@ -1066,3 +1070,221 @@ test.each([true, false])(
     });
   }
 );
+
+test.each([200, 503])(
+  'wire-only overflow on HTTP %i with decoded capacity remaining',
+  async status => {
+    const url = await fixture((_req, res) => res.writeHead(status).end(Buffer.alloc(1025)), true);
+    configure({ MAX_WIRE_BYTES: '1024', MAX_DECOMPRESSED_BYTES: '2048' });
+    await expect(fetchUrl(url)).rejects.toMatchObject({ reason: 'limit_exceeded' });
+  }
+);
+test.each([
+  [1150001, 1],
+  [1, 1500001],
+])('image size rejects %i pixels and %i bytes with four slots free', (pixels, bytes) => {
+  const budget = new Budget();
+  expect(() => budget.image(pixels, bytes)).toThrow('limit_exceeded');
+  expect(budget.used.images).toBe(0);
+  budget.image(1150000, 1500000);
+  expect(budget.used.images).toBe(1);
+});
+test.each(['google', 'brave', 'duckduckgo', 'tavily'] as const)(
+  'strict search shape rejects extra %s payload before transport',
+  async op => {
+    let hits = 0;
+    const endpoint = await fixture((_req, res) => {
+      hits++;
+      res.end('{}');
+    });
+    configure({
+      SEARCH_PROVIDER: op,
+      SEARCH_PROVIDER_URL: endpoint,
+      ALLOW_SEARCH_DISCLOSURE: 'true',
+    });
+    await authorizeEndpoints();
+    const params = {
+      google: {
+        q: 'x',
+        num: '1',
+        key: original.SEARCH_ENGINE_API_KEY!,
+        cx: original.GOOGLE_SEARCH_ENGINE_ID!,
+      },
+      brave: { q: 'x', count: '1' },
+      duckduckgo: { q: 'x', format: 'json', no_html: '1', skip_disambig: '1' },
+      tavily: { query: 'x', topic: 'general', search_depth: 'basic', max_results: 1 },
+    };
+    const submit = (extra: Record<string, string>) => {
+      if (op === 'tavily')
+        return serviceRequest(
+          providers.tavily,
+          { method: 'POST', body: JSON.stringify({ ...params.tavily, ...extra }) },
+          op
+        );
+      return serviceRequest(
+        providers[op] + '?' + new URLSearchParams({ ...params[op], ...extra }),
+        { method: 'GET' },
+        op
+      );
+    };
+    await withCall(async () => {
+      await expect(submit({ url: 'hidden' })).rejects.toThrow('endpoint_denied');
+      expect(hits).toBe(0);
+      expect((await submit({})).statusCode).toBe(200);
+    });
+    expect(hits).toBe(1);
+  }
+);
+
+test('round release documentation covers sandbox, retention and control errors', async () => {
+  const readme = await (await import('node:fs/promises')).readFile('README.md', 'utf8');
+  expect(readme).not.toMatch(
+    /sandbox disabled|Old stored rows return|Subsequent searches reuse the cached snapshot/
+  );
+  for (const code of [
+    'endpoint_denied',
+    'disclosure_denied',
+    'capability_unavailable',
+    'limit_exceeded',
+  ])
+    expect(readme).toContain('| `' + code + '` |');
+});
+test('round a delayed 503 still returns a lexical page within 600ms', async () => {
+  const page = await fixture((_req, res) => res.end('<main>needle visible</main>'), true);
+  let submissions = 0;
+  const endpoint = await fixture(async (_req, res) => {
+    submissions++;
+    await wait(250);
+    res.writeHead(503).end('{}');
+  });
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, REQUEST_TIMEOUT_MS: '600' });
+  await authorizeEndpoints();
+  const result = body(await handleReadFromPage({ url: page, query: 'needle' }, logger));
+  expect(submissions).toBe(1);
+  expect(result.queries[0].results[0].text).toContain('visible');
+  expect(result.warnings).toContain('embedding_unavailable');
+});
+
+test('page waits for outstanding socket DNS and refuses late connection', async () => {
+  let complete = false;
+  let hits = 0;
+  const endpoint = (
+    await fixture((_req, res) => {
+      hits++;
+      res.end('{}');
+    })
+  ).replace('127.0.0.1', 'service.test');
+  const lookup = jest.spyOn(dns as { lookup: LookupFunction }, 'lookup');
+  lookup.mockImplementation((_host, _options, done) =>
+    done(null, [{ family: 4, address: '127.0.0.1' }])
+  );
+  configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint });
+  await authorizeEndpoints();
+  lookup.mockImplementation((_host, _options, done) => {
+    setTimeout(() => {
+      complete = true;
+      done(null, [{ family: 4, address: '127.0.0.1' }]);
+    }, 80);
+  });
+  await expect(
+    withCall(() => embedder(endpoint).embed(['approved']), undefined, { callMs: 30 })
+  ).rejects.toThrow(TimeoutError);
+  expect(complete).toBe(true);
+  expect(hits).toBe(0);
+});
+test('browser route cancellation drains before the page returns', async () => {
+  let route!: (route: Route) => Promise<void>;
+  let cancelled = false;
+  const context = {
+    on: jest.fn(),
+    routeWebSocket: async () => {},
+    route: async (_: string, handle: typeof route) => {
+      route = handle;
+    },
+  } as unknown as BrowserContext;
+  await withPage(async () => {
+    await guardBrowserContext(context);
+    void route({
+      request: () => ({ method: () => 'POST' }),
+      abort: async () => {
+        await wait(60);
+        cancelled = true;
+      },
+    } as unknown as Route);
+  });
+  expect(cancelled).toBe(true);
+});
+test('cached headings spend text allowance even for a literal miss', async () => {
+  const url =
+    (await fixture(
+      (_req, res) =>
+        res.end('<article><h2>Topic</h2><p>' + 'needle '.repeat(21) + '</p></article>'),
+      true
+    )) + '/';
+  configure({ ...trusted, ALLOW_RETENTION: 'true' });
+  const read = () => handleReadFromPage({ url, find: { pattern: 'absent' } }, logger);
+  await read();
+  const page = getPageText(url)!;
+  expect(page.headings[0].text).toBe('Topic');
+  expect(
+    body(await withCall(read, undefined, { textBytes: Buffer.byteLength(page.text) })).error?.code
+  ).toBe('limit_exceeded');
+});
+test('completed provider payloads remain charged for later batches', async () => {
+  const endpoint = await fixture((_req, res) =>
+    res.end(JSON.stringify({ items: [], message: 'x'.repeat(500) }))
+  );
+  configure({
+    ALLOW_SEARCH_DISCLOSURE: 'true',
+    SEARCH_PROVIDER_URL: endpoint,
+    MAX_TEXT_BYTES: '1600',
+    CONCURRENCY: '1',
+  });
+  await authorizeEndpoints();
+  const result = body(
+    await handleWebSearch({ query: ['one', 'two'], enableSimilaritySearch: false }, logger)
+  );
+  expect(result.queries[0].result).toBeDefined();
+  expect(result.queries[1].error.code).toBe('limit_exceeded');
+});
+
+test('SPA conversion and visibility parsing stay off the parent thread', async () => {
+  const convert = jest.spyOn(headings, 'convertWithTextHeadings');
+  const visible = jest.spyOn(spa, 'getVisibleHtmlTextLength');
+  const b = fakeBrowser(
+    jest
+      .fn()
+      .mockResolvedValue(
+        'Seccomp-BPF sandbox Yes\nPID namespaces Yes\nYou are adequately sandboxed.'
+      )
+  );
+  const text = 'rendered '.repeat(100);
+  const html = '<article><p>' + text + '</p></article>';
+  b.newContext = jest.fn().mockResolvedValue({
+    on: jest.fn(),
+    routeWebSocket: jest.fn(),
+    route: jest.fn(),
+    addInitScript: jest.fn(),
+    newPage: async () => ({
+      goto: jest.fn(),
+      waitForTimeout: jest.fn(),
+      evaluate: jest
+        .fn()
+        .mockResolvedValueOnce(html)
+        .mockResolvedValueOnce({
+          markedText: text,
+          cleanedHtml: html,
+          contentLength: text.length,
+          sectionPaths: [],
+        }),
+    }),
+  });
+  jest.mocked(chromium.launch).mockResolvedValue(b);
+  await probeBrowser();
+  const result = await spa.extractWithSpa('<div id="root"></div>', {
+    url: 'https://example.test/',
+  });
+  expect(result.markdownContent).toContain('rendered');
+  expect(convert).not.toHaveBeenCalled();
+  expect(visible).not.toHaveBeenCalled();
+});

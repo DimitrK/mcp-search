@@ -120,11 +120,11 @@ export async function withBrowser<T>(work: (browser: Browser) => Promise<T>) {
     throw new ControlError('capability_unavailable');
   const { signal } = scope();
   checkDeadline();
-  let launching: Promise<Browser>;
+
   let closing: Promise<void> | undefined;
   const close = () => (closing ??= launching.then(browser => browser.close()).catch(() => {}));
   signal.addEventListener('abort', close, { once: true });
-  launching = launch(Math.max(1, Math.min(10000, scope().end - performance.now())));
+  const launching = launch(Math.max(1, Math.min(10000, scope().end - performance.now())));
   try {
     const env = getEnvironment();
     let browser: Browser;

@@ -92,9 +92,6 @@ function resolveWorkerPath() {
     }
   }
 
-  const mainModuleWorkerPath = mainModuleDir
-    ? join(mainModuleDir, 'core', 'vector', 'store', 'worker', 'db-worker.js')
-    : null;
   throw new Error('database_worker_missing');
 }
 
