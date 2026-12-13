@@ -220,9 +220,10 @@ function timed<T>(
   work: () => Promise<T>,
   parent?: AbortSignal,
   page?: Scope['page'],
-  extra?: AbortSignal
+  extra?: AbortSignal,
+  drainInParent = false
 ): Promise<T> {
-  const task = runTimed(budget, ms, work, parent, page, extra);
+  const task = runTimed(budget, ms, work, parent, page, extra, drainInParent);
   return scopes.getStore() ? track(task) : task;
 }
 
@@ -232,7 +233,8 @@ async function runTimed<T>(
   work: () => Promise<T>,
   parent?: AbortSignal,
   page?: Scope['page'],
-  extra?: AbortSignal
+  extra?: AbortSignal,
+  drainInParent = false
 ) {
   const controller = new AbortController();
   const end = Math.min(performance.now() + ms, scopes.getStore()?.end ?? Infinity);
@@ -265,9 +267,15 @@ async function runTimed<T>(
     parent?.removeEventListener('abort', cancel);
     controller.abort(completed);
     try {
-      if (current.pending?.size || current.cleanupFailed) await drain(current);
+      if (current.pending?.size || current.cleanupFailed) {
+        // Settle search results on expiry. The enclosing call still owns
+        // the bounded release barrier and propagates cleanup failures.
+        if (drainInParent) track(drain(current));
+        else await drain(current);
+      }
     } finally {
-      if (current.startup?.size) await Promise.allSettled(current.startup);
+      // trackStartup already registers each native open with every ancestor.
+      if (!drainInParent && current.startup?.size) await Promise.allSettled(current.startup);
     }
   }
 }
@@ -474,7 +482,7 @@ export async function settleQueryBatch<T>(
       if (rate) requireLimit(child.remaining('queries') > 0);
       if (durationMs <= 0) throw new TimeoutError('timeout', 0);
       if (rate) await rate.reserve(child);
-      return timed(child, durationMs, () => work(query, index), signal, page);
+      return timed(child, durationMs, () => work(query, index), signal, page, undefined, !page);
     };
   });
   const settled: PromiseSettledResult<T>[] = queries.map(() => ({

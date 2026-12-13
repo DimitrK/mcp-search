@@ -236,12 +236,11 @@ export async function handleWebSearch(
       };
     });
 
-    // A progress sink failing after acceptance cannot revoke a result.
-    try {
-      await context?.sendProgress(100, 100, 'completed');
-    } catch (error) {
-      if (!accepted.size) throw error;
-    }
+    // Completion is advisory. Neither a stalled sink nor a rejected
+    // notification can revoke an accepted result.
+    const notify = async () => context?.sendProgress(100, 100, 'completed');
+    if (accepted.size) void notify().catch(() => {});
+    else await notify();
     if (enhancedResults.length > 0 && enhancedResults.every(entry => entry.error)) {
       return toolErrorResult(undefined, { code: 'all_queries_failed' }, enhancedResults);
     }
