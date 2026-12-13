@@ -1120,7 +1120,7 @@ describe('I1b ordering and capacity', () => {
           conditions: ['withheld'],
           returnedSources: 1,
         });
-        expect(reply.structuredContent.delivery.withheldSources).toBeGreaterThan(0);
+        expect(reply.structuredContent.delivery.withheldSources).toBe(3);
       }
     }
   );
@@ -1142,6 +1142,13 @@ describe('I1b ordering and capacity', () => {
     const plain = await searchFixture([[a]], {});
     Object.assign(a.refs[0], { sectionPath: [] });
     expect(await searchFixture([[a]], {})).toEqual(plain);
+  });
+
+  test('#47 identical provider copies are ordered by delivered evidence only', async () => {
+    const copies = ['a', 'b'].map(id => link('A', 24, [ref(id)], 0.995));
+    const [forward, reverse] = await orders([copies], {});
+    expect(winners(forward)).toBe('ab');
+    expect(reverse).toEqual(forward);
   });
 
   test('#52 duplicate reference paths with crossed titles select aa in both orders', async () => {
@@ -1236,7 +1243,9 @@ function shortPrefix(actual: Item[][], full: Item[][], pool: number, source: num
     return 'opening';
   const bySource = new Map<string, number>();
   const cost = evidence(
-    { queries: actual.map(items => ({ query: '', result: { provider: 'tavily', items } })) },
+    {
+      queries: actual.map(items => ({ query: '', result: { provider: 'tavily' as const, items } })),
+    },
     bySource
   );
   for (const [i, group] of actual.entries())
@@ -1273,14 +1282,15 @@ test('seeded settlement order and maximal prefixes at every capacity', async () 
       const bare = groups.map(group =>
         group.map(e => ({ ...e, refs: e.refs.map(({ sectionPath: _, ...c }) => c) }))
       );
-      const unlimited = await searchFixture(bare, {}, { enrich });
+      const mandatory = await searchFixture(bare, {}, { enrich });
+      const cost = evidence(mandatory.structuredContent.payload);
+      const unlimited = await searchFixture(groups, {}, { enrich });
       const full = byQuery(unlimited);
       expect(unlimited.structuredContent.delivery.budgetTruncated).toBeFalsy();
-      const cost = evidence(unlimited.structuredContent.payload);
       const ceiling =
         cost.tokens +
         groups.flat().reduce((n, e) => n + e.refs.filter(c => c.sectionPath).length, 0);
-      let ranking: string | undefined;
+      const ranking = JSON.stringify(trace.mock.results.at(-1)?.value);
       for (let pool = 0; pool <= ceiling; pool++) {
         jest.clearAllMocks();
         const errors = new Set<string>();
@@ -1293,7 +1303,6 @@ test('seeded settlement order and maximal prefixes at every capacity', async () 
           const result = trace.mock.results.at(-1);
           if (result?.type !== 'return') throw new Error('missing rank trace');
           const bytes = JSON.stringify(result.value);
-          ranking ??= bytes;
           if (bytes !== ranking) errors.add('rank');
           const actual = byQuery(reply);
           if (!prefixOf(actual, full)) errors.add('prefix');
