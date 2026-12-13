@@ -77,7 +77,6 @@ async function findResponse(
   context?: HandlerContext
 ) {
   const result = findOnPage(page, find);
-  scope().budget.charge('textBytes', textBytes(result.matches));
   const response: FindPageOutputType = {
     url: input.url,
     title: page.metadata.title,
@@ -85,6 +84,7 @@ async function findResponse(
     ...(page.raw && { warnings: ['raw_fallback'], note: page.note }),
     ...result,
   };
+  scope().budget.charge('textBytes', textBytes(response));
   await context?.sendProgress(100, 100, 'completed');
   return { content: [{ type: 'text' as const, text: JSON.stringify(response) }] };
 }

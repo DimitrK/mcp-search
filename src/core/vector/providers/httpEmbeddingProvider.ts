@@ -86,6 +86,10 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
       const results: number[][] = [];
       for (const batch of this.createBatches(texts)) {
         const batchResult = await withTiming(log, 'embedding.batch', () => this.embedBatch(batch));
+        // Retained vector arrays share the text reservation with other payloads.
+        // Subsequent batches replace the two adjoining brackets with one comma.
+        const bytes = Buffer.byteLength(JSON.stringify(batchResult)) - (results.length ? 1 : 0);
+        budget.charge('textBytes', bytes);
         results.push(...batchResult);
       }
       return results;

@@ -20,6 +20,7 @@ import { guardBrowserContext } from '../../src/core/content/extractors/browserCo
 import { handleReadFromPage, handleWebSearch } from '../../src/handlers';
 import { fetchUrl } from '../../src/core/content/httpContentFetcher';
 import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPersist';
+import { textBytes } from '../../src/core/content/textBytes';
 import { getPageText } from '../../src/core/content/pageTextCache';
 import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
 import * as documents from '../../src/core/vector/store/documents';
@@ -566,6 +567,52 @@ test('embedding retries and successive batches cannot exceed the input ceiling',
     expect(scope().budget.used.embeddingInputs).toBe(2);
   });
   expect(hits).toBe(1);
+});
+
+test('cached find charges the separate title alongside returned metadata', async () => {
+  const title = 'x'.repeat(500);
+  const url =
+    (await fixture(
+      (_req, res) => res.end('<title>' + title + '</title><article>needle</article>'),
+      true
+    )) + '/';
+  configure({ ...trusted, ALLOW_RETENTION: 'true' });
+  const read = () =>
+    handleReadFromPage({ url, find: { pattern: 'absent' }, includeMetadata: true }, logger);
+  const response = body(await read());
+  expect(response).toMatchObject({ title, metadata: { title }, matches: [] });
+  const total = getPageText(url)!.bytes + textBytes(response);
+  expect(body(await withCall(read, undefined, { textBytes: total }))).toEqual(response);
+  expect(body(await withCall(read, undefined, { textBytes: total - 1 })).error?.code).toBe(
+    'limit_exceeded'
+  );
+});
+test('retained vectors accumulate across individually valid batches', async () => {
+  let hits = 0;
+  const endpoint = await fixture((_req, res) => {
+    hits++;
+    res.end(JSON.stringify({ data: [{ index: 0, embedding: Array(1536).fill(1) }] }));
+  });
+  configure({
+    ...trusted,
+    EMBEDDING_SERVER_URL: endpoint,
+    MAX_QUERIES: '1',
+    CONCURRENCY: '1',
+    MAX_WIRE_BYTES: '4096',
+    MAX_DECOMPRESSED_BYTES: '4096',
+    MAX_TEXT_BYTES: '4096',
+    MAX_BUFFER_BYTES: '16384',
+  });
+  await authorizeEndpoints();
+  const provider = new HttpEmbeddingProvider({
+    type: 'http',
+    serverUrl: endpoint,
+    apiKey: original.EMBEDDING_SERVER_API_KEY,
+    modelName: original.EMBEDDING_MODEL_NAME,
+    batchSize: 1,
+  });
+  await expect(provider.embed(Array(8).fill('a'))).rejects.toThrow('limit_exceeded');
+  expect(hits).toBe(2);
 });
 
 test.each(['google', 'brave', 'duckduckgo', 'tavily'] as const)(
@@ -1223,12 +1270,16 @@ test('cached headings spend text allowance even for a literal miss', async () =>
     )) + '/';
   configure({ ...trusted, ALLOW_RETENTION: 'true' });
   const read = () => handleReadFromPage({ url, find: { pattern: 'absent' } }, logger);
-  await read();
+  const response = body(await read());
   const page = getPageText(url)!;
-  expect(page.headings[0].text).toBe('Topic');
-  expect(
-    body(await withCall(read, undefined, { textBytes: Buffer.byteLength(page.text) })).error?.code
-  ).toBe('limit_exceeded');
+  expect(page.headings.map(h => h.text)).toEqual(['Topic']);
+  const withoutHeading = textBytes([page.text, page.metadata, page.note, response]);
+  expect(body(await withCall(read, undefined, { textBytes: withoutHeading + 5 }))).toEqual(
+    response
+  );
+  expect(body(await withCall(read, undefined, { textBytes: withoutHeading })).error?.code).toBe(
+    'limit_exceeded'
+  );
 });
 test('completed provider payloads remain charged for later batches', async () => {
   const endpoint = await fixture((_req, res) =>
