@@ -265,7 +265,7 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
     } else {
       const parsed = tavily.safeParse(data);
       if (!parsed.success) deny();
-      budget.queries(parsed.data.query);
+      admit = () => budget.queries(parsed.data.query);
     }
     body = JSON.stringify(data);
     headers.Authorization =
@@ -294,7 +294,7 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
       deny();
     if (op === 'brave') headers['X-Subscription-Token'] = env.SEARCH_ENGINE_API_KEY!;
     headers.Accept = 'application/json';
-    budget.queries(params.q);
+    admit = () => budget.queries(params.q);
     target.search = url.search;
   }
   return {
