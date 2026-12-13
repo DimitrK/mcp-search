@@ -57,54 +57,66 @@ afterEach(async () => {
 });
 
 test('301 resolves a root-relative Location and decodes the final gzip body', async () => {
+  const paths: string[] = [];
   const origin = await serve((req, res) => {
+    paths.push(req.url!);
     if (req.url === '/text-splitter') {
       res.writeHead(301, { location: '/text-splitter/latest/text_splitter/' }).end('moved');
     } else {
-      res.writeHead(200, { 'content-encoding': 'gzip' }).end(gzipSync(req.url!));
+      res.writeHead(200, { 'content-encoding': 'gzip' }).end(gzipSync('reached'));
     }
   });
 
   await expect(fetchUrl(`${origin}/text-splitter`)).resolves.toMatchObject({
     statusCode: 200,
-    bodyText: '/text-splitter/latest/text_splitter/',
+    bodyText: 'reached',
   });
+  expect(paths).toEqual(['/text-splitter', '/text-splitter/latest/text_splitter/']);
 });
 
 test('302 follows an absolute same-origin URL without waiting for the redirect body', async () => {
+  const paths: string[] = [];
   const origin = await serve((req, res) => {
+    paths.push(req.url!);
     if (req.url === '/start') {
       res.writeHead(302, { location: `${origin}/page?q=1#heading` });
       res.write('unused redirect body');
     } else {
-      res.end(req.url);
+      res.end('reached');
     }
   });
 
   await expect(fetchUrl(`${origin}/start`, { timeoutMs: 1000 })).resolves.toMatchObject({
     statusCode: 200,
-    bodyText: '/page?q=1',
+    bodyText: 'reached',
   });
+  expect(paths).toEqual(['/start', '/page?q=1']);
 });
 
 test('302 requests the absolute target on the second server', async () => {
-  const target = await serve((req, res) => res.end(`second server ${req.url}`));
+  const targetPaths: string[] = [];
+  const target = await serve((req, res) => {
+    targetPaths.push(req.url!);
+    res.end('second server');
+  });
   const origin = await serve((req, res) => {
     if (req.url === '/start') res.writeHead(302, { location: `${target}/page` });
     res.end('first server');
   });
 
   await expect(fetchUrl(`${origin}/start`)).resolves.toMatchObject({
-    bodyText: 'second server /page',
+    bodyText: 'second server',
   });
+  expect(targetPaths).toEqual(['/page']);
 });
 
 test('an A-B loop stops after exactly three redirects', async () => {
   const paths: string[] = [];
   const origin = await serve((req, res) => {
     paths.push(req.url!);
-    const next = req.url === '/a' ? '/b' : '/a';
-    res.writeHead(302, { location: origin + next }).end();
+    if (req.url === '/a') res.writeHead(302, { location: `${origin}/b` });
+    else res.writeHead(302, { location: `${origin}/a` });
+    res.end();
   });
 
   await expect(fetchUrl(`${origin}/a`)).rejects.toThrow(/too many redirects.*3/i);
@@ -153,10 +165,16 @@ test('a redirected host is checked again when DNS rebinds on the next hop', asyn
 });
 
 test('three hops resolve protocol-relative and path-relative URLs at each step', async () => {
+  const paths: string[] = [];
   const target = await serve((req, res) => {
-    if (req.url === '/docs/v1/start') res.writeHead(307, { location: '../latest/page' });
-    if (req.url === '/docs/latest/page') res.writeHead(308, { location: 'end?lang=en' });
-    res.end(req.url);
+    paths.push(req.url!);
+    if (req.url === '/docs/v1/start') {
+      res.writeHead(307, { location: '../latest/page' }).end();
+    } else if (req.url === '/docs/latest/page') {
+      res.writeHead(308, { location: 'end?lang=en' }).end();
+    } else {
+      res.end('reached');
+    }
   });
   const origin = await serve((_req, res) => {
     res.writeHead(302, { location: `//${new URL(target).host}/docs/v1/start` }).end();
@@ -164,8 +182,9 @@ test('three hops resolve protocol-relative and path-relative URLs at each step',
 
   await expect(fetchUrl(origin)).resolves.toMatchObject({
     statusCode: 200,
-    bodyText: '/docs/latest/end?lang=en',
+    bodyText: 'reached',
   });
+  expect(paths).toEqual(['/docs/v1/start', '/docs/latest/page', '/docs/latest/end?lang=en']);
 });
 
 async function expectRedirectHttpError(url: string, status: number) {
@@ -190,20 +209,28 @@ test('a malformed Location preserves the 302 status in both error channels', asy
 });
 
 test('exhausting the hop limit preserves the last redirect status in both error channels', async () => {
+  const paths: string[] = [];
+  const locations = ['/1', '/2', '/3', '/4'];
   const origin = await serve((req, res) => {
-    const step = Number(req.url!.slice(1));
-    res.writeHead(step === 3 ? 302 : 307, { location: `/${step + 1}` }).end();
+    const step = paths.length;
+    paths.push(req.url!);
+    if (step < locations.length) {
+      res.writeHead(step === 3 ? 302 : 307, { location: locations[step] });
+    }
+    res.end();
   });
 
   await expectRedirectHttpError(`${origin}/0`, 302);
+  expect(paths).toEqual(['/0', '/1', '/2', '/3']);
 });
 
 test('a fourth redirect fails without requesting its target', async () => {
   const paths: string[] = [];
+  const locations = ['/1', '/2', '/3', '/4'];
   const origin = await serve((req, res) => {
+    const step = paths.length;
     paths.push(req.url!);
-    const step = Number(req.url!.slice(1));
-    if (step < 4) res.writeHead(302, { location: `${origin}/${step + 1}` });
+    if (step < locations.length) res.writeHead(302, { location: origin + locations[step] });
     res.end('end');
   });
 
