@@ -31,3 +31,33 @@ A separate CPU profile between the second and third series used 10,000 calls per
 | Third median | | | | **+32.93%** | failed latency gate | | |
 
 The literal offset remained 33 UTF-16 code units throughout. Each run checked that measured calls did not trigger a new fetch.
+
+## Round 1 frozen comparison
+
+The unchanged `I1B=1 node test/performance/i1a-offline.mjs` ran on Node 26.12.1 after the candidate Jest and mutation processes exited. The machine is shared and other jobs were active. The candidate was `abc4243` with production code unchanged since `ad6526d`. Each paired change compares the 950th sorted call of 1,000 per revision after 200 warmups. The release gate uses the middle of those five changes. The table shows baseline / candidate for all paired counts.
+
+| Pair | 47beb0b p95 (ms) | Candidate p95 (ms) | Change | Tasks / 12 | Calls | Peak tokens | UTF-16 offset |
+| ---: | ---: | ---: | ---: | --- | --- | --- | --- |
+| 1 | 0.362552 | 0.373636 | +3.057217% | 12 / 12 | 12 / 12 | 49 / 90 | 33 / 33 |
+| 2 | 0.310925 | 0.341843 | +9.943877% | 12 / 12 | 12 / 12 | 49 / 90 | 33 / 33 |
+| 3 | 0.376844 | 0.380636 | +1.006252% | 12 / 12 | 12 / 12 | 49 / 90 | 33 / 33 |
+| 4 | 0.498473 | 0.442762 | -11.176333% | 12 / 12 | 12 / 12 | 49 / 90 | 33 / 33 |
+| 5 | 0.304509 | 0.311801 | +2.394675% | 12 / 12 | 12 / 12 | 49 / 90 | 33 / 33 |
+
+**Median paired p95 change +2.394675%**. The 15% latency gate passed. All five pairs are included. Every measured call reused the eligible cached page. All pairs also passed the task, call-count, offset and envelope checks.
+
+## Round 1 response costs
+
+The review and candidate diagnostics each sampled 5,000 cached literal calls. The candidate used a disposable instrumented copy of the offline harness with the same literal fixture. The timings below are medians in microseconds, measured inside publication. They exclude transport, client parsing and other handler work.
+
+| Stage | Review at d46e845 | Candidate | Reduction |
+| --- | ---: | ---: | ---: |
+| Envelope and capability lookup | 2.916 | 1.167 | 1.749 |
+| Validation and source linkage | 24.793 | 11.375 | 13.418 |
+| Body serialization and text construction | 11.958 | 5.834 | 6.124 |
+| Output construction and size measurement | 18.959 | 2.625 | 16.334 |
+| Evidence count | 2.042 | 1.750 | 0.292 |
+
+The ordinary envelope was already reused. The new path also reuses validated, deeply frozen server fields and their serialized prefix. A new capability snapshot gets its own validation and framing measurement. Each request still parses the strict literal payload and checks source eligibility and linkage. Other final bodies use the full strict result schema. The size calculation counts two copies of the UTF-8 JSON, one extra byte per quote and backslash in the outer text string, and the exact wrapper, metadata, image and error fields. This removes a second traversal of the payload solely to measure it.
+
+The instrumented diagnostic pair measured p95 of 0.292551 ms and 0.310343 ms (+6.08%). Both variants completed 12 tasks in 12 first-pass calls at offset 33. Their largest metadata estimates were 49 and 90 tokens. This diagnostic uses a different sample count and is excluded from the five-pair gate.
