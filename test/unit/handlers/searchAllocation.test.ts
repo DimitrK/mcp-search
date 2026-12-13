@@ -1,4 +1,5 @@
 import { test, expect, jest } from '@jest/globals';
+import { ControlError, HttpStatusError } from '../../../src/core/errors';
 import { withCall } from '../../../src/core/security/budget';
 import { handleWebSearch } from '../../../src/handlers/webSearch';
 import { loadPage } from '../../../src/handlers/readFromPage';
@@ -72,6 +73,7 @@ async function searchFixture(
     enrich?: boolean;
     display?: boolean;
     provider?: SearchProviderName;
+    failures?: Map<string, Error>;
   } = {}
 ) {
   const provider = options.provider ?? 'tavily';
@@ -84,6 +86,8 @@ async function searchFixture(
   });
   MockedCreateSearchProvider.mockReturnValue({ name: provider, displayName: provider, search });
   mockLoadPage.mockImplementation(async ({ url, query }) => {
+    const failure = options.failures?.get(url);
+    if (failure) throw failure;
     const entry = groups[qs.indexOf(String(query))].find(x => x.raw.link === url)!;
     return page(url, String(query), entry.refs);
   });
@@ -493,3 +497,186 @@ test('#24 a provider tie pays for the other query’s preference even at a lower
   const loose = await reversed(groups, { sourceTokens: 308, evidenceTokens: 315 });
   expect([tight.ids, loose.ids]).toEqual(['a', '0b']);
 });
+
+type Reply = Awaited<ReturnType<typeof searchFixture>>;
+function items(reply: Reply, query = 0) {
+  return (reply.structuredContent.payload as SearchPayload).queries[query].result!.items;
+}
+function winners(reply: Reply) {
+  return (reply.structuredContent.payload as SearchPayload).queries
+    .map(q =>
+      q
+        .result!.items.flatMap(
+          i => i.inPageMatchingReferences?.relevantChunks.map(c => c.id[0]) ?? []
+        )
+        .join('')
+    )
+    .join('/');
+}
+async function orders(
+  groups: Entry[][],
+  limits: Options,
+  options: Parameters<typeof searchFixture>[2] = {}
+) {
+  const forward = await searchFixture(groups, limits, options);
+  const backward = await searchFixture(
+    groups.map(g => [...g].reverse()),
+    limits,
+    {
+      ...options,
+      queryOrder: [...groups.keys()].reverse(),
+    }
+  );
+  for (const result of [forward, backward]) {
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+    expect(result.structuredContent.delivery.cursor).toBeUndefined();
+  }
+  return [forward, backward];
+}
+
+function intervening(score: number, title: string, extra: number) {
+  const a = link('a', 1223 + 4 * extra, [ref('a')], 0.995);
+  const b = link('b', 1223 + 4 * extra, [ref('0', 0.99, '🍏'), ref('b')], 0.995);
+  const c = link('c', 24, [], score);
+  c.raw.title = title;
+  return [a, b, c];
+}
+function multibyte(title: string, opening: string, extra: number) {
+  // Align A's title and X's first scalar exactly with their token boundaries.
+  const a = link('a', 32 + 4 * extra - Buffer.byteLength(title), [], 0.99);
+  a.raw.title = title;
+  const x = link('X', 24, [ref('x', 0.98, opening)]);
+  const d = link('D', 27 + 4 * extra, [ref('d', 0.985, 'x')]);
+  const u = link('X', 24, [ref('u', 0.7, 'x')]);
+  x.raw.link = u.raw.link = 'https://example.com/doX'
+    .slice(0, 24 - Buffer.byteLength(opening))
+    .padEnd(24 + 4 * extra - Buffer.byteLength(opening), 'x');
+  return [
+    [a, u],
+    [x, d],
+  ];
+}
+function defaults(title: string) {
+  const a = link('A', 24, []);
+  const b = link('A', 24, [], 0.5);
+  a.raw.title = b.raw.title = title;
+  a.raw.snippet = b.raw.snippet = 'S'.repeat(3000);
+  return [[a, b], [link('C', 24, [], 0.7)]];
+}
+
+test('#24 an intervening provider spends seven tokens before the reference tie', async () => {
+  const [a, b, c] = intervening(0.994, 'T', 0);
+  const limits = { sourceTokens: 308, evidenceTokens: 314 };
+  const control = await orders([[a, { ...b, refs: b.refs.slice(1) }, c]], limits);
+  const augmented = await orders([[a, b, c]], limits);
+  for (const reply of [...control, ...augmented]) {
+    expect(items(reply).find(i => i.score === 0.994)).toMatchObject({ title: 'T', snippet: 'S' });
+    expect(Buffer.byteLength(JSON.stringify(reply))).toBe(5208);
+  }
+  expect([...control, ...augmented].map(winners)).toEqual(['a', 'a', 'a', 'a']);
+});
+
+test('#32 a three-byte title leaves six tokens for X with or without U', async () => {
+  const [[a, u], second] = multibyte('界', 'x', 0);
+  const limits = { sourceTokens: 10, evidenceTokens: 14 };
+  const control = await orders([[a], second], limits);
+  const augmented = await orders([[a, u], second], limits);
+  const replies = [...control, ...augmented];
+  expect(replies.map(r => [winners(r), items(r)[0].title, items(r)[0].snippet])).toEqual(
+    Array(4).fill(['/x', '界', ''])
+  );
+  for (const reply of replies) expect(items(reply).map(i => i.link)).toEqual([a.raw.link]);
+});
+
+test('#30 absent and explicit default scores have one wire cost', async () => {
+  const pair = await orders(defaults('T'), { resultTokens: 1000 }, { enrich: false });
+  expect(pair.map(r => Buffer.byteLength(JSON.stringify(r)))).toEqual([4000, 4000]);
+  expect(pair.map(r => items(r)[0].snippet.length)).toEqual([1038, 1038]);
+  expect(pair[0]).toEqual(pair[1]);
+});
+
+test('#31 inspection and HTTP failures have one wire order', async () => {
+  const m = link('M', 24, []),
+    n = link('N', 24, []);
+  const failures = new Map<string, Error>([
+    [m.raw.link, new ControlError('inspection_failed')],
+    [n.raw.link, new HttpStatusError(503)],
+  ]);
+  const pair = await orders([[m, n]], {}, { failures });
+  expect(pair.map(r => r.structuredContent.delivery.conditions)).toEqual(
+    Array(2).fill(['source_unavailable', 'withheld'])
+  );
+  expect(JSON.stringify(pair[0])).toBe(JSON.stringify(pair[1]));
+});
+
+test('#30 equal reference IDs break ties by content even on one link', async () => {
+  const a = link('a', 24, [ref('a', 0.99, 'z'), ref('a', 0.99, 'a')]);
+  for (const refs of [a.refs, [...a.refs].reverse()]) {
+    const result = await searchFixture([[{ ...a, refs }]], {});
+    expect(items(result)[0].inPageMatchingReferences?.relevantChunks.map(c => c.text)).toEqual([
+      'a',
+      'z',
+    ]);
+  }
+});
+
+function* admissionSteps() {
+  for (let extra = 0; extra < 8; extra++) {
+    for (const step of [-1, 0, 1]) {
+      for (const title of ['T', 'π', '界']) {
+        for (const score of [0.991, 0.992, 0.993, 0.994]) {
+          // Both provider fields plus seven intervening tokens leave exactly
+          // three bytes at -1, seven at 0. The apple must open before b.
+          yield {
+            kind: 'intervening',
+            groups: [intervening(score, title, extra)],
+            limits: { sourceTokens: 308 + extra, evidenceTokens: 315 + extra + step },
+            expected: step < 0 ? 'a' : '0b',
+            enrich: true,
+          };
+        }
+        for (const opening of ['x', 'π', '界', '🍏']) {
+          yield {
+            kind: 'opening',
+            groups: multibyte(title, opening, extra),
+            limits: { sourceTokens: 10 + extra, evidenceTokens: 14 + 2 * extra + step },
+            expected: step < 0 ? '/' : step === 0 ? '/x' : '/d',
+            enrich: true,
+          };
+        }
+        yield {
+          kind: 'default',
+          groups: defaults(title),
+          limits: { resultTokens: 1000 + 3 * extra + step },
+          expected: '/',
+          enrich: false,
+        };
+      }
+    }
+  }
+}
+test('one-token admission steps preserve winners and wire in both orders', async () => {
+  const failures: Record<string, number[]> = {};
+  let index = 0;
+  for (const { kind, groups, limits, expected, enrich } of admissionSteps()) {
+    jest.clearAllMocks();
+    const [a, b] = await orders(groups, limits, { enrich });
+    if (
+      winners(a) !== expected ||
+      winners(b) !== expected ||
+      JSON.stringify(a) !== JSON.stringify(b)
+    )
+      (failures[kind] ??= []).push(index);
+    index++;
+  }
+  expect(index).toBe(648);
+  if (Object.keys(failures).length)
+    throw new Error(
+      JSON.stringify(
+        Object.fromEntries(
+          Object.entries(failures).map(([k, v]) => [k, [v.length, v.slice(0, 10)]])
+        )
+      )
+    );
+}, 120000);
