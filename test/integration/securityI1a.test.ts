@@ -921,12 +921,25 @@ test('round a title cannot enter or leave a snapshot outside the text budget', a
       true
     )) + '/';
   configure({ ...trusted, ALLOW_RETENTION: 'true' });
-  const read = () => handleReadFromPage({ url, find: { pattern: 'needle' } }, logger);
-  const limited = () => withCall(read, undefined, { textBytes: 350 });
+  const read = (contextChars?: number) =>
+    handleReadFromPage({ url, find: { pattern: 'needle', contextChars } }, logger);
+  const limited = () => withCall(() => read(), undefined, { textBytes: 350 });
   expect(body(await limited()).error?.code).toBe('limit_exceeded');
   expect(getPageText(url)).toBeUndefined();
-  expect(body(await read()).title).toHaveLength(500);
+  // All 16 default contexts compete with the optional title for delivery.
+  // Check acquisition and replay independently of that output ceiling.
+  const wide = body(await read());
+  expect(wide.totalMatches).toBe(16);
+  expect(wide.matches.length).toBeGreaterThan(0);
+  expect(wide.delivery.outcome).toBe('truncated');
+  expect(getPageText(url)?.metadata.title).toHaveLength(500);
   expect(body(await limited()).error?.code).toBe('limit_exceeded');
+  const narrow = body(await read(0));
+  expect(narrow.title).toHaveLength(500);
+  expect(narrow.matches).toHaveLength(16);
+  expect(body(await withCall(() => read(0), undefined, { textBytes: 350 })).error?.code).toBe(
+    'limit_exceeded'
+  );
 });
 test('round in-flight acquisition cannot be retained across a configuration reset', async () => {
   const url =
