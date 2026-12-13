@@ -29,8 +29,21 @@ export function classification() {
     env.DOCUMENT_CLASSIFICATION,
   ]);
 }
+export function providerRecord(sourceId: string) {
+  const env = getEnvironment();
+  return sourceRecord(
+    sourceId,
+    aggregate([env.DEPLOYMENT_CLASSIFICATION, env.INPUT_CLASSIFICATION])
+  );
+}
 export function record(sourceId: string, code?: ToolErrorCode): Source {
-  const label = classification();
+  return sourceRecord(sourceId, classification(), code);
+}
+function sourceRecord(
+  sourceId: string,
+  label: Source['classification'],
+  code?: ToolErrorCode
+): Source {
   const failure = code ?? (label === 'confidential' ? 'disclosure_denied' : undefined);
   return {
     sourceId,
@@ -105,6 +118,7 @@ export interface Plan {
   retrieval?: RetrievalInfo;
   conditions?: Condition[];
   error?: ToolError;
+  partial?: boolean;
   truncated?: boolean;
   cursor?: string;
 }
@@ -135,6 +149,7 @@ export function envelope(plan: Plan, compact = true) {
     compact &&
     plan.sources.length === 1 &&
     !plan.conditions?.length &&
+    !plan.partial &&
     !plan.truncated &&
     !plan.cursor &&
     !plan.error &&
@@ -153,7 +168,9 @@ function renderEnvelope(plan: Plan, compact: boolean) {
   if (plan.retrieval?.semanticCoverage === 'partial') conditions.add('semantic_coverage_partial');
   if (cursor) conditions.add('more_available');
   const partial =
-    conditions.has('source_unavailable') || conditions.has('semantic_coverage_partial');
+    plan.partial ||
+    conditions.has('source_unavailable') ||
+    conditions.has('semantic_coverage_partial');
   const delivery: Body['delivery'] = {
     outcome: truncated
       ? 'truncated'

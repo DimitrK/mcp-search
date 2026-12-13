@@ -10,8 +10,15 @@ import type { HandlerContext } from '../mcp/mcpServer';
 import { createSearchProviderFromEnvironment } from '../core/search/searchProviderFactory';
 import { minimalToolError, toToolError, toolErrorCodes, type ToolError } from '../core/errors';
 import type { SearchQueryResult, SearchResultItem } from '../core/search/searchProvider';
-import { denied, runTool, failure, publish, fits } from '../mcp/results/publish';
-import { record, classification, eligible, type Plan, caps } from '../mcp/results/envelope';
+import { sourceUnavailable, denied, runTool, failure, publish, fits } from '../mcp/results/publish';
+import {
+  record,
+  providerRecord,
+  classification,
+  eligible,
+  type Plan,
+  caps,
+} from '../mcp/results/envelope';
 import { allocate, type Offer } from '../mcp/results/allocation';
 import type { Item, SearchPayload, Condition, Source } from '../mcp/results/contract';
 
@@ -37,8 +44,7 @@ export async function handleWebSearch(
   return runTool(async () => {
     const { budget } = scope();
     budget.queries(input.query);
-    if (!flows().search || classification() === 'confidential')
-      return failure(null, { code: 'disclosure_denied' });
+    if (!flows().search) return failure(null, { code: 'disclosure_denied' });
     const queries = Array.isArray(input.query) ? input.query : [input.query];
     const log = logger.child({ correlationId: generateCorrelationId() });
     const provider = createSearchProviderFromEnvironment(getEnvironment(), log);
@@ -56,6 +62,10 @@ export async function handleWebSearch(
       remaining = queries.map(query => ({ query, error: toToolError(cause) }));
     }
     const conditions: Condition[] = [];
+    const reportFailure = (error: ToolError) => {
+      if (denied(error.code)) conditions.push('withheld');
+      else if (sourceUnavailable(error.code)) conditions.push('source_unavailable');
+    };
     const payload: SearchPayload = { queries: [] };
     const candidates: Candidate[] = [];
     for (const [group, query] of queries.entries()) {
@@ -63,7 +73,7 @@ export async function handleWebSearch(
       const entry = index < 0 ? undefined : remaining.splice(index, 1)[0];
       if (entry?.error || !entry?.result) {
         const error = safeError(entry?.error ?? toToolError(undefined), input.minimal);
-        conditions.push(denied(error.code) ? 'withheld' : 'source_unavailable');
+        reportFailure(error);
         payload.queries.push({ query, error });
         continue;
       }
@@ -85,8 +95,12 @@ export async function handleWebSearch(
       sources: [],
       conditions,
       truncated: true,
+      partial: payload.queries.some(q => q.error),
       ...(allFailed && { error: toToolError(null, { code: 'all_queries_failed' }) }),
     };
+    const confidential = classification() === 'confidential';
+    const makeRecord =
+      confidential || input.enableSimilaritySearch === false ? providerRecord : record;
     const records = new Map<string, Source>();
     const projected: {
       source: Source;
@@ -113,7 +127,7 @@ export async function handleWebSearch(
         continue;
       }
       const url = normalizeUrl(raw.link);
-      const source = records.get(url) ?? record('s' + nextId++);
+      const source = records.get(url) ?? makeRecord('s' + nextId++);
       records.set(url, source);
       if (!eligible(source)) continue;
       const sourceId = source.sourceId;
@@ -131,7 +145,11 @@ export async function handleWebSearch(
         offers.push({ sourceId, text, set, score: priority, stream: item });
       offer(raw.title, v => (item.title = v));
       offer(raw.snippet, v => (item.snippet = v));
-      if (query.trim() && rank < 3 && input.enableSimilaritySearch !== false) {
+      const enrich = query.trim() && rank < 3 && input.enableSimilaritySearch !== false;
+      if (enrich && confidential) {
+        item.error = safeError(toToolError(null, { code: 'disclosure_denied' }), input.minimal);
+        conditions.push('withheld');
+      } else if (enrich) {
         try {
           await context?.sendProgress(20 + rank * 20, 100, 'page_fetch');
           const page = await loadPage(
@@ -166,7 +184,7 @@ export async function handleWebSearch(
             Object.assign(source, record(sourceId, error.code));
           } else {
             item.error = safeError(error, input.minimal);
-            conditions.push('source_unavailable');
+            reportFailure(error);
           }
         }
       }
@@ -196,6 +214,8 @@ export async function handleWebSearch(
       // A discarded or subsequently denied source cannot assert a search
       // miss or report partial coverage without its associated method counts.
       const priorConditions = conditions.length;
+      const priorPartial = plan.partial;
+      if (item.error) plan.partial = true;
       if (item.outcome) conditions.push(item.outcome);
       if (item.retrieval?.semanticCoverage === 'partial')
         conditions.push('semantic_coverage_partial');
@@ -213,6 +233,7 @@ export async function handleWebSearch(
       if (!fits(plan)) {
         items.pop();
         conditions.length = priorConditions;
+        plan.partial = priorPartial;
         if (fresh) plan.sources.pop();
         omitted = true;
         continue;

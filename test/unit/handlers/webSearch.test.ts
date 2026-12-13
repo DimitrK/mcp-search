@@ -810,6 +810,7 @@ describe('search projection and admission', () => {
       .fn<SearchProvider['search']>()
       .mockResolvedValue(mockProviderResponse('test', { items }));
     MockedCreateSearchProvider.mockReturnValue({ name: 'google', displayName: 'Google', search });
+    return search;
   }
   test('a later failed inspection withholds every alias but leaves independent evidence', async () => {
     fixture([
@@ -877,5 +878,14 @@ describe('search projection and admission', () => {
     expect(items.length).toBeLessThan(50);
     expect(body.security.sources).toEqual(items.map((x: { sourceId: string }) => x.sourceId));
     expect(body.delivery.reason).toBe('continuation_unavailable');
+  });
+
+  test('provider budget error is local even if no query succeeded', async () => {
+    fixture([]).mockRejectedValue(new ControlError('limit_exceeded'));
+    const output = await handleWebSearch({ query: 'test' }, log);
+    expect(output.structuredContent.delivery.conditions ?? []).not.toContain('source_unavailable');
+    expect(output.structuredContent.payload).toMatchObject({
+      queries: [{ error: { code: 'limit_exceeded' } }],
+    });
   });
 });

@@ -235,3 +235,66 @@ test('two query occurrences of one extracted chunk resume under MAX_CHUNKS one',
   expect(next.payload.queries[0].results[0].text).toBeTruthy();
   expect(hits).toBe(1);
 });
+
+async function searchFixture(enableSimilaritySearch: boolean) {
+  const provider = createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(
+      JSON.stringify({
+        items: [1, 2, 3].map(i => ({
+          title: 'Result',
+          link: url + '/doc' + i,
+          snippet: 'evidence',
+        })),
+      })
+    );
+  }).listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  try {
+    process.env.ALLOW_SEARCH_DISCLOSURE = 'true';
+    process.env.SEARCH_PROVIDER_URL =
+      'http://127.0.0.1:' + (provider.address() as AddressInfo).port;
+    await authorizeEndpoints();
+    expect((await client.listTools()).tools.map(t => t.name)).toContain('web.search');
+    const result = await client.callTool({
+      name: 'web.search',
+      arguments: {
+        query: 'absent',
+        enableSimilaritySearch,
+      },
+    });
+    const body = JSON.parse((result.content as { text: string }[])[0].text);
+    expect(body).toEqual(result.structuredContent);
+    return body;
+  } finally {
+    provider.closeAllConnections();
+    provider.close();
+  }
+}
+test('local page exhaustion is partial retrieval without source unavailability', async () => {
+  process.env.MAX_PAGES = '1';
+  const body = await searchFixture(true);
+  expect(hits).toBe(1);
+  expect(
+    body.payload.queries[0].result.items
+      .slice(1)
+      .map((i: { error: { code: string } }) => i.error.code)
+  ).toEqual(['limit_exceeded', 'limit_exceeded']);
+  expect(body.delivery.outcome).toBe('partial_return');
+  expect(body.delivery.conditions ?? []).not.toContain('source_unavailable');
+});
+test('advertised provider-only search stays available for confidential documents', async () => {
+  process.env.DOCUMENT_CLASSIFICATION = 'confidential';
+  const body = await searchFixture(false);
+  expect(body.payload.queries[0].result.items).toHaveLength(3);
+  expect(body.security.classification).toBe('public');
+  expect(body.delivery.outcome).toBe('complete');
+  expect(hits).toBe(0);
+});
+test('confidential enrichment is withheld without fetching the document', async () => {
+  process.env.DOCUMENT_CLASSIFICATION = 'confidential';
+  const body = await searchFixture(true);
+  expect(body.payload.queries[0].result.items[0].error.code).toBe('disclosure_denied');
+  expect(body.delivery.conditions).toContain('withheld');
+  expect(hits).toBe(0);
+});

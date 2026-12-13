@@ -211,9 +211,8 @@ export function denied(code: ToolErrorCode) {
     'cursor_revoked',
   ].includes(code);
 }
-export function failure(cause: unknown, ctx: ToolErrorContext = {}) {
-  const error = toToolError(cause, ctx);
-  const unavailable = [
+export function sourceUnavailable(code: ToolErrorCode) {
+  return [
     'network_error',
     'http_error',
     'rate_limited',
@@ -223,7 +222,11 @@ export function failure(cause: unknown, ctx: ToolErrorContext = {}) {
     'forbidden',
     'extraction_failed',
     'browser_failed',
-  ].includes(error.code);
+  ].includes(code);
+}
+export function failure(cause: unknown, ctx: ToolErrorContext = {}) {
+  const error = toToolError(cause, ctx);
+  const unavailable = sourceUnavailable(error.code);
   return publish({
     sources: denied(error.code) ? [record('s1', error.code)] : [],
     payload: null,
