@@ -104,7 +104,7 @@ async function searchFixture(
 }
 
 // Independent streams make every seed/index pair directly reproducible.
-function generate(seed: number, index: number) {
+function stream(seed: number, index: number) {
   let state = (seed ^ Math.imul(index + 1, 0x9e3779b9)) >>> 0;
   function random(n: number) {
     state ^= state << 13;
@@ -112,6 +112,19 @@ function generate(seed: number, index: number) {
     state ^= state << 5;
     return Math.floor(((state >>> 0) / 2 ** 32) * n);
   }
+  function permute<T>(values: T[]) {
+    const out = values.slice();
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = random(i);
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+    return out;
+  }
+  return { random, permute };
+}
+
+function generate(seed: number, index: number) {
+  const { random, permute } = stream(seed, index);
   const pick = <T>(...xs: T[]) => xs[random(xs.length)];
   const limits = {
     sourceTokens: pick(10, 100, 200, 307, 800),
@@ -148,14 +161,6 @@ function generate(seed: number, index: number) {
       group.push(entry);
     }
     groups.push(group);
-  }
-  function permute<T>(values: T[]) {
-    const out = values.slice();
-    for (let i = out.length - 1; i > 0; i--) {
-      const j = random(i);
-      [out[i], out[j]] = [out[j], out[i]];
-    }
-    return out;
   }
   // The fourth provider result is outside the enrichment window. Moving it
   // into the first three would change the candidate set before allocation.
@@ -203,6 +208,93 @@ test.each([24, 26, 27, 28, 29, 5408])(
       }
     }
     if (Object.keys(failures).length) throw new Error(JSON.stringify({ seed, failures }));
+  },
+  120000
+);
+
+// Permutations alone cannot detect a consistently wrong winner. Construct
+// exact token boundaries with independent expected IDs for both orders.
+function* boundaries(score: number) {
+  const budget = 314;
+  for (let cost = 1; cost <= budget + 1; cost++) {
+    for (const sole of [false, true]) {
+      const prior = link('p', 24, [], 1);
+      // Sweep provider text from one token through over-budget. For a
+      // separate query shift the cost into the URL so the text stays
+      // within the common preference. Keep its opening affordable even
+      // when the entire provider result would exceed the budget.
+      const padding = sole ? Math.min(cost, budget - 6) * 4 - 2 : 0;
+      prior.raw.link += 'x'.repeat(padding);
+      prior.raw.snippet = 's'.repeat(cost * 4 - padding - 1);
+      const left = budget - 6 - cost;
+      // The URL and both fields leave three bytes. Even the shortest
+      // URL needs seven tokens to return any evidence.
+      const size = Math.max(24, 4 * left - 5);
+      const good = link('z', size, [ref('a', 0.98)], score);
+      const other = link('b', size, [ref('0', 0.98, '🍏')], score);
+      if (!sole) other.refs.push(ref('b', 0.98));
+      yield {
+        kind: sole ? 'sole' : 'sibling',
+        groups: sole ? [[good, other], [prior]] : [[good, prior, other]],
+        limits: { sourceTokens: budget, evidenceTokens: budget },
+        expected: left >= 7 ? 'a' : '',
+      };
+    }
+  }
+  for (let extra = 0; extra < 32; extra++) {
+    for (let count = 2; count <= 4; count++) {
+      const match = (id: string, length: number, value: number) =>
+        link(id, length + 4 * extra, [ref(id, value, 'x')]);
+      const x = match('x', 24, 0.98);
+      x.raw.link = x.raw.link.slice(0, -1);
+      const alias = () => ({ ...x, refs: [ref('u', 0.7, 'x')] });
+      // a + x costs 8 + 6, c + d costs 7 + 7. The earlier query wins
+      // the score tie. Each additional query can afford its own winner.
+      const groups = [
+        [match('a', 29, score), match('c', 24, 0.96), alias()],
+        [x, match('d', 27, score)],
+      ];
+      const more = 'yz'.slice(0, count - 2);
+      for (const id of more) groups.push([match(id, 24, score), alias()]);
+      yield {
+        kind: 'alias',
+        groups,
+        limits: { sourceTokens: 10 + extra, evidenceTokens: count * (7 + extra) },
+        expected: 'ax' + more,
+      };
+    }
+  }
+}
+
+test.each([0.99, 0.995, 0.999])(
+  'budget boundaries preserve ranked winners and wire across permutations at %f',
+  async score => {
+    const failures: Record<string, number[]> = {};
+    let index = 0;
+    for (const { kind, groups, limits, expected } of boundaries(score)) {
+      jest.clearAllMocks();
+      const { permute } = stream(score * 1000, index);
+      const baseline = await searchFixture(groups, limits);
+      const actual = await searchFixture(groups.map(permute), limits, {
+        queryOrder: permute([...groups.keys()]),
+      });
+      if (baseline.isError || actual.isError)
+        throw new Error(`unexpected error at ${score}/${index}`);
+      const ids = (result: typeof actual) =>
+        (result.structuredContent.payload as SearchPayload).queries
+          .flatMap(q =>
+            q.result!.items.flatMap(
+              i => i.inPageMatchingReferences?.relevantChunks.map(c => c.id[0]) ?? []
+            )
+          )
+          .join('');
+      if (JSON.stringify(baseline) !== JSON.stringify(actual))
+        (failures.permutation ??= []).push(index);
+      if (ids(baseline) !== expected || ids(actual) !== expected)
+        (failures[kind] ??= []).push(index);
+      index++;
+    }
+    if (Object.keys(failures).length) throw new Error(JSON.stringify({ score, failures }));
   },
   120000
 );
@@ -341,4 +433,42 @@ test('#29 the earlier query wins equal scores even when the later ID is shorter'
     { provider: 'google' }
   );
   expect([got.ids, got.bytes]).toEqual(['ad', 3146]);
+});
+
+test('#24 an earlier provider leaves only three bytes for a tied link’s reference', async () => {
+  const a = link('a', 1223, [ref('a')], 0.995);
+  const b = link('b', 1223, [ref('b')], 0.995);
+  const c = link('c', 24, [], 1);
+  const limits = { sourceTokens: 308, evidenceTokens: 314 };
+  const control = await reversed([[a, b, c]], limits);
+  expect([control.ids, control.bytes]).toEqual(['a', 5200]);
+  b.refs.unshift(ref('0', 0.99, '🍏'));
+  const got = await reversed([[a, b, c]], limits);
+  expect([got.ids, got.bytes]).toEqual(['a', 5200]);
+});
+
+test('#29 an unused alias cannot displace the winner by hiding another query’s fallback', async () => {
+  const a = link('A', 29, [ref('a', 0.99, 'x')]);
+  const c = link('C', 24, [ref('c', 0.96, 'x')]);
+  const x = link('X', 24, [ref('x', 0.98, 'x')]);
+  const d = link('D', 27, [ref('d', 0.985, 'x')]);
+  const u = link('X', 24, [ref('u', 0.7, 'x')]);
+  x.raw.link = u.raw.link = 'https://example.com/doX';
+  const limits = { sourceTokens: 10, evidenceTokens: 14 };
+  const control = await reversed(
+    [
+      [a, c],
+      [x, d],
+    ],
+    limits
+  );
+  expect([control.ids, control.bytes]).toEqual(['ax', 3148]);
+  const got = await reversed(
+    [
+      [a, c, u],
+      [x, d],
+    ],
+    limits
+  );
+  expect([got.ids, got.bytes]).toEqual(['ax', 3148]);
 });
