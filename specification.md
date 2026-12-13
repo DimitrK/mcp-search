@@ -177,6 +177,7 @@ Notes:
 ### Content Processing Pipeline
 
 - **Fetch**: `undici` with timeout (`REQUEST_TIMEOUT_MS`), custom user agent, gzip/br compression. Use conditional GET via `If-None-Match` when `etag` stored. `forceRefresh` bypasses cache.
+  - Plain HTTP(S) fetches previously checked only the scheme. They now check the initial URL, each of up to three redirect targets, and all DNS answers used to connect. The guard blocks loopback, private IPv4 ranges, link-local addresses, CGNAT, IPv6 ULA, and cloud metadata endpoints. Fetching an internal host fails with `blocked_address`.
 - **Extract**: Primary `@mozilla/readability` on JSDOM-parsed, sanitized DOM. Fallback `cheerio` targeting `article|main|div[role=main]`; remove `nav|aside|footer` and class patterns `(nav|menu|breadcrumb|footer|sidebar|promo|subscribe|cookie|gdpr|container|section)`.
 - **Skeleton DOM detection**: Trigger Playwright fallback when: text density < 1%, `<p>` count < 5, or readability output < 500 chars.
 - **Optional JS render**: Dynamic `playwright` import only when skeleton DOM detected. Worker pool (max 2 instances) with auto-recycling after 50 requests to prevent memory leaks.
@@ -287,14 +288,14 @@ error envelope and codes below. `content[0].text` is a JSON object identical to
 | Code | Condition |
 | --- | --- |
 | `invalid_url` | Malformed, empty, or non-HTTP(S) URL after normalization |
-| `blocked_address` | Screenshot target or subresource is a private, local, or cloud metadata address |
+| `blocked_address` | A page fetch, redirect, screenshot, or screenshot subresource targets a private, local, or cloud metadata address |
 | `unsupported_scheme` | Explicit unsupported scheme (`file:`, `data:`, `javascript:`, `ftp:`) |
 | `invalid_input` | Non-URL input validation beyond schema checks |
 | `auth_required` | 401, or 403 with a login or paywall marker |
 | `forbidden` | 403 without a login marker |
 | `not_found` | 404 or 410 |
 | `rate_limited` | 429 or provider rate limit |
-| `http_error` | Other non-2xx response |
+| `http_error` | Other non-2xx response, including a malformed `Location` or a fourth redirect. Preserve the last response status. |
 | `timeout` | Request, navigation, or extraction deadline |
 | `network_error` | DNS, refused, reset, or TLS failure |
 | `extraction_failed` | All extractors produced no usable text |

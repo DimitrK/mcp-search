@@ -5,12 +5,12 @@ import { getDocument, upsertDocument } from '../../src/core/vector/store/duckdbV
 
 // Simple mock that works around method chaining issues
 const mockRequest = jest.fn() as jest.MockedFunction<any>;
-const mockClose = jest.fn();
+const mockDestroy = jest.fn();
 
 jest.mock('undici', () => ({
   Client: jest.fn().mockImplementation(() => ({
     request: mockRequest,
-    close: mockClose,
+    destroy: mockDestroy,
     compose: jest.fn().mockReturnThis(),
   })),
   interceptors: {
@@ -59,7 +59,7 @@ type UndiciResponse = {
 describe('fetchAndPersistDocument integration (200→304)', () => {
   beforeEach(() => {
     mockRequest.mockReset();
-    mockClose.mockReset();
+    mockDestroy.mockReset();
     process.env.REQUEST_TIMEOUT_MS = '2000';
     clearEnvironmentCache();
   });

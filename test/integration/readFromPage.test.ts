@@ -175,7 +175,7 @@ describe('readFromPage Integration', () => {
     const mockClient = {
       compose: jest.fn().mockReturnThis(),
       request: jest.fn(),
-      close: jest.fn().mockResolvedValue(undefined),
+      destroy: jest.fn().mockResolvedValue(undefined),
     };
 
     // Set up mock implementations

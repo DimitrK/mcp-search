@@ -4,11 +4,8 @@ import {
   MAX_EDGE,
   MAX_PIXELS,
 } from '../../../src/handlers/screenshotImage';
-import {
-  assertPublicHttpUrl,
-  assertPublicWebSocketUrl,
-  BlockedAddressError,
-} from '../../../src/handlers/screenshotAddresses';
+import { assertPublicHttpUrl, BlockedAddressError } from '../../../src/core/security/publicHttpUrl';
+import { assertPublicWebSocketUrl } from '../../../src/handlers/screenshotAddresses';
 import { overlayAction } from '../../../src/handlers/screenshotOverlays';
 import { toolErrorResult } from '../../../src/core/errors';
 import { ScreenshotInput } from '../../../src/mcp/schemas';

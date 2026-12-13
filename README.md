@@ -831,6 +831,8 @@ The screenshot is limited to 1.15 million pixels, a 1,568 px longest edge, and 1
 
 #### `web.readFromPage`
 
+Plain HTTP(S) page fetches previously checked only the URL scheme. They now check the initial URL, each redirect target, and the IP addresses returned by DNS. Fetching an internal host fails with `blocked_address`. This includes loopback, private IPv4 ranges, link-local addresses, carrier-grade NAT (CGNAT), IPv6 unique local addresses (ULA), and cloud metadata endpoints. The same restriction applies when `web.search` fetches result pages.
+
 ```typescript
 interface ReadFromPageInput {
   url: string; // Target URL
@@ -873,13 +875,13 @@ A tool-level failure returns `isError: true`. `content[0].text` is JSON containi
 | --- | --- |
 | `invalid_url` | URL cannot be parsed or is not HTTP(S) |
 | `unsupported_scheme` | Unsupported URL scheme such as `file:`, `data:`, `javascript:`, or `ftp:` |
-| `blocked_address` | Screenshot URL or subresource resolves to a blocked address by hostname or IP literal |
+| `blocked_address` | A page fetch, redirect, screenshot, or screenshot subresource targets a private, local, or cloud metadata address |
 | `invalid_input` | Non-schema input validation failure |
 | `auth_required` | HTTP 401 or a 403 page with a login or paywall marker |
 | `forbidden` | HTTP 403 without a login marker |
 | `not_found` | HTTP 404 or 410 |
 | `rate_limited` | HTTP 429 or provider rate limit |
-| `http_error` | Other non-success HTTP response |
+| `http_error` | Other HTTP failure, including a malformed `Location` or a fourth redirect. The error retains the response status. |
 | `timeout` | Request, navigation, or extraction deadline |
 | `network_error` | Network or TLS failure |
 | `extraction_failed` | No extractor produced usable text |

@@ -3,10 +3,10 @@ import type { LookupFunction } from 'node:net';
 import { Client } from 'undici';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'zlib';
 import { getEnvironment } from '../../config/environment';
-import { assertPublicHttpUrl } from '../../handlers/screenshotAddresses';
 import { withTiming, createChildLogger, generateCorrelationId } from '../../utils/logger';
 import { TimeoutError, NetworkError } from '../../mcp/errors';
 import { HttpStatusError } from '../errors';
+import { assertPublicHttpUrl } from '../security/publicHttpUrl';
 import { parseRetryAfter } from './retryAfter';
 
 export interface FetchOptions {
@@ -70,12 +70,19 @@ async function requestWithRedirects(
       // Discard the unused stream immediately, including Undici's expected abort error.
       res.body.on('error', () => {}).destroy();
       if (redirects === MAX_REDIRECTS) {
-        throw new NetworkError(`Too many redirects (maximum ${MAX_REDIRECTS})`);
+        const error = new HttpStatusError(statusCode);
+        error.message += `: Too many redirects (maximum ${MAX_REDIRECTS})`;
+        throw error;
       }
-      currentUrl = new URL(Array.isArray(location) ? location[0] : location, currentUrl);
+      try {
+        currentUrl = new URL(Array.isArray(location) ? location[0] : location, currentUrl);
+      } catch {
+        throw new HttpStatusError(statusCode);
+      }
     } finally {
       try {
-        await client.close();
+        // A graceful close can reconnect while an aborted request is still in flight.
+        await client.destroy();
       } catch {
         // Cleanup must not mask the response or the original error.
       }

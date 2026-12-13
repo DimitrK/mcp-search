@@ -2,9 +2,12 @@ import dns from 'node:dns';
 import { once } from 'node:events';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo, LookupFunction } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import { fetchUrl } from '../../src/core/content/httpContentFetcher';
-import * as addresses from '../../src/handlers/screenshotAddresses';
+import { toolErrorResult } from '../../src/core/errors';
+import * as addresses from '../../src/core/security/publicHttpUrl';
 import { TimeoutError } from '../../src/mcp/errors';
 
 const servers: Server[] = [];
@@ -33,10 +36,22 @@ afterEach(async () => {
   jest.restoreAllMocks();
   allowedOrigins.clear();
   await Promise.all(
-    servers.splice(0).map(server => {
-      server.close();
-      server.closeAllConnections();
-      return once(server, 'close');
+    servers.splice(0).map(async server => {
+      try {
+        // Let the server observe the client disconnect and any reconnect after an abort.
+        const connections = promisify(server.getConnections.bind(server));
+        const deadline = Date.now() + 500;
+        let open: number;
+        do {
+          await delay(25);
+          open = await connections();
+        } while (open > 0 && Date.now() < deadline);
+        expect(open).toBe(0);
+      } finally {
+        server.close();
+        server.closeAllConnections();
+        await once(server, 'close');
+      }
     })
   );
 });
@@ -153,6 +168,36 @@ test('three hops resolve protocol-relative and path-relative URLs at each step',
   });
 });
 
+async function expectRedirectHttpError(url: string, status: number) {
+  try {
+    await fetchUrl(url);
+  } catch (cause) {
+    const result = toolErrorResult(cause);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent.error).toMatchObject({ code: 'http_error', status });
+    expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+    return;
+  }
+  throw new Error('Expected the redirect to fail');
+}
+
+test('a malformed Location preserves the 302 status in both error channels', async () => {
+  const origin = await serve((_req, res) => {
+    res.writeHead(302, { location: 'http://[invalid' }).end();
+  });
+
+  await expectRedirectHttpError(origin, 302);
+});
+
+test('exhausting the hop limit preserves the last redirect status in both error channels', async () => {
+  const origin = await serve((req, res) => {
+    const step = Number(req.url!.slice(1));
+    res.writeHead(step === 3 ? 302 : 307, { location: `/${step + 1}` }).end();
+  });
+
+  await expectRedirectHttpError(`${origin}/0`, 302);
+});
+
 test('a fourth redirect fails without requesting its target', async () => {
   const paths: string[] = [];
   const origin = await serve((req, res) => {
@@ -190,7 +235,9 @@ test('a redirected conditional GET preserves both validators and reports 304', a
 });
 
 test('one timeout covers the redirect and the final response body', async () => {
+  const paths: string[] = [];
   const origin = await serve((req, res) => {
+    paths.push(req.url!);
     if (req.url === '/start') {
       setTimeout(() => res.writeHead(302, { location: `${origin}/slow` }).end(), 200);
     } else {
@@ -200,4 +247,5 @@ test('one timeout covers the redirect and the final response body', async () => 
   });
 
   await expect(fetchUrl(`${origin}/start`, { timeoutMs: 300 })).rejects.toThrow(TimeoutError);
+  expect(paths).toEqual(['/start', '/slow']);
 });
