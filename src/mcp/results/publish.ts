@@ -45,7 +45,7 @@ export function evidence(payload: Payload | null, bySource = new Map<string, num
     if ('queries' in payload)
       for (const q of payload.queries) {
         if ('results' in q) {
-          for (const c of q.results) add(c.sourceId, c.text, ...(c.sectionPath ?? []));
+          for (const c of q.results) if (c?.text) add(c.sourceId, c.text, ...(c.sectionPath ?? []));
         } else
           for (const item of q.result?.items ?? []) {
             add(
@@ -57,7 +57,7 @@ export function evidence(payload: Payload | null, bySource = new Map<string, num
               item.formattedUrl
             );
             for (const c of item.inPageMatchingReferences?.relevantChunks ?? [])
-              add(c.sourceId, c.text, ...(c.sectionPath ?? []));
+              if (c?.text) add(c.sourceId, c.text, ...(c.sectionPath ?? []));
           }
       }
   }
@@ -214,26 +214,24 @@ export function fits(plan: Plan) {
   return assemble(plan, false).ok;
 }
 
-// Once a text field is open each scalar adds only its escaped wire bytes
-// and the change in rounded evidence tokens for its shared source.
-export function textCapacity(plan: Plan) {
-  const { ok, textBytes, cost, bySource } = assemble(plan, false);
-  if (!ok) return;
+// The remaining wire allowance includes both JSON copies, with escaping.
+// A source keeps its own rounding remainder across all of its aliases.
+export function capacity(plan: Plan) {
+  const { textBytes, cost, bySource } = assemble(plan, false);
   const limits = effectiveLimits();
   let wire = Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - textBytes;
   let pool = limits.evidenceTokens - cost.tokens;
-  return {
-    take(id: string, scalar: string, bytes: number) {
-      const previous = bySource.get(id) ?? 0;
-      const total = previous + bytes;
-      const charge = tokens(total) - tokens(previous);
-      const escaped = bothCopies(JSON.stringify(scalar).slice(1, -1));
-      if (total > limits.sourceTokens * 4 || charge > pool || escaped > wire) return false;
-      wire -= escaped;
-      pool -= charge;
-      bySource.set(id, total);
-      return true;
-    },
+  return (id: string, bytes: number, encoded: number, equivalent = id) => {
+    if (equivalent !== id && bySource.has(id)) return false;
+    const previous = bySource.get(equivalent) ?? 0;
+    const total = previous + bytes;
+    const charge = tokens(total) - tokens(previous);
+    if (total > limits.sourceTokens * 4 || charge > pool || encoded > wire) return false;
+    wire -= encoded;
+    pool -= charge;
+    if (equivalent !== id) bySource.delete(equivalent);
+    bySource.set(id, total);
+    return true;
   };
 }
 

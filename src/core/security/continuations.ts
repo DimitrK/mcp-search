@@ -120,6 +120,7 @@ function seal(state: PageState, session: string): Snapshot | undefined {
   let work = textBytes(state.payload.title);
   for (const q of state.payload.queries) {
     for (const chunk of q.results) {
+      if (!chunk?.text) continue;
       ids.add(chunk.id);
       // Reconstruct repeated strings, but only one extracted chunk per ID.
       work += textBytes(chunk.text) + textBytes(chunk.sectionPath);

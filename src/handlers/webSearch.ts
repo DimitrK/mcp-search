@@ -92,7 +92,6 @@ export async function handleWebSearch(
       payload,
       sources: [],
       conditions,
-      truncated: true,
       partial: payload.queries.some(q => q.error),
       ...(allFailed && { error: toToolError(null, { code: 'all_queries_failed' }) }),
     };
@@ -148,7 +147,7 @@ export async function handleWebSearch(
           );
           if ('matches' in page) throw new Error('unexpected_literal');
           item.retrieval = page.retrieval;
-          const chunks = page.payload.queries[0].results;
+          const chunks = page.payload.queries[0].results.filter(chunk => chunk?.text);
           if (!chunks.length) item.outcome = 'no_relevant_content';
           else
             item.inPageMatchingReferences = {

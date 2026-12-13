@@ -811,7 +811,22 @@ Cursors require public classifications and explicit retention permission. If the
 
 The logical envelope including the notice has a 4 KiB ceiling. `delivery.envelopeTokens` estimates its cost at one token per four UTF-8 bytes, rounded up. Both copies, JSON escaping, capability metadata and image descriptions count toward the earlier of 24 KiB and 2,000 estimated tokens. JPEG data counts toward the 9 MB serialized ceiling. `MAX_EVIDENCE_TOKENS` defaults to 2,400 and accepts 1 through 2,400. Remaining response space can reduce it further. Each source shares 800 estimated tokens across queries, including duplicates. Allocation prefers up to 100 tokens per successful query before ranking the remainder. Provider links, display labels, titles and snippets all consume evidence space.
 
-Operators can lower these limits independently of acquisition budgets. Each setting takes a whole number and defaults to its maximum.
+#### Evidence field limits
+
+The [field caps](src/mcp/results/fields.ts) use the §9 source ceiling of 800 tokens × 4 UTF-8 bytes per token. Titles and short labels get a quarter of that maximum. Snippets and provider URLs get half. A reference or an entire section path can use up to the source maximum. These limits apply independently before the aggregate budgets.
+
+| Returned field | Maximum UTF-8 bytes |
+| --- | ---: |
+| Title or `displayLink` | 800 |
+| Search `link`, `formattedUrl` or snippet | 1,600 |
+| Reference text per result page | 3,200 |
+| Section path, all headings combined | 3,200 |
+
+Cuts preserve whole Unicode scalars. A tight budget can yield a shorter title, snippet or reference. A truncated search URL can be a prefix. Fetching and source identification use the original URL. Display labels are optional and follow evidence selection. Budget omissions report `truncated`. Policy denials use `withheld`.
+
+A complete response pays only its actual delivery cost. Paged reads check whether the remaining text fits after dropping optional metadata. Only a page with more text to deliver needs space for a 43-byte cursor, the unpadded base64url encoding of a 32-byte handle, plus its delivery fields.
+
+Operators can lower the aggregate limits independently of acquisition budgets. Each setting takes a whole number and defaults to its maximum.
 
 | Setting | Range | Applies to |
 | --- | ---: | --- |

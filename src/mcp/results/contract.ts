@@ -74,6 +74,8 @@ const condition = z.enum([
   'no_relevant_content',
 ]);
 export type Condition = z.infer<typeof condition>;
+// SHA-256 handle, unpadded base64url.
+export const cursorBytes = Math.ceil((32 * 8) / 6);
 const delivery = z
   .strictObject({
     outcome: z.enum(['complete', 'partial_return', 'truncated', 'withheld']),
@@ -84,7 +86,8 @@ const delivery = z
     returnedSources: count.optional(),
     cursor: z
       .string()
-      .regex(/^[A-Za-z0-9_-]{43}$/)
+      .length(cursorBytes)
+      .regex(/^[A-Za-z0-9_-]+$/)
       .optional(),
     reason: z.literal('continuation_unavailable').optional(),
     recovery: z.literal('continue').optional(),

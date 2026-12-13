@@ -2,11 +2,25 @@ import { effectiveLimits } from '../../core/security/budget';
 import { issue, type PageState, type Position } from '../../core/security/continuations';
 import { flows } from '../../core/security/policy';
 import { allocate, type Offer } from './allocation';
-import { literalRetrieval, type FindPayload, type ReadPayload } from './contract';
+import { boundedPath, boundedText } from './fields';
+import { cursorBytes, literalRetrieval, type FindPayload, type ReadPayload } from './contract';
 import { pageRecord, type Plan } from './envelope';
-import { fits, publish, tryPublish } from './publish';
+import { bothCopies, fits, publish, tryPublish } from './publish';
 
 export function findPage(payload: FindPayload) {
+  const titleField = payload.title && boundedText(payload.title, 'title');
+  let clipped = titleField !== payload.title;
+  const windows = payload.matches.map(m => {
+    const sectionPath = boundedPath(m.sectionPath);
+    if (sectionPath !== m.sectionPath) clipped = true;
+    return { ...m, sectionPath };
+  });
+  payload = {
+    ...payload,
+    title: titleField,
+    matches: windows,
+    truncated: clipped || payload.truncated,
+  };
   const plan: Plan = {
     sources: [pageRecord()],
     payload,
@@ -48,102 +62,129 @@ export function findPage(payload: FindPayload) {
   }
   return publish(plan);
 }
+
+// The handle has a fixed wire cost. Only nonterminal pages need this frame.
+const cursorReserve = 'x'.repeat(cursorBytes);
+type ReadPlan = Plan & { payload: ReadPayload };
+
+function remaining(state: PageState, positions: Position[]): ReadPlan {
+  const { payload, retrieval } = state;
+  const title = payload.title && boundedText(payload.title, 'title');
+  let truncated = title !== payload.title;
+  const queries = payload.queries.map((q, i) => {
+    const { index, offset } = positions[i];
+    const results: typeof q.results = [];
+    for (let j = index; j < q.results.length; j++) {
+      const chunk = q.results[j];
+      if (!chunk?.text) continue;
+      const text = j === index ? chunk.text.slice(offset) : chunk.text;
+      if (!text) continue;
+      const sectionPath = chunk.sectionPath && boundedPath(chunk.sectionPath);
+      if (sectionPath !== chunk.sectionPath) truncated = true;
+      results.push({ ...chunk, text, ...(sectionPath && { sectionPath }) });
+    }
+    return { ...q, results };
+  });
+  return {
+    sources: [pageRecord()],
+    payload: { ...payload, title, queries },
+    retrieval,
+    truncated,
+    conditions: queries.some(q => q.outcome) ? ['no_relevant_content'] : [],
+  };
+}
+
+// A terminal response never pays for a continuation, including when its
+// metadata must be omitted. Keep this same decision for the replay check.
+function terminal(plan: ReadPlan) {
+  const { payload } = plan;
+  const limit = 4 * Math.min(effectiveLimits().sourceTokens, effectiveLimits().evidenceTokens);
+  let bytes = 0;
+  for (const q of payload.queries) {
+    for (const c of q.results) {
+      bytes += Buffer.byteLength(c.text);
+      if (bytes > limit) return false;
+    }
+  }
+  if (fits(plan)) return true;
+  if (payload.title !== null) {
+    payload.title = null;
+    plan.truncated = true;
+    if (fits(plan)) return true;
+  }
+  for (const q of payload.queries) for (const c of q.results) delete c.sectionPath;
+  plan.truncated = true;
+  return fits(plan);
+}
+
 export function readPage(
   state: PageState,
   session: string,
   position?: Position[],
   previous?: string
 ) {
-  const { payload: original, retrieval } = state;
-  const positions = original.queries.map((_, i) => ({ index: 0, offset: 0, ...position?.[i] }));
-  const payload: ReadPayload = {
-    ...original,
-    queries: original.queries.map((q, i) => {
-      const { index, offset } = positions[i];
-      const results = q.results.slice(index);
-      if (offset) results[0] = { ...results[0], text: results[0].text.slice(offset) };
-      return { ...q, results };
-    }),
-  };
-  const plan: Plan = {
-    sources: [pageRecord()],
-    payload,
-    retrieval,
-    conditions: payload.queries.some(q => q.outcome) ? ['no_relevant_content'] : [],
-  };
-  // Avoid serializing a large document just to discover that it cannot fit.
-  const sourceBytes = effectiveLimits().sourceTokens * 4;
-  const small = payload.queries.every(
-    q => q.results.length <= 40 && q.results.every(c => Buffer.byteLength(c.text) <= sourceBytes)
-  );
-  if (small) {
-    const full = tryPublish(plan);
-    if (full) return full;
-  }
+  const positions = state.payload.queries.map((_, i) => ({
+    index: 0,
+    offset: 0,
+    ...position?.[i],
+  }));
+  const plan = remaining(state, positions);
+  if (terminal(plan)) return publish(plan);
   plan.truncated = true;
-  if (flows().retain) plan.cursor = 'x'.repeat(43);
-  const groups = payload.queries.map(q => {
+  plan.payload.title = null;
+  const retain = flows().retain;
+  const groups = plan.payload.queries.map(q => {
     const chunks = q.results;
     q.results = [];
     return chunks.map(
-      (c, index): Offer => ({
+      ({ sectionPath: _path, ...c }, index): Offer => ({
+        framing: bothCopies(JSON.stringify({ ...c, text: '' })) + (index ? 2 : 0),
         sourceId: c.sourceId,
-        text: c.text,
+        text: boundedText(c.text, 'reference'),
         score: c.score ?? 0,
-        set(value) {
-          if (!value) q.results.splice(index, 1);
-          else {
-            const { sectionPath: _path, ...fields } = c;
-            q.results[index] = { ...fields, text: value };
-          }
+        set(text) {
+          q.results.push({ ...c, text });
         },
       })
     );
   });
-  // Optional title and headings cannot prevent forward progress.
-  payload.title = null;
-  const lengths = allocate(plan, groups);
+  const lengths = allocate(retain ? { ...plan, cursor: cursorReserve } : plan, groups);
   let more = false;
   for (const [i, group] of groups.entries()) {
     const pos = positions[i];
-    for (const offer of group) {
-      const n = lengths.get(offer) ?? 0;
-      if (n < offer.text.length) {
-        pos.offset += n;
-        more = true;
-        break;
+    const chunks = state.payload.queries[i].results;
+    let j = 0;
+    while (pos.index < chunks.length) {
+      const text = chunks[pos.index]?.text;
+      if (text && pos.offset < text.length) {
+        pos.offset += lengths.get(group[j++]) ?? 0;
+        if (pos.offset < text.length) {
+          more = true;
+          break;
+        }
       }
       pos.index++;
       pos.offset = 0;
     }
   }
-  // Positions are string indices for replay, never byte budgets. Only
-  // advertise a cursor if actual returned text advanced a query.
-  const progress = positions.some(({ index, offset }, i) => {
-    const start = position?.[i] ?? { index: 0, offset: 0 };
-    return (
-      payload.queries[i].results.some(c => c.text) &&
-      (index > start.index || (index === start.index && offset > start.offset))
-    );
-  });
-  if (more && progress && plan.cursor) {
-    // Probe the next page's smallest complete code point before advertising
-    // continuation. A very large mandatory query can exhaust all capacity.
-    const next: ReadPayload = {
-      ...payload,
-      queries: payload.queries.map(q => ({ ...q, results: [] })),
-    };
-    const usable = positions.some(({ index, offset }, i) => {
-      const chunk = original.queries[i].results[index];
-      const cp = chunk?.text.codePointAt(offset);
-      if (cp === undefined) return false;
-      const { sectionPath: _path, ...fields } = chunk;
-      next.queries[i].results = [{ ...fields, text: String.fromCodePoint(cp) }];
-      const ok = fits({ ...plan, payload: next });
-      next.queries[i].results = [];
-      return ok;
-    });
-    plan.cursor = usable ? issue(state, positions, session, previous) : undefined;
-  } else delete plan.cursor;
+  if (retain && more && lengths.size) {
+    const next = remaining(state, positions);
+    if (terminal(next) || canContinue(next))
+      plan.cursor = issue(state, positions, session, previous);
+  }
   return publish(plan);
+}
+
+function canContinue(plan: ReadPlan) {
+  const queries = plan.payload.queries.map(q => ({ ...q, results: [] as typeof q.results }));
+  const payload = { ...plan.payload, title: null, queries };
+  return plan.payload.queries.some((q, i) => {
+    if (!q.results.length) return false;
+    const { sectionPath: _path, ...chunk } = q.results[0];
+    const text = String.fromCodePoint(chunk.text.codePointAt(0)!);
+    queries[i].results.push({ ...chunk, text });
+    const ok = fits({ ...plan, payload, truncated: true, cursor: cursorReserve });
+    queries[i].results.pop();
+    return ok;
+  });
 }
