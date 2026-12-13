@@ -213,7 +213,55 @@ const mutations = [
   ],
 ];
 
-function replay(id, paths, pattern, edits, baseline) {
+const manager = 'core/similarity/similaritySearchManager';
+const reviewMutations = [
+  [
+    'C2 #88 immediate only',
+    budget,
+    '#88',
+    ['fromAllowance || !!this.allowance', '!!this.allowance'],
+  ],
+  [
+    'C2 #88 reduced owner',
+    budget,
+    '#88',
+    [
+      'page.owner === this.parent',
+      '(page.owner === this.parent || page.owner === this.parent?.parent)',
+    ],
+  ],
+  [
+    'C3 #84 preview',
+    read,
+    '#84',
+    [
+      'allocate({ ...responseFields(document), queries: preview })',
+      'allocate({ queries: preview })',
+    ],
+  ],
+  ['C7 #87 delivery', manager, '#87', ["if (bytes > owner.remaining('textBytes'))", 'if (false)']],
+  [
+    'C9 #91 batch',
+    manager,
+    '#91 shared read exhaustion returns',
+    ['chunks = null;', 'throw error;'],
+  ],
+  ['C7 #92 duplicate', manager, '#92', ['if (!budgets[i] && this.has(query)) return;', '']],
+  [
+    'C7 #93 separator',
+    manager,
+    '#93',
+    ["textBytes(chunk.sectionPath?.join('|'))", 'textBytes(chunk.sectionPath)'],
+  ],
+  [
+    'C7 #93 code units',
+    manager,
+    '#93',
+    ["textBytes(chunk.sectionPath?.join('|'))", "(chunk.sectionPath?.join('|').length ?? 0)"],
+  ],
+];
+
+function replay(id, paths, pattern, edits, baseline, suite = 'settlementContract') {
   const key = '/src/(' + paths.join('|') + ')\\.ts$';
   const config = {
     ...jestConfig,
@@ -233,7 +281,7 @@ function replay(id, paths, pattern, edits, baseline) {
       '--runInBand',
       '--json',
       '--runTestsByPath',
-      'test/integration/settlementContract.test.ts',
+      `test/integration/${suite}.test.ts`,
       '-t',
       pattern,
     ],
@@ -295,4 +343,7 @@ if (process.argv.includes('--round13-baseline')) {
 } else {
   for (const [id, path, pattern, ...edits] of mutations)
     if (process.argv.length === 2 || process.argv.includes(id)) replay(id, [path], pattern, edits);
+  for (const [id, path, pattern, ...edits] of reviewMutations)
+    if (process.argv.length === 2 || process.argv.includes(id))
+      replay(id, [path], pattern, edits, undefined, 'settlementReview');
 }

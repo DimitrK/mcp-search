@@ -218,6 +218,14 @@ async function retrieve(
   const { budget } = scope();
   const policy = flows(env);
   const { queries, requested } = settlement;
+  // The lexical preview and final delivery must leave the same space for
+  // the response fields, including when JSON escapes limit the text prefix.
+  const responseFields = (document: DocumentRow) => ({
+    url: input.url,
+    title: document.metadata ? document.metadata.title : document.title ?? null,
+    ...(input.includeMetadata && { metadata: document.metadata ?? null }),
+    lastCrawled: document.last_crawled ?? new Date().toISOString(),
+  });
   const allocate = (payload: Pick<ReadFromPageOutputType, 'queries'>) => {
     const results = payload.queries;
     deliverEvidence(
@@ -251,7 +259,7 @@ async function retrieve(
         const preview = requested.map(({ query, index }) =>
           index < 0 ? resolveQuery(query, undefined, undefined, input.maxResults) : lexical[index]
         );
-        allocate({ queries: preview });
+        allocate({ ...responseFields(document), queries: preview });
         requested.forEach(({ index }, position) => {
           if (index >= 0) bytes[index] = outputBytes(preview[position].results);
         });
@@ -434,10 +442,7 @@ async function retrieve(
     if (results.some(entry => entry.warnings?.includes('embedding_unavailable'))) degraded();
     if (allPathsMissed(results)) note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
     const payload: ReadFromPageOutputType = {
-      url: input.url,
-      title: document.metadata ? document.metadata.title : document.title ?? null,
-      ...(input.includeMetadata && { metadata: document.metadata ?? null }),
-      lastCrawled: document.last_crawled ?? new Date().toISOString(),
+      ...responseFields(document),
       queries: results,
       note,
       ...(warnings.length && { warnings }),

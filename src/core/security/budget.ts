@@ -109,7 +109,7 @@ export class Budget {
     this.charge('images');
     this.meter('imageBytes', bytes);
   }
-  async slot<T>(work: () => Promise<T>, pages = false): Promise<T> {
+  async slot<T>(work: () => Promise<T>, pages = false, fromAllowance = false): Promise<T> {
     const key = pages ? 'activePages' : 'active';
     checkDeadline();
     requireLimit(this[key] < this.limits.concurrency);
@@ -125,11 +125,14 @@ export class Budget {
     signal?.addEventListener('abort', release, { once: true });
     // A page can lend its occupied slot to one child at a time. Independent
     // allowances and additional children must acquire a slot up the chain.
-    const page = pages && this.allowance ? scopes.getStore()?.page : undefined;
+    // Walk through reductions, enforcing each cap. Only the budget that
+    // opened the page has an occupied slot to lend.
+    const eligible = fromAllowance || !!this.allowance;
+    const page = pages && eligible ? scopes.getStore()?.page : undefined;
     const borrow = page && page.owner === this.parent && !page.lent;
     try {
       if (borrow) page.lent = true;
-      return await (this.parent && !borrow ? this.parent.slot(work, pages) : work());
+      return await (this.parent && !borrow ? this.parent.slot(work, pages, eligible) : work());
     } finally {
       if (borrow) page.lent = false;
       signal?.removeEventListener('abort', release);

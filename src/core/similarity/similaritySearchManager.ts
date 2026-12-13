@@ -2,7 +2,7 @@ import { resolveQuery, settleQueries } from './retrieval';
 import { textBytes } from '../content/textBytes';
 import { withCall, scope, type Settlement, type Budget } from '../security/budget';
 import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
-import { HttpStatusError } from '../errors';
+import { ControlError, HttpStatusError } from '../errors';
 import type pino from 'pino';
 import { getEnvironment } from '../../config/environment';
 import {
@@ -65,6 +65,7 @@ class SearchBatch extends Map<string, ConsolidatedChunk[]> {
     super();
     this.warnings = [...new Set(outcomes?.flatMap(entry => entry.warnings ?? []))];
     queries.forEach((query, i) => {
+      if (!budgets[i] && this.has(query)) return;
       const lexical = outcomes?.[i].results.map(({ id, text, sectionPath, score }) => ({
         id,
         text,
@@ -297,21 +298,33 @@ export class SimilaritySearchManager {
       // The page handler resolves its own lexical fallback. Direct batches
       // share one eligible read and retain the semantic attempt positions.
       if (!settlement && queries.length && budget.remaining('queries')) {
-        const chunks = await unconfiguredChunks(url, options);
-        if (chunks) {
+        let chunks;
+        try {
+          chunks = await unconfiguredChunks(url, options);
+        } catch (error) {
+          if (!(error instanceof ControlError && error.reason === 'limit_exceeded')) throw error;
+          // A failed shared read still settles each funded occurrence.
+          // Undefined is reserved for the normal semantic path.
+          chunks = null;
+        }
+        if (chunks !== undefined) {
+          const eligible = chunks ?? undefined;
           const { attempts, budgets } = await settleQueries(
             queries,
             async query => {
               const { budget: owner } = scope();
               owner.queries(query);
-              const entry = resolveQuery(query, undefined, chunks, maxResults, true);
-              owner.charge(
-                'textBytes',
-                entry.results.reduce(
-                  (sum, chunk) => sum + textBytes(chunk.text) + textBytes(chunk.sectionPath),
-                  0
-                )
+              const entry = resolveQuery(query, undefined, eligible, maxResults, true);
+              const bytes = entry.results.reduce(
+                (sum, chunk) =>
+                  sum + textBytes(chunk.text) + textBytes(chunk.sectionPath?.join('|')),
+                0
               );
+              // Delivery can fail after lexical ranking has completed.
+              if (bytes > owner.remaining('textBytes')) {
+                entry.results = [];
+                entry.note = 'limit_exceeded';
+              } else owner.charge('textBytes', bytes);
               return entry;
             },
             concurrency
