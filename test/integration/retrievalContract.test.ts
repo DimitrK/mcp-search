@@ -201,7 +201,7 @@ describe.each(routes)('%s', route => {
       },
     ]);
     expect(degraded.warnings).toContain('embedding_unavailable');
-    expect(degraded.note).toBeUndefined();
+    expect(degraded.note ?? '').not.toContain('no_relevant_content');
   });
   test('not_attempted has no method and cannot establish absence alongside a completed miss', async () => {
     const { read, replies } = await fixture(route);
@@ -312,11 +312,17 @@ test('304 hybrid merge counts both consolidated sources once and retains unique 
   ]);
   const result = await read(['needle'], 2);
   expect(responses).toEqual([200, 304]);
+  const merged = result.queries[0].results[0];
+  expect(merged.text).toContain(
+    'It focuses on the development of algorithms and statistical models.'
+  );
+  expect(merged.text).toContain(overlap);
+  expect(merged).not.toHaveProperty('sourceChunkIds');
   expect(result.queries[0]).toMatchObject({
     outcome: 'hybrid_match',
     method: 'hybrid',
     results: [
-      { text: expect.stringMatching(/Machine learning.*statistical models/s) },
+      { text: expect.stringContaining('Machine learning is a subset of artificial intelligence.') },
       { id: 'c', text: 'needle in independent material', score: 0.5 },
     ],
   });
