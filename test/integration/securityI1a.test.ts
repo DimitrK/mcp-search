@@ -1,3 +1,4 @@
+import { DuckDBInstance } from '@duckdb/node-api';
 import { once } from 'node:events';
 import { Client as HttpClient } from 'undici';
 import { createServer, type RequestListener, type Server } from 'node:http';
@@ -2557,3 +2558,55 @@ test.each(['replay', 'subframe', 'different URL'])(
     );
   }
 );
+
+test('worker initialization timeout awaits exit before rejecting the lease', async () =>
+  withStore(async settings => {
+    configure({
+      ...settings,
+      VECTOR_DB_MODE: 'thread',
+      WORKER_INIT_TIMEOUT_MS: '1',
+      VECTOR_DB_WORKER_PATH: join(process.cwd(), 'src/core/vector/store/worker/db-worker.js'),
+    });
+    const pool = new WorkerDuckDbPool(1000);
+    const listeners = jest.spyOn(Worker.prototype, 'on');
+    const read = jest.fn(async () => 1);
+    try {
+      await expect(pool.withConnection(read)).rejects.toThrow('initialization timed out after 1ms');
+      const threads = new Set(
+        listeners.mock.contexts.filter((_, i) => listeners.mock.calls[i][0] === 'message')
+      );
+      expect([...threads].map(w => w.threadId)).toEqual([-1]);
+      expect(existsSync(getDatabasePath())).toBe(false);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      await pool.close();
+    }
+  }));
+
+test('inline sibling rejection cancels before native file creation', async () =>
+  withStore(async () => {
+    const create = jest.spyOn(DuckDBInstance, 'create');
+    await expect(
+      withCall(() => Promise.all([getPool(), Promise.reject(new Error('sibling'))]))
+    ).rejects.toThrow('sibling');
+    expect(create).not.toHaveBeenCalled();
+    await expect(
+      (await import('node:fs/promises')).readdir(getEnvironment().DATA_DIR!)
+    ).resolves.toEqual([]);
+  }));
+
+test('inline cancellation drains and closes an already submitted native open', async () =>
+  withStore(async () => {
+    const closeSync = jest.fn();
+    let fail!: (error: Error) => void;
+    const sibling = new Promise<never>((_, reject) => {
+      fail = reject;
+    });
+    jest.spyOn(DuckDBInstance, 'create').mockImplementationOnce(async () => {
+      fail(new Error('sibling'));
+      await wait(30);
+      return { closeSync } as unknown as DuckDBInstance;
+    });
+    await expect(withCall(() => Promise.all([getPool(), sibling]))).rejects.toThrow('sibling');
+    expect(closeSync).toHaveBeenCalledTimes(1);
+  }));

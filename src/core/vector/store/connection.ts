@@ -92,8 +92,14 @@ export async function initDuckDb(): Promise<DuckDbDatabaseLike> {
           );
       },
     };
-    await runSchema(adapterDb as unknown as DuckDbDatabaseLike as unknown as never);
-    return adapterDb;
+    try {
+      checkDeadline();
+      await runSchema(adapterDb);
+      return adapterDb;
+    } catch (error) {
+      instance.closeSync();
+      throw error;
+    }
   } catch {
     throw new DatabaseError('database_failed');
   }

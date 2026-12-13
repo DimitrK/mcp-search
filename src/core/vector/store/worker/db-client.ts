@@ -189,8 +189,8 @@ async function ensureInitialized() {
   if (isInitialized) return;
   if (initPromise) return initPromise;
 
+  const session = getWorker();
   initPromise = new Promise<boolean>((resolve, reject) => {
-    const session = getWorker();
     const w = session as unknown as MinimalMessenger;
 
     // Worker initialization can legitimately take time due to:
@@ -229,6 +229,11 @@ async function ensureInitialized() {
       }
     };
     w.on('message', onInit);
+  }).catch(async error => {
+    // Initialization can fail before the pool has a session handle. Keep the
+    // lease until this worker has exited, including on the startup timeout.
+    if (worker === session) await retireOpeningWorker();
+    throw error;
   });
 
   return initPromise;

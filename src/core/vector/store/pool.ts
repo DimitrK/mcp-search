@@ -1,4 +1,5 @@
-import { checkDeadline, currentSignal, onCancel } from '../../security/budget';
+import { setImmediate } from 'node:timers/promises';
+import { checkDeadline, currentSignal, onCancel, track } from '../../security/budget';
 import { getEnvironment } from '../../../config/environment';
 import { initDuckDb, DuckDbDatabaseLike, DuckDbConnectionLike } from './connection';
 
@@ -254,6 +255,12 @@ async function createPool(opts?: { correlationId?: string }): Promise<DuckDbPool
   const env = getEnvironment();
   const mode = env.VECTOR_DB_MODE ?? 'inline';
   if (mode === 'inline') {
+    // Give sibling failures a chance to cancel before native file creation,
+    // which DuckDB cannot interrupt once submitted.
+    if (currentSignal()) {
+      await setImmediate();
+      checkDeadline();
+    }
     const db = await initDuckDb();
     return new DuckDbPool(db);
   }
@@ -279,12 +286,17 @@ export async function getPool(opts?: { correlationId?: string }): Promise<DuckDb
     checkDeadline();
     if (deployment !== getEnvironment()) throw new Error('deployment_changed');
     const pool = await createPool(opts);
-    if (deployment !== getEnvironment()) {
+    try {
+      checkDeadline();
+      if (deployment !== getEnvironment()) throw new Error('deployment_changed');
+    } catch (error) {
       await pool.close();
-      throw new Error('deployment_changed');
+      throw error;
     }
     return pool;
   })();
+  // Drain any native open already submitted before returning from this call.
+  if (currentSignal()) track(ready);
   const entry: PoolEntry = { deployment, ready };
   pools[GLOBAL_KEY] = entry;
   try {
