@@ -5,6 +5,7 @@ import { getEnvironment } from '../../../config/environment';
 import {
   requireRetention,
   admitRecord,
+  admittedIndexDimension,
   eligibleRecord,
   hasDecision,
   invalidateRecord,
@@ -76,6 +77,9 @@ export async function replaceChunksForUrl(
   requireRetention();
   const deployment = getEnvironment();
   chargeStoredChunks(chunks);
+  // Snapshot the width verified by the fixed-size FLOAT column on insert.
+  // Empty replacements without an embedding config have nothing to rank.
+  const dimension = opts?.embeddingConfig?.dimension ?? chunks[0]?.embedding?.length ?? 0;
   const identity = opts?.document?.content_hash ?? randomUUID();
   const rows = new Map<string, ChunkRow>();
   for (const chunk of chunks) {
@@ -112,7 +116,7 @@ export async function replaceChunksForUrl(
   // A later insert may roll back the table replacement. Publish only after commit.
   if (deployment === getEnvironment()) {
     if (recreated) invalidateIndexes();
-    admitRecord('index:' + url, identity);
+    admitRecord('index:' + url, identity, dimension);
   }
 }
 
@@ -161,12 +165,13 @@ export async function similaritySearch(
   url: string,
   embedding: number[],
   limit: number,
-  dimension = 1536
+  _dimensionHint?: number
 ): Promise<SimilarChunkRow[]> {
-  requireRetention();
+  const dimension = admittedIndexDimension(url);
+  if (!dimension) return [];
+  validateVector(embedding, dimension);
   const identity = await eligibleIndex(url);
   if (!identity) return [];
-  validateVector(embedding, dimension);
   const pool = await getPool();
   return await pool.withConnection(async conn => {
     // Embed array as literal to avoid DuckDB parameter issues with arrays

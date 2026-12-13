@@ -34,14 +34,24 @@ export function requireRetention() {
 
 // No durable evidence of eligibility yet. Only this deployment's successful replacements
 // can be revalidated. Eviction or restart forces fresh acquisition, including on upgrade.
-const decisions = new WeakMap<Environment, Map<string, string>>();
+interface Admission {
+  identity: string;
+  dimension?: number;
+}
+const decisions = new WeakMap<Environment, Map<string, Admission>>();
+export function admittedIndexDimension(url: string) {
+  requireRetention();
+  return decisions.get(getEnvironment())?.get('index:' + url)?.dimension;
+}
 export function hasDecision(key: string) {
   checkDeadline();
   return flows().retain && decisions.get(getEnvironment())?.has(key);
 }
 export function eligibleRecord(key: string, identity?: string | null) {
   checkDeadline();
-  return flows().retain && !!identity && decisions.get(getEnvironment())?.get(key) === identity;
+  return (
+    flows().retain && !!identity && decisions.get(getEnvironment())?.get(key)?.identity === identity
+  );
 }
 export function invalidateRecord(key: string) {
   decisions.get(getEnvironment())?.delete(key);
@@ -50,12 +60,17 @@ export function invalidateIndexes() {
   const records = decisions.get(getEnvironment());
   if (records) for (const key of records.keys()) if (key.startsWith('index:')) records.delete(key);
 }
-export function admitRecord(key: string, identity: string) {
+export function admitRecord(key: string, identity: string, dimension?: number) {
   checkDeadline();
   const env = getEnvironment();
   if (!flows(env).retain) throw new ControlError('disclosure_denied');
-  const records = decisions.get(env) ?? new Map<string, string>();
-  records.set(key, identity);
+  const records = decisions.get(env) ?? new Map<string, Admission>();
+  // Reaffirming the same document after storage must preserve its width.
+  if (dimension === undefined && records.get(key)?.identity === identity) return;
+  // Legacy admissions use the original fixed-width schema. Replacements
+  // supply the committed width, including zero for an empty, untyped index.
+  if (dimension === undefined && key.startsWith('index:')) dimension = 1536;
+  records.set(key, { identity, dimension });
   if (records.size > 1024) records.delete(records.keys().next().value!);
   decisions.set(env, records);
 }
