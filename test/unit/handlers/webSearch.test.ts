@@ -1092,6 +1092,91 @@ describe('search projection and admission', () => {
     }
   });
 
+  async function orderedLinks(letters: string[], mode: 'reservation' | 'headings') {
+    const headings = mode === 'headings';
+    const items = letters.map(letter => ({
+      ...item,
+      link: ('https://example.com/doc' + letter).padEnd(headings ? 26 : 1223, 'x'),
+      title: 'T',
+      snippet: 'S',
+      ...(!headings && { score: 1 }),
+    }));
+    const search = jest
+      .fn<SearchProvider['search']>()
+      .mockResolvedValue(mockProviderResponse('test', { provider: 'tavily', items }));
+    MockedCreateSearchProvider.mockReturnValue({ name: 'tavily', displayName: 'Tavily', search });
+    for (const letter of letters) {
+      const chunk = {
+        ...hit,
+        id: letter.repeat(64),
+        ...(headings && { sectionPath: [letter.repeat(256)] }),
+      };
+      mockLoadPage.mockResolvedValueOnce(
+        page({ queries: [{ results: [chunk] }], lastCrawled: '2026' })
+      );
+    }
+    const run = () => handleWebSearch({ query: 'test', minimal: true }, log);
+    const limits = headings ? { evidenceTokens: 100 } : { resultTokens: 7444 / 4 };
+    const result = await withCall(run, undefined, limits);
+    const body = JSON.parse(result.content[0].text);
+    expect(body).toEqual(result.structuredContent);
+    expect(body.delivery).toMatchObject({
+      outcome: 'truncated',
+      budgetTruncated: true,
+      reason: 'continuation_unavailable',
+    });
+    const serialized = JSON.stringify(result);
+    expect(Buffer.byteLength(serialized)).toBe(headings ? 3594 : 7444);
+    const returned = body.payload.queries[0].result.items;
+    expect(returned).toMatchObject([
+      { title: 'T', snippet: 'S' },
+      { title: 'T', snippet: 'S' },
+    ]);
+    const chunks = [];
+    for (const entry of returned)
+      chunks.push(...(entry.inPageMatchingReferences?.relevantChunks ?? []));
+    return { serialized, chunks };
+  }
+
+  test('tied provider offers compare their best references before reservation', async () => {
+    const forward = await orderedLinks(['a', 'b'], 'reservation');
+    const reversed = await orderedLinks(['b', 'a'], 'reservation');
+    for (const { chunks } of [forward, reversed]) expect(chunks).toMatchObject([hit]);
+    expect(reversed.serialized).toBe(forward.serialized);
+  });
+
+  test('optional headings follow reference order when links are reversed', async () => {
+    const forward = await orderedLinks(['a', 'b'], 'headings');
+    const reversed = await orderedLinks(['b', 'a'], 'headings');
+    for (const { chunks } of [forward, reversed]) {
+      expect(chunks).toMatchObject([
+        { ...hit, sectionPath: ['a'.repeat(256)] },
+        { ...hit, id: 'b'.repeat(64) },
+      ]);
+      expect(chunks[1]).not.toHaveProperty('sectionPath');
+    }
+    expect(reversed.serialized).toBe(forward.serialized);
+  });
+
+  test('optional headings rank score before query position and query position before ID', async () => {
+    const query = fourLinks([26, 26, 26, 26], () => 'S');
+    const path = ['h'.repeat(256)];
+    for (const [i, id] of ['a', 'zzz', 'bb', 'c'].entries()) {
+      const chunk = { id, text: 'hit', score: i === 0 ? 0.98 : 0.99, sectionPath: path };
+      mockLoadPage.mockResolvedValueOnce(
+        page({ queries: [{ results: [chunk] }], lastCrawled: '2026' })
+      );
+    }
+    const result = await withCall(() => handleWebSearch({ query, minimal: true }, log), undefined, {
+      evidenceTokens: 100,
+    });
+    const body = JSON.parse(result.content[0].text);
+    const paths = [];
+    for (const q of body.payload.queries)
+      paths.push(q.result.items[0].inPageMatchingReferences.relevantChunks[0].sectionPath);
+    expect(paths).toEqual([undefined, path, undefined, undefined]);
+  });
+
   test.each([8000, 7444])(
     'a second chunk cannot displace four affordable best matches at %i bytes',
     async limit => {

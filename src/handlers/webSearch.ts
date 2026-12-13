@@ -37,15 +37,24 @@ interface Candidate {
 type SearchOffer = Offer & { id?: string };
 type Ranked = { score?: number; id?: string };
 
-// Query position is compared between groups. Inside one query, use the same
-// reference order for admission, reservation, growth and optional headings.
-function compareWithinQuery(a: Ranked, b: Ranked) {
-  const score = (b.score ?? 0.5) - (a.score ?? 0.5);
-  if (score) return score;
+// Only headings span query groups here. Reservation and growth compare
+// query positions in the allocator.
+function compareRanked(a: Ranked, b: Ranked, queryOrder = 0) {
+  const order = (b.score ?? 0.5) - (a.score ?? 0.5) || queryOrder;
+  if (order) return order;
   // Provider fields follow tied references and retain title before snippet.
   if (a.id === undefined || b.id === undefined)
     return Number(a.id === undefined) - Number(b.id === undefined);
   return a.id.length - b.id.length || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+// A reservation can reach past tied provider fields to the references below.
+function compareOffers(a: SearchOffer[], b: SearchOffer[]) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const order = compareRanked(a[i], b[i]);
+    if (order) return order;
+  }
+  return b.length - a.length;
 }
 
 export async function handleWebSearch(
@@ -114,7 +123,6 @@ export async function handleWebSearch(
     const confidential = classification() === 'confidential';
     const makeRecord =
       confidential || input.enableSimilaritySearch === false ? providerRecord : record;
-    const records = new Map<string, Source>();
     const projected: {
       source: Source;
       items: Item[];
@@ -123,14 +131,14 @@ export async function handleWebSearch(
       group: number;
     }[] = [];
     type Reference = NonNullable<Item['inPageMatchingReferences']>['relevantChunks'][number];
-    const headings = new Map<Reference, string[]>();
+    const headings: { chunk: Reference; path: string[]; group: number }[] = [];
     const optional: { item: Item; displayLink?: string; formattedUrl?: string }[] = [];
     const groups: SearchOffer[][] = queries.map(() => []);
     let omitted = false;
-    let nextId = 1;
-    // Round-robin source admission leaves room for later queries before ranking.
-    for (const { raw, query, group, rank, items } of candidates.sort((a, b) => a.rank - b.rank)) {
+    const valid: (Candidate & { url: string })[] = [];
+    for (const candidate of candidates.sort((a, b) => a.rank - b.rank)) {
       checkDeadline();
+      const { raw } = candidate;
       if (
         typeof raw.link !== 'string' ||
         !isHttpUrl(raw.link) ||
@@ -141,9 +149,14 @@ export async function handleWebSearch(
         omitted = true;
         continue;
       }
-      const url = normalizeUrl(raw.link);
-      const source = records.get(url) ?? makeRecord('s' + nextId++);
-      records.set(url, source);
+      valid.push({ ...candidate, url: normalizeUrl(raw.link) });
+    }
+    // Keep source IDs stable under link reversal without changing fetch order.
+    const urls = [...new Set(valid.map(c => c.url))].sort();
+    const records = new Map(urls.map((url, i) => [url, makeRecord('s' + (i + 1))]));
+    for (const { raw, query, group, rank, items, url } of valid) {
+      checkDeadline();
+      const source = records.get(url)!;
       if (!eligible(source)) continue;
       const sourceId = source.sourceId;
       const score =
@@ -178,7 +191,7 @@ export async function handleWebSearch(
           );
           if ('matches' in page) throw new Error('unexpected_literal');
           item.retrieval = page.retrieval;
-          const chunks = [...page.payload.queries[0].results].sort(compareWithinQuery);
+          const chunks = [...page.payload.queries[0].results].sort(compareRanked);
           if (!chunks.length) item.outcome = 'no_relevant_content';
           const refs: NonNullable<Item['inPageMatchingReferences']> = {
             sourceId,
@@ -188,7 +201,7 @@ export async function handleWebSearch(
           for (const c of chunks) {
             const { sectionPath, ...fields } = c;
             const chunk: Reference = { ...fields, sourceId, text: '' };
-            if (sectionPath) headings.set(chunk, sectionPath);
+            if (sectionPath) headings.push({ chunk, path: sectionPath, group });
             offer(
               c.text,
               v => {
@@ -238,10 +251,10 @@ export async function handleWebSearch(
     const ranked = queries.map(() => [] as typeof projected);
     for (const candidate of projected) {
       if (!eligible(candidate.source)) continue;
-      candidate.offers.sort(compareWithinQuery);
+      candidate.offers.sort(compareRanked);
       ranked[candidate.group].push(candidate);
     }
-    for (const list of ranked) list.sort((a, b) => compareWithinQuery(a.offers[0], b.offers[0]));
+    for (const list of ranked) list.sort((a, b) => compareOffers(a.offers, b.offers));
     const admit = ({ item, source, items, offers, group }: (typeof projected)[number]) => {
       const fresh = !plan.sources.includes(source);
       if (fresh) plan.sources.push(source);
@@ -273,10 +286,11 @@ export async function handleWebSearch(
     const reserved = reserve(plan, groups);
     for (let rank = 0; ranked.some(list => list[rank]); rank++)
       for (const list of ranked) if (list[rank]) admit(list[rank]);
-    for (const group of groups) group.sort(compareWithinQuery);
+    for (const group of groups) group.sort(compareRanked);
     const lengths = allocate(plan, groups, reserved);
     // Keep the truncation notice reserved until all optional paths have been tried.
-    for (const [chunk, path] of headings) {
+    headings.sort((a, b) => compareRanked(a.chunk, b.chunk, a.group - b.group));
+    for (const { chunk, path } of headings) {
       if (!chunk.text) continue;
       chunk.sectionPath = path;
       if (!fits(plan)) {
