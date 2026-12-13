@@ -1945,7 +1945,7 @@ async function navigationContext() {
       route = handler;
     },
   } as unknown as BrowserContext);
-  const request = async (target: string) => {
+  const request = async (target: string, childFrame = false) => {
     let aborted = false;
     await route({
       request: () => ({
@@ -1953,7 +1953,7 @@ async function navigationContext() {
         isNavigationRequest: () => true,
         url: () => target,
         headers: () => ({}),
-        frame: () => ({ parentFrame: () => null }),
+        frame: () => ({ parentFrame: () => (childFrame ? {} : null) }),
       }),
       abort: async () => {
         aborted = true;
@@ -1963,7 +1963,7 @@ async function navigationContext() {
     guard();
     if (aborted) throw new Error('aborted');
   };
-  const goto = jest.fn(request);
+  const goto = jest.fn((target: string) => request(target));
   return {
     request,
     goto,
@@ -2504,3 +2504,56 @@ test('completed batch consumes the entire query prefix before the chunk batch', 
 test('direct embedding rejects a query prefix longer than the input', async () => {
   await expect(embedder('http://127.0.0.1').embed([], 1)).rejects.toThrow('limit_exceeded');
 });
+
+test('independent navigation owns its first request and both redirect debits', async () => {
+  const hits: string[] = [];
+  const base = await fixture((req, res) => {
+    hits.push(req.url!);
+    if (req.url === '/child') return res.writeHead(302, { location: '/hop' }).end();
+    if (req.url === '/hop') return res.writeHead(302, { location: '/hop2' }).end();
+    res.end('ok');
+  }, true);
+  await withCall(
+    () =>
+      withPage(async () => {
+        const browser = await navigationContext();
+        await browser.navigate(base + '/main');
+        await expect(browser.request(base + '/child')).rejects.toThrow('limit_exceeded');
+        expect(scope().page?.requests).toBe(1);
+        expect(scope().budget.used).toMatchObject({ pages: 2, browserRequests: 3 });
+      }),
+    undefined,
+    { browserRequests: 2 }
+  );
+  expect(hits).toEqual(['/main', '/child', '/hop']);
+});
+
+test.each(['replay', 'subframe', 'different URL'])(
+  'in-flight goto charges a separate page for %s',
+  async kind => {
+    const hits: string[] = [];
+    const base = await fixture((req, res) => {
+      hits.push(req.url!);
+      res.end('ok');
+    }, true);
+    await withPage(async () => {
+      const browser = await navigationContext();
+      browser.goto.mockImplementationOnce(async target => {
+        if (kind === 'replay') {
+          // Dispatch both callbacks before either lane can run.
+          await Promise.all([browser.request(target), browser.request(target)]);
+        } else {
+          await browser.request(
+            kind === 'different URL' ? base + '/other' : target,
+            kind === 'subframe'
+          );
+        }
+        expect(scope().budget.used.pages).toBe(2);
+      });
+      await browser.navigate(base + '/main');
+    });
+    expect(hits).toEqual(
+      kind === 'replay' ? ['/main', '/main'] : [kind === 'subframe' ? '/main' : '/other']
+    );
+  }
+);

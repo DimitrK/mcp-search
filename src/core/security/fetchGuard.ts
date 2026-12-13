@@ -231,9 +231,11 @@ export async function guardBrowserRoutes(context: BrowserContext, userAgent: str
         (async () => {
           try {
             check();
-            browserRequest();
             const request = route.request();
-            if (request.method() !== 'GET') return await route.abort();
+            if (request.method() !== 'GET') {
+              browserRequest();
+              return await route.abort();
+            }
             // Only the matching main request can spend goto's claim. Frames
             // and script-initiated navigations must acquire their own page.
             const planned =
@@ -244,6 +246,7 @@ export async function guardBrowserRoutes(context: BrowserContext, userAgent: str
             const lane = next++ % lanes.length;
             const perform = async () => {
               check();
+              browserRequest();
               const response = await followRedirects(
                 new URL(request.url()),
                 {
