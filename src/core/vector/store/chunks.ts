@@ -175,7 +175,7 @@ export async function similaritySearch(
        1 - (embedding <=> ${embeddingLiteral}) AS score
      FROM chunks
      WHERE url = $1
-     ORDER BY embedding <-> ${embeddingLiteral}
+     ORDER BY score DESC, created_at, id
      LIMIT $2`;
     const rows = await promisifyAll<SimilarChunkRow>(conn, sql, [url, limit]);
     return eligibleRecord('index:' + url, identity) ? rows : [];
