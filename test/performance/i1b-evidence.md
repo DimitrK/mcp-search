@@ -1,10 +1,18 @@
 # I1b implementation and release checks
 
-The comparison starts at `47beb0b` on `feat/security-i1b` in the dedicated I1b worktree. The design reference is injection-design.md v5.3. The changes do not modify outbound code, the I1a policy, acquisition limits, gate, capability policy or diagnostics. They introduce no durable content store or scanner.
+The comparison starts at `47beb0b` on `feat/security-i1b` in the dedicated I1b worktree. The design reference is injection-design.md v5.4. The changes do not modify outbound code, the I1a policy, acquisition limits, gate, capability policy or diagnostics. They introduce no durable content store or scanner.
 
 ## Release status
 
 **Latency remains uncertified. This gate cannot be certified while other work is running on the host.** The [five round 1 pairs](i1b-offline.md#round-1-descriptive-comparison) gave a descriptive median of +2.394675% under a superseded protocol. The shared process, fixed order, missing raw samples and missing control preclude release conclusions. Both revisions completed all twelve tasks in twelve calls in those runs. The largest ordinary candidate envelope was 90 estimated tokens. See the [v5.2 protocol](i1b-offline.md#protocol-for-v52) and [publication costs](i1b-offline.md#round-1-response-costs).
+
+## Round 6 allocation (§9)
+
+For #24, `compareOffers` in `src/handlers/webSearch.ts` compares each eligible link's sorted offers until the first difference. Tied titles and snippets therefore leave the best references to decide which link is tried first, before admission and reservation. A longer list wins when one list is an exact prefix of the other. The handler assigns source IDs by sorted unique normalized URL so reversing the links also preserves the IDs in both representations. Fetches retain their original order.
+
+For #25, the handler sorts optional headings after evidence allocation and before trying any paths against the remaining capacity. Both paths use `compareRanked` for descending score, ascending query position, then ascending UTF-16 ID length and lexicographic value. Links compete within a query. Headings compete across queries.
+
+The [round 6 reversals and mutations](i1b-mutations.md#round-6) compare complete serialized responses, including source IDs.
 
 ## Round 5 allocation (§9)
 

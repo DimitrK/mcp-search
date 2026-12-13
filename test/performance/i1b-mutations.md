@@ -216,3 +216,24 @@ Each mutation ran alone against the three new tests in `test/unit/handlers/webSe
 | 147 | #24 | Sort ranked links only by the score of their first offer. | `tied references on different links` reserved the `b` link first. Both single-link cases still passed. |
 
 On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` passed. The first full `npm test -- --runInBand` run passed 63 suites with 1 skipped out of 64, and 813 tests with 37 skipped out of 850. There were zero failures and zero snapshots. The I1a integration suite passed on that run with no timeout or retry. The latency measurement was not run.
+
+## Round 6
+
+The [round 6 handler](i1b-evidence.md#round-6-allocation-9) tests reverse the same two Tavily links. Each has title `T`, snippet `S` and a 0.99 match containing `hit`. The IDs are 64 copies of `a` or `b`. Both links keep their titles and snippets. Each measurement counts the entire serialized response in UTF-8 bytes.
+
+| Case | At `394222b`, forward / reversed | Round 6, forward / reversed | Bytes per response in all four runs |
+| --- | --- | --- | ---: |
+| #24, sole match with 1,223-byte links, provider scores of 1 and a 1,861-token result limit | a / b | a / a | 7,444 |
+| #25, sole 256-byte heading with 26-byte links and a 100-token evidence pool | a / b | a / a | 3,594 |
+
+Both references survive in `a`, `b` order for #25. The tests require byte-for-byte equality across each reversal, matching text and structured bodies, and delivery marked `truncated` with `budgetTruncated: true` and reason `continuation_unavailable`.
+
+Each mutation ran alone in `src/handlers/webSearch.ts` with `npm test -- --runInBand --runTestsByPath test/unit/handlers/webSearch.test.ts -t 'tied provider|optional headings'`. The original code was restored after each run.
+
+| ID | Change | Failing assertions | Failed / passed |
+| ---: | --- | --- | ---: |
+| 148 | Compare only the first offer of each link. | #24 kept the reversed link's `b` match. Both heading tests passed. | 1 / 2 |
+| 149 | Remove the heading sort. | #25 kept the reversed link's `b` heading. The cross-query case kept Q1 at 0.98 ahead of Q2 at 0.99. | 2 / 1 |
+| 150 | Remove the sort of unique normalized URLs before assigning source IDs. | Both reversals kept the correct evidence but swapped source IDs, failing response equality. | 2 / 1 |
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` passed. The first full `npm test -- --runInBand` run passed 63 suites with 1 skipped out of 64, and 816 tests with 37 skipped out of 853. There were zero failures and zero snapshots. The offline latency measurement was not run.
