@@ -6,14 +6,16 @@
 [![Docker Pulls](https://img.shields.io/docker/pulls/dimitrisk/mcp-search)](https://hub.docker.com/r/dimitrisk/mcp-search)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A **production-ready** Model Context Protocol (MCP) server for web search and semantic page content retrieval with local vector caching. Built for AI agents that need reliable, fast, and contextually relevant web information.
+A Model Context Protocol (MCP) server for web search and page retrieval with optional semantic ranking and local caching.
+
+**0.6.0 changes the defaults.** HTTP reading, lexical matching and literal `find` work without credentials. Search requires permission to disclose queries. Review the [migration example](RELEASE.md#060-breaking-changes-for-i1a) before upgrading.
 
 ## ✨ Features
 
 - 🔍 **Search Provider Adapters**: Google Custom Search, Brave Search, DuckDuckGo, or Tavily with normalized results
 - 🧠 **Semantic Page Reading**: Extract and chunk content with embedding-based similarity search
 - 📸 **Rendered Screenshots**: Capture viewport, content, or full page as a bounded JPEG without indexing
-- 💾 **Local Vector Caching**: DuckDB + VSS extension for persistent, fast retrieval
+- 💾 **Local Vector Caching**: Optional DuckDB storage for approved public content
 - 🛡️ **Production Security**: Input validation, content filtering, graceful degradation
 - 📊 **Observability**: Structured logging, correlation IDs, performance metrics
 - 🐳 **Container Ready**: Docker support with multi-platform builds
@@ -28,7 +30,7 @@ Follow this guide to create your Google Search API credentials: [Programmable Se
 
 ### Installing MCP through NPM
 
-[![Add MCP Server web-search to LM Studio](https://files.lmstudio.ai/deeplink/mcp-install-dark.svg)](https://lmstudio.ai/install-mcp?name=web-search&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBkaW1pdHJrL21jcC1zZWFyY2giXSwiZW52Ijp7IlNFQVJDSF9QUk9WSURFUiI6Imdvb2dsZSIsIlNFQVJDSF9FTkdJTkVfQVBJX0tFWSI6IltFTlRFUiBTRUFSQ0ggRU5HSU5FIEFQSSBLRVldIiwiR09PR0xFX1NFQVJDSF9FTkdJTkVfSUQiOiJbRU5URVIgR09PR0xFIFNFQVJDSCBFTkdJTkUgSURdIiwiRU1CRURESU5HX1NFUlZFUl9VUkwiOiJodHRwczovL2FwaS5vcGVuYWkuY29tIiwiRU1CRURESU5HX1NFUlZFUl9BUElfS0VZIjoiW1lPVVIgT1BFTiBBSSBLRVldIiwiRU1CRURESU5HX01PREVMX05BTUUiOiJ0ZXh0LWVtYmVkZGluZy0zLXNtYWxsIiwiU0lNSUxBUklUWV9USFJFU0hPTEQiOiIwLjcyIn19)
+[![Add MCP Server web-search to LM Studio](https://files.lmstudio.ai/deeplink/mcp-install-dark.svg)](https://lmstudio.ai/install-mcp?name=web-search&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBkaW1pdHJrL21jcC1zZWFyY2giXSwiZW52Ijp7IlNFQVJDSF9QUk9WSURFUiI6Imdvb2dsZSIsIlNFQVJDSF9FTkdJTkVfQVBJX0tFWSI6IltFTlRFUiBTRUFSQ0ggRU5HSU5FIEFQSSBLRVldIiwiR09PR0xFX1NFQVJDSF9FTkdJTkVfSUQiOiJbRU5URVIgR09PR0xFIFNFQVJDSCBFTkdJTkUgSURdIiwiQUxMT1dfU0VBUkNIX0RJU0NMT1NVUkUiOiJ0cnVlIn19)
 
 #### Install Playwright (optional - enables crawling SPAs)
 
@@ -61,13 +63,10 @@ npx playwright@1.60.0 install --with-deps chromium
       "command": "npx",
       "args": ["-y", "@dimitrk/mcp-search"],
       "env": {
+        "ALLOW_SEARCH_DISCLOSURE": "true",
         "SEARCH_PROVIDER": "google",
         "SEARCH_ENGINE_API_KEY": "[ENTER SEARCH ENGINE API KEY]",
-        "GOOGLE_SEARCH_ENGINE_ID": "[ENTER GOOGLE SEARCH ID]",
-        "EMBEDDING_SERVER_URL": "https://api.openai.com",
-        "EMBEDDING_SERVER_API_KEY": "[OPEN AI KEY]",
-        "EMBEDDING_MODEL_NAME": "text-embedding-3-small",
-        "SIMILARITY_THRESHOLD": "0.72"
+        "GOOGLE_SEARCH_ENGINE_ID": "[ENTER GOOGLE SEARCH ID]"
       }
     }
   }
@@ -76,7 +75,7 @@ npx playwright@1.60.0 install --with-deps chromium
 
 ### Installing MCP through Docker
 
-[![Add MCP Server web-search to LM Studio](https://files.lmstudio.ai/deeplink/mcp-install-dark.svg)](https://lmstudio.ai/install-mcp?name=web-search&config=eyJjb21tYW5kIjoiZG9ja2VyIiwiYXJncyI6WyJydW4iLCItaSIsIi0tcm0iLCItZSIsIlNFQVJDSF9QUk9WSURFUiIsIi1lIiwiU0VBUkNIX0VOR0lORV9BUElfS0VZIiwiLWUiLCJHT09HTEVfU0VBUkNIX0VOR0lORV9JRCIsIi1lIiwiRU1CRURESU5HX1NFUlZFUl9VUkwiLCItZSIsIkVNQkVERElOR19TRVJWRVJfQVBJX0tFWSIsIi1lIiwiRU1CRURESU5HX01PREVMX05BTUUiLCItZSIsIlNJTUlMQVJJVFlfVEhSRVNIT0xEIiwiLXYiLCJtY3BfZGF0YTovYXBwL2RhdGEiLCJkaW1pdHJpc2svbWNwLXNlYXJjaDpsYXRlc3QiXSwiZW52Ijp7IlNFQVJDSF9QUk9WSURFUiI6Imdvb2dsZSIsIlNFQVJDSF9FTkdJTkVfQVBJX0tFWSI6IltFTlRFUiBTRUFSQ0ggRU5HSU5FIEFQSSBLRVldIiwiR09PR0xFX1NFQVJDSF9FTkdJTkVfSUQiOiJbRU5URVIgR09PR0xFIFNFQVJDSCBFTkdJTkUgSURdIiwiRU1CRURESU5HX1NFUlZFUl9VUkwiOiJodHRwczovL2FwaS5vcGVuYWkuY29tIiwiRU1CRURESU5HX1NFUlZFUl9BUElfS0VZIjoiW1lPVVIgT1BFTiBBSSBLRVldIiwiRU1CRURESU5HX01PREVMX05BTUUiOiJ0ZXh0LWVtYmVkZGluZy0zLXNtYWxsIiwiU0lNSUxBUklUWV9USFJFU0hPTEQiOiIwLjcyIn19)
+[![Add MCP Server web-search to LM Studio](https://files.lmstudio.ai/deeplink/mcp-install-dark.svg)](https://lmstudio.ai/install-mcp?name=web-search&config=eyJjb21tYW5kIjoiZG9ja2VyIiwiYXJncyI6WyJydW4iLCItaSIsIi0tcm0iLCItZSIsIkFMTE9XX1NFQVJDSF9ESVNDTE9TVVJFIiwiLWUiLCJTRUFSQ0hfUFJPVklERVIiLCItZSIsIlNFQVJDSF9FTkdJTkVfQVBJX0tFWSIsIi1lIiwiR09PR0xFX1NFQVJDSF9FTkdJTkVfSUQiLCItdiIsIm1jcF9kYXRhOi9hcHAvZGF0YSIsImRpbWl0cmlzay9tY3Atc2VhcmNoOmxhdGVzdCJdLCJlbnYiOnsiU0VBUkNIX1BST1ZJREVSIjoiZ29vZ2xlIiwiU0VBUkNIX0VOR0lORV9BUElfS0VZIjoiW0VOVEVSIFNFQVJDSCBFTkdJTkUgQVBJIEtFWV0iLCJHT09HTEVfU0VBUkNIX0VOR0lORV9JRCI6IltFTlRFUiBHT09HTEUgU0VBUkNIIEVOR0lORSBJRF0iLCJBTExPV19TRUFSQ0hfRElTQ0xPU1VSRSI6InRydWUifX0=)
 
 ```json
 {
@@ -88,31 +87,22 @@ npx playwright@1.60.0 install --with-deps chromium
         "-i",
         "--rm",
         "-e",
+        "ALLOW_SEARCH_DISCLOSURE",
+        "-e",
         "SEARCH_PROVIDER",
         "-e",
         "SEARCH_ENGINE_API_KEY",
         "-e",
         "GOOGLE_SEARCH_ENGINE_ID",
-        "-e",
-        "EMBEDDING_SERVER_URL",
-        "-e",
-        "EMBEDDING_SERVER_API_KEY",
-        "-e",
-        "EMBEDDING_MODEL_NAME",
-        "-e",
-        "SIMILARITY_THRESHOLD",
         "-v",
         "mcp_data:/app/data",
         "dimitrisk/mcp-search:latest"
       ],
       "env": {
+        "ALLOW_SEARCH_DISCLOSURE": "true",
         "SEARCH_PROVIDER": "google",
         "SEARCH_ENGINE_API_KEY": "[ENTER SEARCH ENGINE API KEY]",
-        "GOOGLE_SEARCH_ENGINE_ID": "[ENTER GOOGLE SEARCH ENGINE ID]",
-        "EMBEDDING_SERVER_URL": "https://api.openai.com",
-        "EMBEDDING_SERVER_API_KEY": "[YOUR OPEN AI KEY]",
-        "EMBEDDING_MODEL_NAME": "text-embedding-3-small",
-        "SIMILARITY_THRESHOLD": "0.72"
+        "GOOGLE_SEARCH_ENGINE_ID": "[ENTER GOOGLE SEARCH ENGINE ID]"
       }
     }
   }
@@ -121,16 +111,32 @@ npx playwright@1.60.0 install --with-deps chromium
 
 ## 🔧 Configuration
 
+### Limits and data flow
+
+Supply settings from an operator-controlled launcher. Keep the executable, configuration, working directory used for loading configuration and environment outside agent control. The server snapshots validated settings at startup. Restart to change policy or approve updated endpoint addresses. The server does not load a workspace `.env` automatically. Only use scripts that explicitly preload dotenv with trusted files.
+
+- `ALLOW_SEARCH_DISCLOSURE=true` permits queries to the chosen provider unless deployment or input is confidential. The optional `SEARCH_PROVIDER_URL` is the full endpoint for that provider's request format. Service permissions apply only to the configured operation. The server checks DNS on each connection, rejects changes and refuses service redirects.
+- `DEPLOYMENT_CLASSIFICATION`, `INPUT_CLASSIFICATION` and `DOCUMENT_CLASSIFICATION` default to `unknown`. Each may be `public`, `unknown` or `confidential`. Only classify a whole deployment as public when the operator can vouch for all of those inputs and documents. This grants no per-tenant isolation.
+- All three classifications must be public before `ALLOW_RETENTION=true` permits snapshots or `ALLOW_EMBEDDING_DISCLOSURE=true` permits sending queries and document chunks. Both permissions default to false. Even a local Ollama server requires disclosure permission. Set its base URL explicitly, for example `http://127.0.0.1:11434`. Use a reachable hostname inside containers. No localhost rewriting occurs.
+- Previously stored documents lack trusted eligibility. Restart or eviction requires a fresh acquisition before reuse. When embedding is unavailable, query matching falls back to local text.
+- Inspect `experimental["mcp-search"]` at initialization and `_meta` on tool results for capability flags and reasons. Browser operations require Chromium to report active PID namespaces, seccomp and adequate sandboxing at startup and on use. A missing or unverifiable sandbox disables browser operations. Transient failures permit retry. Public HTTP extraction remains available.
+
+The [example settings](.env.example) list maximum values. Each call allows four queries of 1,024 UTF-8 bytes each, eight pages, two concurrent requests, 32 MiB of processed text, 2,000 chunks and 32 embedding inputs including retries. Each response permits 2 MiB on the wire and 6 MiB after decompression, including errors. Each page gets 20 seconds and 40 browser requests within a 45-second call. Limit violations stop work.
+
+Settings must be positive integers within these ceilings. The page timeout must fit the call timeout. Concurrency cannot exceed both the query and page limits. Wire capacity cannot exceed decoded capacity. The configured text budget plus concurrency times the sum of wire and twice the decoded capacity must fit `MAX_BUFFER_BYTES` (64 MiB by default). This accounts for payload buffers only. Provide additional memory for Node, DOM workers, DuckDB and Chromium.
+
 ### Environment Variables Reference
+
+A star indicates credentials required only for an enabled service.
 
 | Variable                   | Required | Default         | Description                         |
 | -------------------------- | -------- | --------------- | ----------------------------------- |
 | `SEARCH_PROVIDER`          | ❌       | `google`        | Search provider adapter: `google`, `brave`, `duckduckgo`, or `tavily` |
 | `SEARCH_ENGINE_API_KEY`    | ✅*      | -               | Search provider API key; required when `SEARCH_PROVIDER=google`, `SEARCH_PROVIDER=brave`, or `SEARCH_PROVIDER=tavily` |
 | `GOOGLE_SEARCH_ENGINE_ID`  | ✅*      | -               | Google Custom Search Engine ID; required when `SEARCH_PROVIDER=google` |
-| `EMBEDDING_SERVER_URL`     | ✅       | -               | OpenAI-compatible embedding API base URL; do not include `/v1` because the server appends `/v1/embeddings` |
-| `EMBEDDING_SERVER_API_KEY` | ✅       | -               | API key for embedding service       |
-| `EMBEDDING_MODEL_NAME`     | ✅       | -               | Model name for embeddings           |
+| `EMBEDDING_SERVER_URL`     | ✅*      | -               | OpenAI-compatible embedding API base URL; do not include `/v1` because the server appends `/v1/embeddings` |
+| `EMBEDDING_SERVER_API_KEY` | ✅*      | -               | API key for embedding service       |
+| `EMBEDDING_MODEL_NAME`     | ✅*      | -               | Model name for embeddings           |
 | `DATA_DIR`                 | ❌       | OS app data dir | Data storage directory              |
 | `SIMILARITY_THRESHOLD`     | ❌       | 0.6             | Minimum similarity score (0-1)      |
 | `EMBEDDING_TOKENS_SIZE`    | ❌       | 512             | Chunk size in tokens                |
@@ -148,7 +154,7 @@ Provider hints are adapter-specific: `timeRange` is sent to Google, Brave, and T
 
 ### How Embeddings Are Stored
 
-MCP Search uses **DuckDB** with the **VSS (Vector Similarity Search)** extension to store embeddings locally. The database file is isolated per embedding model.
+With permission for both retention and embeddings, MCP Search stores vectors locally in **DuckDB**. The database file is isolated per embedding model.
 
 **Database File**: `{DATA_DIR}/db/mcp-{sanitized-model-name}.duckdb`
 
@@ -462,10 +468,10 @@ console.log(pageResults.queries[0].results[0]);
 
 ```bash
 # High-performance setup
-CONCURRENCY=8
+CONCURRENCY=2
 EMBEDDING_TOKENS_SIZE=1024
 SIMILARITY_THRESHOLD=0.7
-REQUEST_TIMEOUT_MS=30000
+REQUEST_TIMEOUT_MS=20000
 VECTOR_DB_MODE=thread
 
 # Memory-optimized setup
@@ -510,13 +516,15 @@ npm run health
 
 ### Environment Setup
 
-Create `.env` file:
+For development, export trusted settings in the launch environment.
 
 ```bash
-# Required
+# Optional search
+ALLOW_SEARCH_DISCLOSURE=true
 SEARCH_PROVIDER=google
 SEARCH_ENGINE_API_KEY=your_search_engine_api_key_here
 GOOGLE_SEARCH_ENGINE_ID=your_search_engine_id_here
+# Only for deployments permitted to send embeddings
 EMBEDDING_SERVER_URL=https://api.openai.com
 EMBEDDING_SERVER_API_KEY=your_openai_api_key_here
 EMBEDDING_MODEL_NAME=text-embedding-3-small  # Embedding model of your choice
@@ -622,7 +630,7 @@ npm run test:performance -- --verbose
 3. **Content Extraction**: Multi-stage extraction (Readability → Cheerio → SPA)
 4. **Semantic Chunking**: Intelligent content segmentation
 5. **Embedding Generation**: Vector representations via API
-6. **Vector Storage**: DuckDB + VSS for persistence
+6. **Vector Storage**: DuckDB when retention is permitted
 7. **Similarity Search**: Semantic matching for queries
 8. **Response**: Ranked, relevant content chunks
 
@@ -633,7 +641,7 @@ npm run test:performance -- --verbose
 - **HTTP Fetcher**: Robust content retrieval with retries
 - **Content Extractors**: Multi-strategy HTML processing
 - **Semantic Chunker**: Token-aware content segmentation
-- **Vector Store**: DuckDB with VSS extension
+- **Vector Store**: DuckDB
 - **Embedding Service**: OpenAI-compatible API integration
 
 ## 🐳 Docker Deployment
@@ -727,7 +735,7 @@ mcp-search health --verbose
 export CONCURRENCY=1
 
 # Increase timeouts
-export REQUEST_TIMEOUT_MS=30000
+export REQUEST_TIMEOUT_MS=20000
 ```
 
 #### Network/API Issues
@@ -972,7 +980,6 @@ MIT License - see [LICENSE](LICENSE) file for details.
 
 - [Model Context Protocol](https://github.com/modelcontextprotocol/specification) - Protocol specification
 - [DuckDB](https://duckdb.org/) - In-process analytical database
-- [VSS Extension](https://github.com/duckdb/duckdb_vss) - Vector similarity search
 - [Mozilla Readability](https://github.com/mozilla/readability) - Content extraction
 - [Playwright](https://playwright.dev/) - Browser automation
 

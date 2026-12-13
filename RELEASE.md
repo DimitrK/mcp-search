@@ -2,6 +2,22 @@
 
 This guide explains how to create releases with automatic version bumping and tagging.
 
+## 0.6.0 breaking changes for I1a
+
+Existing deployments start with HTTP extraction, lexical matching and literal `find`. Search requires separate permission to disclose queries. Embedding credentials alone no longer enable semantic search or storage. Existing DuckDB files are left in place. Retrieval must acquire fresh content before it can trust any stored version in this process.
+
+For example, migrate a DuckDuckGo installation by setting these values in a trusted launcher and restarting the server.
+
+```sh
+export SEARCH_PROVIDER=duckduckgo
+export ALLOW_SEARCH_DISCLOSURE=true
+node dist/cli.js server
+```
+
+Refresh the client's tool list. The `web.search` description explains query disclosure and lexical enrichment. `web.readFromPage` describes conditional caching and semantic ranking. `web.screenshot` requires verified browser isolation. Clients should read capability flags in response `_meta` and handle `capability_unavailable`, `disclosure_denied`, `endpoint_denied`, `limit_exceeded` and `timeout`. Reduce oversized requests and remove settings above the [operator limits](README.md#limits-and-data-flow). Service redirects and changes to approved addresses fail closed. Use the actual service address from inside the container.
+
+This increment preserves the existing response shape and argument handling. The delivery envelope, pagination and strict runtime argument rejection belong to I1b.
+
 ## 🚀 Quick Release Workflow
 
 ### Patch Release (Bug fixes)
