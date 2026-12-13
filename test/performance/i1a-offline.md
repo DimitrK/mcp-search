@@ -18,4 +18,4 @@ Both variants completed all 12 tasks in 12 first-pass calls in every pair. The l
 | 4 | 0.282342 | 0.293425 | +3.93% |
 | 5 | 0.286425 | 0.301592 | +5.30% |
 
-The median change was **+8.59%**, within the 15% gate. Run 3 exceeded 15% individually. The comparison retains that observation. No samples were trimmed. These sub-millisecond results describe this host and fixture set.
+The historical median change of **+8.59%** does not establish a pass under the [v5.2 latency protocol](i1b-offline.md#protocol-for-v52). The earlier protocol lacked alternating order, separate processes per variant, retained raw timings and an identical-code control. Run 3 exceeded 15% individually. The comparison retains that observation. No samples were trimmed. These sub-millisecond results describe this host and fixture set.
