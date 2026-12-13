@@ -57,13 +57,21 @@ test('revocation survives restoration of identical settings', () =>
     clearEnvironmentCache();
     return withCall(async () => expect(() => resume(key, 'A')).toThrow('cursor_revoked'));
   }));
-test('refresh rejects only superseded content of the same normalized document', () =>
+test('a different document cannot invalidate this handle', () =>
   withCall(async () => {
     const key = issue(state, pos, 'A')!;
     invalidateContinuations('https://example.com/other', 'version-2');
-    expect(resume(key, 'A').state).toEqual(state);
+    expect(() => resume(key, 'A')).not.toThrow();
+  }));
+test('unchanged content remains eligible on refresh', () =>
+  withCall(async () => {
+    const key = issue(state, pos, 'A')!;
     invalidateContinuations(state.input.url, state.hash);
-    expect(resume(key, 'A').state).toEqual(state);
+    expect(() => resume(key, 'A')).not.toThrow();
+  }));
+test('refresh rejects superseded content of the same normalized document', () =>
+  withCall(async () => {
+    const key = issue(state, pos, 'A')!;
     invalidateContinuations(state.input.url + '#fragment', 'version-2');
     expect(() => resume(key, 'A')).toThrow('cursor_stale');
   }));

@@ -99,7 +99,10 @@ test('tampering does not trigger a fallback fetch', async () => {
 });
 test('cursor plus a new URL is rejected before fetching', async () => {
   const { cursor } = (await call({ url })).delivery;
-  expect((await call({ cursor, url: url + '/other' })).error.code).toBe('invalid_cursor');
+  expect(await call({ cursor, url: url + '/other' })).toMatchObject({
+    payload: null,
+    error: { code: 'invalid_cursor' },
+  });
   expect(hits).toBe(1);
 });
 test('stale cursor retrieves nothing after a replacement', async () => {
@@ -138,11 +141,18 @@ test('ranked replay preserves query and charges page and output again', async ()
     expect(first.structuredContent.payload).toMatchObject({ queries: [{ query: 'document' }] });
     expect(used.pages).toBe(1);
     expect(used.resultBytes).toBeGreaterThan(0);
+    expect(used.resultTokens).toBe(Math.ceil(used.resultBytes / 4));
     expect(used.evidenceTokens).toBeGreaterThan(0);
     expect(used.envelopeBytes).toBeGreaterThan(0);
     const next = await handleReadFromPage({ cursor }, log);
     expect(next.structuredContent).toEqual(first.structuredContent);
-    for (const k of ['pages', 'resultBytes', 'envelopeBytes', 'evidenceTokens'] as const)
+    for (const k of [
+      'pages',
+      'resultBytes',
+      'resultTokens',
+      'envelopeBytes',
+      'evidenceTokens',
+    ] as const)
       expect(b.used[k]).toBe(2 * used[k]);
   });
   expect(hits).toBe(1);

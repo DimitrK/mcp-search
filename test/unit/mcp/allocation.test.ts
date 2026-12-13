@@ -3,7 +3,7 @@ import { clearEnvironmentCache } from '../../../src/config/environment';
 import { allocate } from '../../../src/mcp/results/allocation';
 import { readPage } from '../../../src/mcp/results/pages';
 import { record, type Plan } from '../../../src/mcp/results/envelope';
-import { publish, evidence, withinLimits } from '../../../src/mcp/results/publish';
+import { publish, tryPublish, evidence, withinLimits } from '../../../src/mcp/results/publish';
 import type { PageState } from '../../../src/core/security/continuations';
 
 function page(scores: number[], size = 4000): PageState {
@@ -130,7 +130,7 @@ test('coexisting method coverage and delivery conditions survive both channels',
 test('image bytes count only against the serialized limit', () =>
   withCall(async () => {
     const jpeg = Buffer.alloc(12000).toString('base64');
-    const result = publish(
+    const result = tryPublish(
       {
         sources: [record('s1')],
         payload: {
@@ -145,7 +145,8 @@ test('image bytes count only against the serialized limit', () =>
         },
       },
       jpeg
-    );
+    )!;
+    expect(result).toBeDefined();
     expect(scope().budget.used.resultBytes).toBe(Buffer.byteLength(JSON.stringify(result)));
     expect(scope().budget.used.resultTextBytes).toBe(scope().budget.used.resultBytes - jpeg.length);
     expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);

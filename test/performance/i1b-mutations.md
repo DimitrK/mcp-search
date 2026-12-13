@@ -1,0 +1,89 @@
+# I1b mutation evidence
+
+Each row changes one expression or statement in a disposable copy. The harness ran the named Jest test by file and title with ts-jest isolated transpilation, restored the file, and checked the Jest JSON for an actual failing assertion. Compilation errors, suite startup errors and timeouts did not count. The regular checks use the repository configuration. All 81 mutation/test pairs failed as intended. There are 80 distinct changes. Rows 4 and 26 test the same allowance check at two different levels. The repeated checks after edits replace their earlier runs.
+
+Tests marked `integration` are in `test/integration/securityI1b.test.ts`. The two handler suites live in `test/unit/handlers`. The remaining suites live in `test/unit/mcp`. Production file paths are relative to `src` and omit the TypeScript extension.
+
+| ID | Control in production | Single mutation | Suite | Failing test |
+| ---: | --- | --- | --- | --- |
+| 1 | `mcp/results/publish` | `envelopeBytes <= caps.envelope` → `true` | `results` | `logical cap ±1` |
+| 2 | `mcp/results/publish` | `textBytes <= caps.text` → `true` | `results` | `text cap ±1` |
+| 3 | `mcp/results/publish` | `totalBytes <= caps.total` → `true` | `results` | `serialized cap ±1` |
+| 4 | `mcp/results/publish` | `evidenceTokens <= getEnvironment().MAX_EVIDENCE_TOKENS` → `true` | `results` | `pool cap ±1` |
+| 5 | `mcp/results/publish` | `peak <= caps.source` → `true` | `results` | `source cap ±1` |
+| 6 | `mcp/results/publish` | `estimated <= caps.tokens` → `true` | `results` | `tokens cap ±1` |
+| 7 | `mcp/results/envelope` | `s.classification === first.classification` → `true` | `results` | `no inheritance across {"classification":"public"}` |
+| 8 | `mcp/results/envelope` | `s.decision === first.decision` → `true` | `results` | `no inheritance across {"decision":"allow"}` |
+| 9 | `mcp/results/envelope` | `s.coverage.text === first.coverage.text` → `true` | `results` | `no inheritance across {"coverage":{"text":"complete","metadata":"not_scanned","image":"not_scanned"}}` |
+| 10 | `mcp/results/envelope` | `s.coverage.image === first.coverage.image` → `true` | `results` | `no inheritance across {"coverage":{"text":"not_scanned","metadata":"not_scanned","image":"complete"}}` |
+| 11 | `mcp/results/envelope` | `s.coverage.metadata === first.coverage.metadata` → `true` | `results` | `no inheritance across {"coverage":{"text":"not_scanned","metadata":"complete","image":"not_scanned"}}` |
+| 12 | `mcp/results/envelope` | `!s.findings?.length &&` → `true &&` | `results` | `no inheritance across {"findings":[{"code":"instruction_like_text","representation":"extracted_text","unit":"utf16","offset":5,"length":6}]}` |
+| 13 | `mcp/results/envelope` | `!s.findingsOmitted` → `true` | `results` | `no inheritance across {"findingsOmitted":1}` |
+| 14 | `mcp/results/envelope` | `sources.map(s => s.classification)` → `sources.filter(eligible).map(s => s.classification)` | `results` | `withheld classification contributes to aggregate` |
+| 15 | `mcp/results/envelope` | `source.findingsOmitted += source.findings.length;` → deleted | `results` | `optional finding overflow keeps omission count` |
+| 16 | `mcp/results/envelope` | `decision: first.decision` → `decision: 'allow'` | `results` | `host decisions survive compact encoding 0` |
+| 17 | `mcp/results/publish` | `const total = jsonBytes(output)` → `const total = jsonBytes(body)` | `results` | `escaped UTF-8 bytes include both representations` |
+| 18 | `mcp/results/publish` | `!linked(plan, parsed.data.payload)` → `false` | `results` | `closed validator rejects {"sourceId":"s2"}` |
+| 19 | `mcp/results/contract` | `read = z.strictObject` → `read = z.object` | `results` | `closed validator rejects {"raw":"private"}` |
+| 20 | `mcp/results/envelope` | `!Object.values(s.coverage).includes('failed')` → `true` | `results` | `no evidence linked to a failed inspection` |
+| 21 | `mcp/results/publish` | `total - (image?.data.length ?? 0)` → `total` | `allocation` | `image bytes count only against the serialized limit` |
+| 22 | `mcp/results/allocation` | `caps.floor * 4` → `0` | `allocation` | `floor survives competition from the first query` |
+| 23 | `mcp/results/allocation` | `b[0].score - a[0].score` → `0` | `allocation` | `score wins remaining capacity even in second position` |
+| 24 | `mcp/results/allocation` | `!allowed.has(offer.sourceId)` → `false` | `allocation` | `failed inspection never enters selection` |
+| 25 | `mcp/results/publish` | `bySource.get(id) ?? 0` → `0` | `allocation` | `duplicate evidence across queries shares one source cap` |
+| 26 | `mcp/results/publish` | `evidenceTokens <= getEnvironment().MAX_EVIDENCE_TOKENS` → `true` | `allocation` | `configured evidence allowance beats the preference` |
+| 27 | `mcp/results/envelope` | `conditions.add('semantic_coverage_partial')` → `void 0` | `allocation` | `coexisting method coverage and delivery conditions survive both channels` |
+| 28 | `core/security/continuations` | `s.scope !== scopeId(session)` → `false` | `cursors` | `opaque handle reconstructs only the original session state` |
+| 29 | `core/security/continuations` | `configurationGeneration(),` → `0,` | `cursors` | `revocation survives restoration of identical settings` |
+| 30 | `core/security/continuations` | `if (!flows().retain) return;` → deleted | `cursors` | `retention permission is necessary at issuance` |
+| 31 | `core/security/continuations` | `if (snapshot.expires <= now)` → `if (false)` | `cursors` | `expiry is absolute even across replays` |
+| 32 | `core/security/continuations` | `replacementHash !== snapshot.hash` → `false` | `cursors` | `refresh rejects superseded content of the same normalized document` |
+| 33 | `core/security/continuations` | `document && document !== snapshot.document` → `false` | `cursors` | `a different document cannot invalidate this handle` |
+| 34 | `core/security/continuations` | `remove(key, replacementHash ? 'cursor_stale' : 'cursor_revoked')` → `void 0` | `cursors` | `purge or quarantine revokes even if content hash is unchanged` |
+| 35 | `core/security/continuations` | `.update(JSON.stringify(position))` → deleted | `cursors` | `a different position needs its own authenticator` |
+| 36 | `core/security/continuations` | `budget.charge('chunks', s.chunks);` → deleted | `cursors` | `replay charges work each time` |
+| 37 | `core/security/continuations` | `budget.charge('textBytes', s.encrypted.length);` → deleted | `cursors` | `replay charges work each time` |
+| 38 | `core/security/continuations` | `count >= 256` → `false` | `cursors` | `scope handle quota` |
+| 39 | `core/security/continuations` | `entries.size >= 1024` → `false` | `cursors` | `global handle quota` |
+| 40 | `core/security/continuations` | `local + extra > 16 * 1024 * 1024` → `false` | `cursors` | `per-scope byte quota is independent of handle count` |
+| 41 | `core/security/continuations` | `total + extra > 32 * 1024 * 1024` → `false` | `cursors` | `global byte quota across scopes` |
+| 42 | `core/errors/index` | `cursor_revoked: 'none',` → `cursor_revoked: 'invalid',` | `results` | `cursor_revoked recovery` |
+| 43 | `core/errors/index` | `cursor_stale: 'narrow_request',` → `cursor_stale: 'invalid',` | `results` | `cursor_stale recovery` |
+| 44 | `core/errors/index` | `classification_deferred: 'requires_operator',` → `classification_deferred: 'invalid',` | `results` | `classification_deferred recovery` |
+| 45 | `core/errors/index` | `credential_detected: 'none',` → `credential_detected: 'invalid',` | `results` | `credential_detected recovery` |
+| 46 | `core/errors/index` | `blocked_address: 'none',` → `blocked_address: 'invalid',` | `results` | `blocked_address recovery` |
+| 47 | `core/errors/index` | `endpoint_denied: 'none',` → `endpoint_denied: 'invalid',` | `results` | `endpoint_denied recovery` |
+| 48 | `core/errors/index` | `capability_unavailable: 'use_alternative',` → `capability_unavailable: 'invalid',` | `results` | `capability_unavailable recovery` |
+| 49 | `core/errors/index` | `embedding_unavailable: 'use_alternative',` → `embedding_unavailable: 'invalid',` | `results` | `embedding_unavailable recovery` |
+| 50 | `core/errors/index` | `limit_exceeded: 'narrow_request',` → `limit_exceeded: 'invalid',` | `results` | `limit_exceeded recovery` |
+| 51 | `core/errors/index` | `network_error: 'retry_later',` → `network_error: 'invalid',` | `results` | `network_error recovery` |
+| 52 | `core/errors/index` | `rate_limited: 'retry_later',` → `rate_limited: 'invalid',` | `results` | `rate_limited recovery` |
+| 53 | `handlers/webSearch` | `const url = normalizeUrl(raw.link);` → `const url=raw.link;` | `webSearch` | `normalized duplicates share one evidence allowance` |
+| 54 | `handlers/webSearch` | `if (!fits(plan)) { items.pop();` → `if (false) { items.pop();` | `webSearch` | `source overflow stops admission and reports truncation` |
+| 55 | `handlers/webSearch` | `link: raw.link,` → `link:raw.link,security:raw.security,` | `webSearch` | `provider cannot inject a decision` |
+| 56 | `handlers/readFromPage` | `if (classification() === 'confidential')` → `if (false)` | `integration` | `confidential source withheld before lexical fallback` |
+| 57 | `handlers/readFromPage` | `ContinuationInput.safeParse(args)` → `ContinuationInput.strip().safeParse(args)` | `integration` | `cursor plus a new URL is rejected before fetching` |
+| 58 | `core/security/continuations` | `retired.get(key) ?? 'invalid_cursor'` → `'cursor_stale'` | `integration` | `tampering does not trigger a fallback fetch` |
+| 59 | `mcp/results/pages` | `if (flows().retain) plan.cursor` → `if (false) plan.cursor` | `integration` | `compressed below both transport ceilings continues from a cursor alone` |
+| 60 | `mcp/results/publish` | `budget.meter('envelopeBytes', bytes);` → deleted | `integration` | `ranked replay preserves query and charges page and output again` |
+| 61 | `mcp/results/publish` | `budget.meter('evidenceTokens', cost.tokens);` → deleted | `integration` | `ranked replay preserves query and charges page and output again` |
+| 62 | `mcp/results/publish` | `budget.meter('resultBytes', total);` → deleted | `integration` | `ranked replay preserves query and charges page and output again` |
+| 63 | `mcp/results/publish` | `conditions: unavailable ? ['source_unavailable'] : []` → `conditions: []` | `integration` | `HTTP failure is source_unavailable` |
+| 64 | `mcp/results/pages` | `conditions: payload.queries.some(q => q.outcome) ? ['no_relevant_content'] : []` → `conditions: []` | `integration` | `only an eligible miss is no_relevant_content` |
+| 65 | `handlers/readFromPage` | `embeddedChunks: 0` → `embeddedChunks: 1` | `integration` | `partial semantic coverage coexists with full lexical retrieval` |
+| 66 | `handlers/readFromPage` | `partial.embeddedChunks = candidates.length;` → `partial.embeddedChunks = 1;` | `readFromPage` | `lexical evidence survives outside the 30 of 186 embedded chunks` |
+| 67 | `handlers/readFromPage` | `const matches = results.map(c => linked.get(c.id) ?? c);` → `const matches = results.filter(c=>linked.has(c.id));` | `readFromPage` | `lexical evidence survives outside the 30 of 186 embedded chunks` |
+| 68 | `handlers/webSearch` | `Object.assign(source, record(sourceId, error.code));` → `void 0;` | `webSearch` | `a later failed inspection withholds every alias but leaves independent evidence` |
+| 69 | `core/security/continuations` | `replacementHash ? 'cursor_stale' : 'cursor_revoked'` → `'cursor_revoked'` | `integration` | `stale cursor retrieves nothing after a replacement` |
+| 70 | `mcp/results/envelope` | `recovery: recovery.more_available` → `recovery: undefined` | `integration` | `compressed below both transport ceilings continues from a cursor alone` |
+| 71 | `mcp/results/envelope` | `conditions.add('more_available')` → `void 0` | `integration` | `compressed below both transport ceilings continues from a cursor alone` |
+| 72 | `mcp/results/envelope` | `conditions.add('withheld')` → `void 0` | `integration` | `confidential source withheld before lexical fallback` |
+| 73 | `mcp/results/envelope` | `'Untrusted web data.'` → `''` | `integration` | `compressed below both transport ceilings continues from a cursor alone` |
+| 74 | `mcp/results/publish` | `text: JSON.stringify(body)` → `text: JSON.stringify({...body, notice:'divergent'})` | `results` | `escaped UTF-8 bytes include both representations` |
+| 75 | `mcp/results/publish` | `budget.meter('resultTextBytes', textBytes);` → deleted | `results` | `escaped UTF-8 bytes include both representations` |
+| 76 | `mcp/results/envelope` | `findingsOmitted: sources.reduce<number>((sum, s) => sum + s.findingsOmitted, 0)` → `findingsOmitted: 0` | `results` | `optional finding overflow keeps omission count` |
+| 77 | `core/errors/index` | `invalid_cursor: 'none',` → `invalid_cursor: 'invalid',` | `results` | `invalid_cursor recovery` |
+| 78 | `core/errors/index` | `inspection_failed: 'none',` → `inspection_failed: 'invalid',` | `results` | `inspection_failed recovery` |
+| 79 | `mcp/results/publish` | `budget.meter('resultTokens', tokens(textBytes));` → deleted | `integration` | `ranked replay preserves query and charges page and output again` |
+| 80 | `core/security/continuations` | `replacementHash !== snapshot.hash` → `true` | `cursors` | `unchanged content remains eligible on refresh` |
+| 81 | `core/security/continuations` | `let id = sessions.get(transport);` → `let id = "shared";` | `cursors` | `stdio transport replacement rotates session` |

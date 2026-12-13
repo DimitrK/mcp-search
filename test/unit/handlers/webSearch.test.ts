@@ -870,6 +870,7 @@ describe('search projection and admission', () => {
     );
     const body = JSON.parse(result.content[0].text);
     expect(body).toEqual(result.structuredContent);
+    expect(body.payload).not.toBeNull();
     const items = body.payload.queries[0].result.items;
     expect(items.length).toBeGreaterThan(1);
     expect(items.length).toBeLessThan(50);
