@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { clearEnvironmentCache, getEnvironment } from '../../src/config/environment';
 import { createLogger, generateCorrelationId } from '../../src/utils/logger';
-import { authorizeEndpoints, flows } from '../../src/core/security/policy';
+import { authorizeEndpoints, flows, admitRecord } from '../../src/core/security/policy';
 import { serviceRequest } from '../../src/core/security/fetchGuard';
 import { scope, withCall, withPage, Budget, browserRequest } from '../../src/core/security/budget';
 import { capabilityState, probeBrowser, withBrowser } from '../../src/core/security/capabilities';
@@ -357,7 +357,7 @@ test('legacy directory and unknown classification never reuse or write records, 
     read.mockRestore();
     await expect(documents.getDocument(url)).rejects.toThrow('disclosure_denied');
     configure({ DATA_DIR: data, VECTOR_DB_MODE: 'inline', ...trusted, ALLOW_RETENTION: 'true' });
-    expect((await documents.getDocument(url))?.title).toBe('old secret');
+    expect(await documents.getDocument(url)).toBeNull();
   } finally {
     await closeGlobalPool();
     await rm(data, { recursive: true, force: true });
@@ -704,6 +704,7 @@ test('round direct similarity validates the whole batch and shares embedding inp
     MAX_EMBEDDING_INPUTS: '1',
   });
   await authorizeEndpoints();
+  admitRecord('index:' + url, 'fixture');
   await manager.searchMultiple(['a', 'b'], url, 1);
   expect(hits).toBe(1);
   await manager.close();
@@ -892,4 +893,119 @@ test('round permanent runtime sandbox loss changes discovery', async () => {
     reasons: { screenshots: 'sandbox_unverified' },
   });
   expect(notify).toHaveBeenCalledTimes(1);
+});
+
+import { getAllChunksByUrl, similaritySearch } from '../../src/core/vector/store/chunks';
+import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
+test('round a title cannot enter or leave a snapshot outside the text budget', async () => {
+  const url =
+    (await fixture(
+      (_req, res) =>
+        res.end(
+          '<title>' +
+            't'.repeat(500) +
+            '</title><article><h2>Section</h2><p>' +
+            'needle '.repeat(16) +
+            '</p></article>'
+        ),
+      true
+    )) + '/';
+  configure({ ...trusted, ALLOW_RETENTION: 'true' });
+  const read = () => handleReadFromPage({ url, find: { pattern: 'needle' } }, logger);
+  const limited = () => withCall(read, undefined, { textBytes: 350 });
+  expect(body(await limited()).error?.code).toBe('limit_exceeded');
+  expect(getPageText(url)).toBeUndefined();
+  expect(body(await read()).title).toHaveLength(500);
+  expect(body(await limited()).error?.code).toBe('limit_exceeded');
+});
+test('round in-flight acquisition cannot be retained across a configuration reset', async () => {
+  const url =
+    (await fixture((_req, res) => {
+      configure({ ...trusted, ALLOW_RETENTION: 'true' });
+      res.end('<p>needle</p>');
+    }, true)) + '/';
+  await handleReadFromPage({ url, find: { pattern: 'needle' } }, logger);
+  expect(getPageText(url)).toBeUndefined();
+});
+test('round verified 304 retains semantic matches and accounts for reused representations', async () => {
+  const data = await mkdtemp(join(process.cwd(), '.semantic-'));
+  const endpoint = await fixture(async (req, res) => {
+    let raw = '';
+    for await (const part of req) raw += part;
+    res.end(
+      JSON.stringify({
+        data: JSON.parse(raw).input.map((_: string, index: number) => ({
+          index,
+          embedding: [1, 0],
+        })),
+      })
+    );
+  });
+  const url =
+    (await fixture((req, res) => {
+      if (req.headers['if-none-match']) return res.writeHead(304).end();
+      res
+        .writeHead(200, { etag: '"v1"' })
+        .end(
+          '<title>' +
+            'T'.repeat(500) +
+            '</title><article><h2>Cars</h2><p>' +
+            'engine '.repeat(24) +
+            '</p></article>'
+        );
+    }, true)) + '/';
+  configure({
+    ...trusted,
+    ALLOW_RETENTION: 'true',
+    EMBEDDING_SERVER_URL: endpoint,
+    DATA_DIR: data,
+    VECTOR_DB_MODE: 'inline',
+    SKIP_VSS_INSTALL: '1',
+  });
+  await authorizeEndpoints();
+  const read = () => handleReadFromPage({ url, query: 'vehicles' }, logger);
+  try {
+    const first = body(await read());
+    expect(first.queries[0].results).toHaveLength(1);
+    const second = body(await read());
+    expect(second.queries).toEqual(first.queries);
+    expect(second.warnings).toBeUndefined();
+    expect(body(await withCall(read, undefined, { textBytes: 350 })).error?.code).toBe(
+      'limit_exceeded'
+    );
+  } finally {
+    await closeGlobalPool();
+    await rm(data, { recursive: true, force: true });
+  }
+});
+test('round public deployment cannot serve legacy rows or embed their queries', async () => {
+  const data = await mkdtemp(join(process.cwd(), '.legacy-'));
+  const url = 'https://example.test/record';
+  const settings = {
+    ...trusted,
+    ALLOW_RETENTION: 'true',
+    DATA_DIR: data,
+    VECTOR_DB_MODE: 'inline',
+    SKIP_VSS_INSTALL: '1',
+  };
+  configure(settings);
+  try {
+    await replaceChunksForUrl(url, [{ id: 'one', text: 'secret', embedding: [1, 0], tokens: 1 }], {
+      document: { content_hash: 'old', title: 'old' },
+      embeddingConfig: { modelName: 'old', dimension: 2 },
+    });
+    configure(settings);
+    expect(await documents.getDocument(url)).toBeNull();
+    expect(await getAllChunksByUrl(url)).toEqual([]);
+    expect(await similaritySearch(url, [1, 0], 1, 2)).toEqual([]);
+    const provider = embedder('https://test.embedding.server');
+    const embed = jest.spyOn(provider, 'embed').mockResolvedValue([[1, 0]]);
+    expect(await new EmbeddingIntegrationService(provider).searchSimilar(url, 'secret', 1)).toEqual(
+      []
+    );
+    expect(embed).not.toHaveBeenCalled();
+  } finally {
+    await closeGlobalPool();
+    await rm(data, { recursive: true, force: true });
+  }
 });

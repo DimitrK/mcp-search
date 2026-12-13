@@ -352,6 +352,7 @@ describe('Read From Page Handler', () => {
         .mocked(fetchUrl)
         .mockResolvedValueOnce({ statusCode: 304, bodyText: '', notModified: true });
 
+      jest.spyOn(SimilaritySearchManager, 'create').mockResolvedValueOnce(null);
       const query = 'alpha ';
       const result = await handleReadFromPage({ url, query, maxResults: 3 }, mockLogger);
 

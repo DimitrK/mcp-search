@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { getEnvironment } from '../../config/environment';
+import { configurationGeneration, getEnvironment } from '../../config/environment';
 import { TimeoutError } from '../../mcp/errors';
 import { ControlError } from '../errors';
 import { operatorLimits, reduceLimits, type Limits } from './limits';
@@ -11,6 +11,7 @@ export function requireLimit(ok: boolean): asserts ok {
 }
 const settings = new WeakMap<ReturnType<typeof getEnvironment>, Limits>();
 export class Budget {
+  readonly generation = configurationGeneration();
   readonly limits: Limits;
   readonly used = {
     pages: 0,
@@ -119,6 +120,8 @@ export function checkDeadline() {
   const current = scopes.getStore();
   if (!current) return;
   current.signal.throwIfAborted();
+  if (current.budget.generation !== configurationGeneration())
+    throw new ControlError('disclosure_denied');
   if (performance.now() >= current.end) throw new TimeoutError('timeout', 0);
 }
 export function delay(ms: number) {

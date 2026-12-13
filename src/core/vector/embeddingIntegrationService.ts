@@ -1,4 +1,4 @@
-import { flows } from '../security/policy';
+import { flows, hasDecision } from '../security/policy';
 import { checkDeadline, withCall, scope } from '../security/budget';
 import { ControlError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
@@ -125,6 +125,7 @@ export class EmbeddingIntegrationService {
     return withCall(async () => {
       scope().budget.queries(queryText);
       requireIndex();
+      if (!hasDecision('index:' + url)) return [];
       return await withTiming(log, 'embedding-integration.searchSimilar', async () => {
         log.debug({ limit }, 'Starting similarity search');
 

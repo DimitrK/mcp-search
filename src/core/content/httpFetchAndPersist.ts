@@ -1,5 +1,6 @@
 import { admitRecord, eligibleRecord, hasDecision, flows } from '../security/policy';
-import { withPage, checkDeadline } from '../security/budget';
+import { textBytes } from './textBytes';
+import { withPage, checkDeadline, scope } from '../security/budget';
 import { ControlError } from '../errors';
 import { fetchUrl } from './httpContentFetcher';
 import { sha256Hex } from '../../utils/contentHash';
@@ -42,6 +43,7 @@ export async function fetchAndPersistDocument(
     if (res.notModified) {
       if (!existing || !eligibleRecord(key, existing.content_hash))
         throw new ControlError('disclosure_denied');
+      scope().budget.charge('textBytes', textBytes(existing.title) + textBytes(existing.metadata));
       await upsertDocument(
         {
           url,

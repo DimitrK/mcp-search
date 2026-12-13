@@ -1,3 +1,4 @@
+import { textBytes } from './textBytes';
 import { capabilityState } from '../security/capabilities';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
@@ -22,17 +23,16 @@ interface Job {
 async function processPage(job: Job, render: () => Promise<ExtractionResult>) {
   const { html, url, maxChunks, maxTokens, maxText } = job;
   const extraction = await extractContent(html, url, { render });
-  let bytes =
-    Buffer.byteLength(extraction.textContent) + Buffer.byteLength(extraction.markdownContent);
+  let bytes = textBytes(extraction);
   requireLimit(bytes <= maxText);
   const metadata = extractMetadata(extraction.renderedHtml ?? html, { url, extraction });
+  bytes += textBytes(metadata) + textBytes(metadata.title);
+  requireLimit(bytes <= maxText);
   const chunks = job.find
     ? []
     : semanticChunker.chunk(extraction, { maxTokens, overlapPercentage: 15, maxChunks }, url);
   for (const chunk of chunks) {
-    bytes +=
-      Buffer.byteLength(chunk.text) +
-      chunk.sectionPath.reduce((total, part) => total + Buffer.byteLength(part), 0);
+    bytes += textBytes(chunk.text) + textBytes(chunk.sectionPath.join(' > '));
     requireLimit(bytes <= maxText);
   }
   return { extraction, metadata, chunks, bytes };

@@ -112,6 +112,10 @@ const EnvironmentSchema = z
 
 export type Environment = Readonly<z.infer<typeof EnvironmentSchema>>;
 
+let generation = 0;
+export function configurationGeneration() {
+  return generation;
+}
 let cachedEnvironment: Environment | null = null;
 
 export function getEnvironment(): Environment {
@@ -200,5 +204,6 @@ export function getDatabasePath(): string {
 
 // For testing purposes
 export function clearEnvironmentCache(): void {
+  generation++;
   cachedEnvironment = null;
 }

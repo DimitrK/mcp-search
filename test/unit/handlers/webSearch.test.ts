@@ -14,6 +14,7 @@ import type {
 jest.mock('../../../src/core/search/searchProviderFactory');
 jest.mock('../../../src/handlers/readFromPage');
 jest.mock('../../../src/config/environment', () => ({
+  configurationGeneration: () => 0,
   getEnvironment: jest.fn(() => ({
     ...jest
       .requireActual<

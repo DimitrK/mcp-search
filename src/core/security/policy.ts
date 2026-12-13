@@ -42,6 +42,9 @@ export function eligibleRecord(key: string, identity?: string | null) {
   checkDeadline();
   return flows().retain && !!identity && decisions.get(getEnvironment())?.get(key) === identity;
 }
+export function invalidateRecord(key: string) {
+  decisions.get(getEnvironment())?.delete(key);
+}
 export function admitRecord(key: string, identity: string) {
   checkDeadline();
   const env = getEnvironment();

@@ -1,10 +1,18 @@
-import { requireRetention } from '../../security/policy';
+import { randomUUID } from 'node:crypto';
+import { getEnvironment } from '../../../config/environment';
+import {
+  requireRetention,
+  admitRecord,
+  eligibleRecord,
+  hasDecision,
+  invalidateRecord,
+} from '../../security/policy';
 import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
 import { getPool } from './pool';
 import { ensureEmbeddingConfigOnConnection } from './meta';
-import { writeDocument, type DocumentRow } from './documents';
+import { getDocument, writeDocument, type DocumentRow } from './documents';
 
 export interface ChunkRow {
   id: string;
@@ -34,6 +42,7 @@ export async function upsertChunks(
   await withTiming(log ?? (console as unknown as pino.Logger), 'db.upsertChunks', async () =>
     pool.runInTransaction(conn => writeChunkBatches(conn, chunks, false))
   );
+  for (const chunk of chunks) invalidateRecord('index:' + chunk.url);
 }
 
 export async function replaceChunksForUrl(
@@ -46,6 +55,8 @@ export async function replaceChunksForUrl(
   }
 ): Promise<void> {
   requireRetention();
+  const deployment = getEnvironment();
+  const identity = opts?.document?.content_hash ?? randomUUID();
   const rows = new Map<string, ChunkRow>();
   for (const chunk of chunks) {
     // Repeated text in the same section has the same ID. Keep its first position.
@@ -64,15 +75,15 @@ export async function replaceChunksForUrl(
       await promisifyRunParams(conn, 'DELETE FROM chunks WHERE url = $1', [url]);
       await writeChunkBatches(conn, [...rows.values()], true);
 
-      if (opts?.document) {
-        await writeDocument(conn, {
-          ...opts.document,
-          url,
-          last_crawled: new Date().toISOString(),
-        });
-      }
+      await writeDocument(conn, {
+        ...opts?.document,
+        content_hash: identity,
+        url,
+        last_crawled: new Date().toISOString(),
+      });
     })
   );
+  if (deployment === getEnvironment()) admitRecord('index:' + url, identity);
 }
 
 async function writeChunkBatches(
@@ -111,6 +122,11 @@ async function writeChunkBatches(
   }
 }
 
+async function eligibleIndex(url: string) {
+  if (!hasDecision('index:' + url)) return;
+  const document = await getDocument(url);
+  if (eligibleRecord('index:' + url, document?.content_hash)) return document!.content_hash;
+}
 export async function similaritySearch(
   url: string,
   embedding: number[],
@@ -118,6 +134,8 @@ export async function similaritySearch(
   dimension = 1536
 ): Promise<SimilarChunkRow[]> {
   requireRetention();
+  const identity = await eligibleIndex(url);
+  if (!identity) return [];
   const pool = await getPool();
   return await pool.withConnection(async conn => {
     // Embed array as literal to avoid DuckDB parameter issues with arrays
@@ -129,7 +147,7 @@ export async function similaritySearch(
      ORDER BY embedding <-> ${embeddingLiteral}
      LIMIT $2`;
     const rows = await promisifyAll<SimilarChunkRow>(conn, sql, [url, limit]);
-    return rows;
+    return eligibleRecord('index:' + url, identity) ? rows : [];
   });
 }
 
@@ -146,6 +164,8 @@ export async function getAllChunksByUrl(
   opts?: { correlationId?: string }
 ): Promise<Omit<SimilarChunkRow, 'score'>[]> {
   requireRetention();
+  const identity = await eligibleIndex(url);
+  if (!identity) return [];
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
 
@@ -159,7 +179,7 @@ export async function getAllChunksByUrl(
          WHERE url = $1
          ORDER BY created_at ASC, rowid ASC`;
         const rows = await promisifyAll<Omit<SimilarChunkRow, 'score'>>(conn, sql, [url]);
-        return rows;
+        return eligibleRecord('index:' + url, identity) ? rows : [];
       })
   );
 }

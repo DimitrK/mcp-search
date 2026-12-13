@@ -1,4 +1,5 @@
 import '../../../fixtures/publicDeployment';
+import { admitRecord } from '../../../../src/core/security/policy';
 import { describe, test, expect, jest, beforeEach, afterEach } from '@jest/globals';
 import { EmbeddingIntegrationService } from '../../../../src/core/vector/embeddingIntegrationService';
 import { EmbeddingProvider } from '../../../../src/core/vector/embeddingProvider';
@@ -228,6 +229,7 @@ describe('EmbeddingIntegrationService', () => {
 
   describe('searchSimilar', () => {
     beforeEach(() => {
+      admitRecord('index:https://example.com', 'fixture');
       mockEmbeddingProvider.getModelName.mockReturnValue('text-embedding-3-small');
       mockEmbeddingProvider.getDimension.mockReturnValue(1536);
       service = new EmbeddingIntegrationService(mockEmbeddingProvider);

@@ -1,3 +1,4 @@
+import { textBytes } from '../core/content/textBytes';
 import { withPage, scope, checkDeadline } from '../core/security/budget';
 import { flows, admitRecord, eligibleRecord, hasDecision } from '../core/security/policy';
 import { createEmbeddingProvider } from '../core/vector/embeddingProvider';
@@ -76,6 +77,7 @@ async function findResponse(
   context?: HandlerContext
 ) {
   const result = findOnPage(page, find);
+  scope().budget.charge('textBytes', textBytes(result.matches));
   const response: FindPageOutputType = {
     url: input.url,
     title: page.metadata.title,
@@ -113,7 +115,7 @@ export async function handleReadFromPage(
     if (input.find && !input.forceRefresh && !pendingReadsByUrl.has(url)) {
       const page = getPageText(url);
       if (page) {
-        budget.charge('textBytes', Buffer.byteLength(page.text));
+        budget.charge('textBytes', page.bytes);
         return findResponse(input, input.find, page, context);
       }
     }
@@ -203,7 +205,7 @@ async function retrieve(
   if (input.find && !input.forceRefresh && policy.retain) {
     const page = getPageText(url);
     if (page) {
-      budget.charge('textBytes', Buffer.byteLength(page.text));
+      budget.charge('textBytes', page.bytes);
       return findResponse(input, input.find, page, context);
     }
   }
@@ -217,6 +219,7 @@ async function retrieve(
   const response = await fetchUrl(url, existing?.etag ? { etag: existing.etag } : {}, true);
   checkDeadline();
   let document: DocumentRow;
+  let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let results: Matches | undefined;
   let manager: SimilaritySearchManager | null = null;
   try {
@@ -224,6 +227,15 @@ async function retrieve(
       if (!existing?.etag || !eligibleRecord(key, existing.content_hash))
         throw new DatabaseError('unverified_record');
       document = existing;
+      budget.charge('textBytes', textBytes(existing.title) + textBytes(existing.metadata));
+      cachedChunks = await getAllChunksByUrl(url, { correlationId });
+      budget.charge('chunks', cachedChunks.length);
+      for (const chunk of cachedChunks)
+        budget.charge('textBytes', textBytes(chunk.text) + textBytes(chunk.section_path));
+      if (queries.length) {
+        manager = await SimilaritySearchManager.create(log, { correlationId });
+        if (!manager) degraded();
+      }
     } else {
       await context?.sendProgress(30, 100, 'extract');
       const { extraction, metadata, chunks } = await preparePage(
@@ -299,14 +311,7 @@ async function retrieve(
       if (!results) {
         if (!eligibleRecord(key, document.content_hash))
           throw new DatabaseError('unverified_record');
-        const all = await getAllChunksByUrl(url, { correlationId });
-        if (response.notModified) {
-          budget.charge('chunks', all.length);
-          budget.charge(
-            'textBytes',
-            all.reduce((total, c) => total + Buffer.byteLength(c.text), 0)
-          );
-        }
+        const all = cachedChunks ?? (await getAllChunksByUrl(url, { correlationId }));
         results = lexical(
           all.map(c => ({ id: c.id, text: c.text, sectionPath: c.section_path?.split('|') })),
           queries,
@@ -321,6 +326,9 @@ async function retrieve(
       )
         throw new DatabaseError('index_invalidated');
     }
+    for (const entry of results)
+      for (const chunk of entry.results)
+        budget.charge('textBytes', textBytes(chunk.text) + textBytes(chunk.sectionPath));
     const payload: ReadFromPageOutputType = {
       url: input.url,
       title: document.metadata ? document.metadata.title : document.title ?? null,

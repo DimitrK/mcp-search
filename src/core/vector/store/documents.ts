@@ -1,4 +1,4 @@
-import { requireRetention } from '../../security/policy';
+import { requireRetention, eligibleRecord, hasDecision } from '../../security/policy';
 import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
@@ -34,7 +34,7 @@ export async function upsertDocument(
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
   await withTiming(log ?? (console as unknown as pino.Logger), 'db.upsertDocument', async () =>
-    pool.withConnection(conn => writeDocument(conn, doc))
+    pool.runInTransaction(conn => writeDocument(conn, doc))
   );
 }
 
@@ -61,6 +61,7 @@ export async function getDocument(
 ): Promise<DocumentRow | null> {
   requireRetention();
   const pool = await getPool(opts);
+  if (!hasDecision('index:' + url) && !hasDecision('http:' + url)) return null;
   return await pool.withConnection(async conn => {
     const rows = await promisifyAll<unknown>(
       conn,
@@ -69,6 +70,8 @@ export async function getDocument(
     );
     if (!rows || rows.length === 0) return null;
     const row = rows[0];
+    const hash = Array.isArray(row) ? row[5] : (row as DocumentRow).content_hash;
+    if (!eligibleRecord('index:' + url, hash) && !eligibleRecord('http:' + url, hash)) return null;
     if (Array.isArray(row)) {
       return {
         url: row[0] as string,

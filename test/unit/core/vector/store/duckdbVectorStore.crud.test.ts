@@ -1,4 +1,5 @@
 import '../../../../fixtures/publicDeployment';
+import { admitRecord } from '../../../../../src/core/security/policy';
 import { describe, test, expect, jest } from '@jest/globals';
 import {
   ensureEmbeddingConfig,
@@ -55,6 +56,7 @@ describe('duckdbVectorStore CRUD', () => {
       last_crawled: new Date(0).toISOString(),
       content_hash: 'h',
     });
+    admitRecord('http:https://ex', 'h');
     const doc = await getDocument('https://ex');
     expect(doc?.url).toBe('https://ex');
   });
@@ -100,11 +102,13 @@ describe('duckdbVectorStore CRUD', () => {
   });
 
   test('similaritySearch executes select with VSS operator', async () => {
+    admitRecord('index:https://ex', 'h');
     const results = await similaritySearch('https://ex', new Array(1536).fill(0), 5);
     expect(Array.isArray(results)).toBe(true);
   });
 
   test('getAllChunksByUrl executes select ordered by created_at', async () => {
+    admitRecord('index:https://ex', 'h');
     const results = await getAllChunksByUrl('https://ex');
     expect(Array.isArray(results)).toBe(true);
     // Results should not have score field
@@ -116,6 +120,7 @@ describe('duckdbVectorStore CRUD', () => {
   });
 
   test('getAllChunksByUrl accepts correlation ID in options', async () => {
+    admitRecord('index:https://ex', 'h');
     const results = await getAllChunksByUrl('https://ex', { correlationId: 'test-123' });
     expect(Array.isArray(results)).toBe(true);
   });
