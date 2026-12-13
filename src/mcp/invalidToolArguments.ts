@@ -122,6 +122,7 @@ export function invalidToolArguments(issues: readonly Issue[], input: unknown): 
     .map(key => problems.get(key)!);
   const details = sortedIssues.map(({ path, message }) => `${formatPath(path)}: ${message}`);
   return new McpError(ErrorCode.InvalidParams, `Invalid tool arguments (${details.join(', ')})`, {
+    recovery: 'narrow_request',
     issues: sortedIssues,
   });
 }

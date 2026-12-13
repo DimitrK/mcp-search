@@ -1,0 +1,184 @@
+import { withCall, scope } from '../../../src/core/security/budget';
+import {
+  envelope,
+  record,
+  security,
+  jsonBytes,
+  trimFindings,
+  type Plan,
+} from '../../../src/mcp/results/envelope';
+import { Result, type Body, type Source } from '../../../src/mcp/results/contract';
+import { publish, withinLimits } from '../../../src/mcp/results/publish';
+import { toToolError, toolErrorCodes } from '../../../src/core/errors';
+
+const finding = {
+  code: 'instruction_like_text',
+  representation: 'extracted_text',
+  unit: 'utf16',
+  offset: 5,
+  length: 6,
+} as const;
+function ordinary(): Plan {
+  return {
+    sources: [record('s1')],
+    payload: {
+      sourceId: 's1',
+      url: 'https://example.org/',
+      title: null,
+      lastCrawled: '2026-01-01',
+      queries: [{ query: '', results: [{ sourceId: 's1', id: 'a', text: 'π"\\' }] }],
+    },
+  };
+}
+const warning = () => ({ sources: [record('s1', 'classification_deferred')], payload: null });
+const complex = () => ({
+  sources: Array.from({ length: 8 }, (_, i) => ({ ...record('s' + (i + 1)), findings: [finding] })),
+  payload: null,
+});
+
+// Independent host interpretation. Compare the entire normalized decision input,
+// including links and notices. Only the encoding's own token cost may differ.
+function interpret(body: Body) {
+  const {
+    security: s,
+    delivery: { envelopeTokens, ...delivery },
+    ...rest
+  } = body;
+  const sources = s.sources.map(x =>
+    typeof x === 'string' && 'coverage' in s
+      ? {
+          sourceId: x,
+          classification: s.classification,
+          decision: s.decision,
+          coverage: s.coverage,
+          findingsOmitted: s.findingsOmitted,
+        }
+      : x
+  );
+  return {
+    ...rest,
+    delivery,
+    schema: s.schemaVersion,
+    policy: s.policyVersion,
+    origin: s.origin,
+    classification: s.classification,
+    sources,
+  };
+}
+test.each([
+  ordinary(),
+  warning(),
+  complex(),
+  { ...ordinary(), sources: [record('s1'), record('s2')] },
+  {
+    ...ordinary(),
+    sources: [
+      {
+        ...record('s1'),
+        coverage: { text: 'complete', metadata: 'partial', image: 'not_scanned' },
+      },
+    ],
+    truncated: true,
+  },
+] as Plan[])('host decisions survive compact encoding %#', plan => {
+  const decode = (compact: boolean) =>
+    interpret(Result.parse({ ...envelope(plan, compact).result, payload: plan.payload }));
+  expect(decode(true)).toStrictEqual(decode(false));
+});
+test.each([
+  ['ordinary', ordinary(), 100],
+  ['warning', warning(), 250],
+  ['complex', complex(), 1024],
+] as const)('%s envelope cost', (label, plan, limit) => {
+  const { result, bytes } = envelope(plan);
+  expect(bytes).toBe(jsonBytes(result));
+  expect(result.delivery.envelopeTokens).toBe(Math.ceil(bytes / 4));
+  expect(result.delivery.envelopeTokens).toBeLessThanOrEqual(limit);
+  if (label === 'complex') expect(result.delivery.envelopeTokens).toBeGreaterThan(250);
+  if (label === 'ordinary') expect(result.security.sources).toEqual(['s1']);
+  console.log(label, bytes, result.delivery.envelopeTokens);
+});
+test.each([
+  { classification: 'public' },
+  { decision: 'allow' },
+  { coverage: { ...record('s1').coverage, image: 'complete' } },
+  { coverage: { ...record('s1').coverage, text: 'complete' } },
+  { coverage: { ...record('s1').coverage, metadata: 'complete' } },
+  { findings: [finding] },
+  { findingsOmitted: 1 },
+] as Partial<Source>[])('no inheritance across %j', delta => {
+  const pair = [record('s1'), { ...record('s2'), ...delta }];
+  expect(security(pair).sources).toEqual(pair);
+});
+test('withheld classification contributes to aggregate', () => {
+  expect(
+    security([
+      { ...record('s1'), classification: 'public' },
+      record('s2', 'classification_deferred'),
+    ]).classification
+  ).toBe('unknown');
+});
+test('optional finding overflow keeps omission count', () => {
+  const plan = complex();
+  plan.sources[0].findings = Array(50).fill(finding);
+  trimFindings(plan);
+  expect(plan.sources[0].findingsOmitted).toBe(50);
+  expect(envelope(plan).bytes).toBeLessThanOrEqual(4096);
+});
+test.each([
+  ['logical', 4096],
+  ['text', 24576],
+  ['serialized', 9000000],
+  ['pool', 2400],
+  ['source', 800],
+  ['tokens', 2000],
+] as const)('%s cap ±1', (key, max) => {
+  const i = ['logical', 'text', 'serialized', 'pool', 'source', 'tokens'].indexOf(key);
+  for (const d of [-1, 0, 1]) {
+    const args: [number, number, number, number, number, number] = [1, 1, 1, 1, 1, 1];
+    args[i] = max + d;
+    expect(withinLimits(...args)).toBe(d <= 0);
+  }
+});
+test('escaped UTF-8 bytes include both representations', () =>
+  withCall(async () => {
+    const result = publish(ordinary());
+    expect(scope().budget.used.resultTextBytes).toBe(Buffer.byteLength(JSON.stringify(result)));
+    expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+  }));
+test.each([
+  { raw: 'private' },
+  { metadata: { secret: 'x' } },
+  { title: { nodeType: 1 } },
+  { sourceId: 's2' },
+])('closed validator rejects %j', delta =>
+  withCall(async () => {
+    const plan = ordinary();
+    Object.assign(plan.payload!, delta);
+    expect(() => publish(plan)).toThrow('invalid_result');
+  })
+);
+test('no evidence linked to a failed inspection', () =>
+  withCall(async () => {
+    const plan = ordinary();
+    plan.sources[0].coverage.text = 'failed';
+    expect(() => publish(plan)).toThrow('invalid_result');
+  }));
+test('every error has a fixed recovery', () => {
+  for (const code of toolErrorCodes) expect(toToolError(null, { code }).recovery).toBeDefined();
+});
+test.each([
+  ['credential_detected', 'none'],
+  ['blocked_address', 'none'],
+  ['endpoint_denied', 'none'],
+  ['cursor_revoked', 'none'],
+  ['cursor_stale', 'narrow_request'],
+  ['limit_exceeded', 'narrow_request'],
+  ['classification_deferred', 'requires_operator'],
+  ['rate_limited', 'retry_later'],
+  ['network_error', 'retry_later'],
+  ['capability_unavailable', 'use_alternative'],
+  ['embedding_unavailable', 'use_alternative'],
+] as const)('%s recovery', (code, expected) => {
+  expect(toToolError(null, { code }).recovery).toBe(expected);
+});

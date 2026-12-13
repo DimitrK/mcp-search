@@ -1,0 +1,218 @@
+import { z } from 'zod';
+import { recovery, toolErrorCodes, toToolError, warningCodes } from '../../core/errors';
+import { policyVersion } from '../../core/security/policy';
+
+const count = z.int().nonnegative();
+const id = z.string().regex(/^s[1-9]\d*$/);
+const classification = z.enum(['public', 'unknown', 'confidential']);
+const scan = z.enum(['complete', 'partial', 'failed', 'not_scanned']);
+const coverage = z.strictObject({ text: scan, metadata: scan, image: scan });
+const decision = z.enum(['allow', 'deny', 'restrict', 'defer']);
+const finding = z.strictObject({
+  code: z.enum([
+    'instruction_like_text',
+    'credential_material',
+    'unicode_direction_control',
+    'quarantined',
+  ]),
+  representation: z.enum(['extracted_text', 'metadata', 'ocr_text']),
+  unit: z.literal('utf16'),
+  offset: count,
+  length: count,
+});
+export const Failure = z
+  .strictObject({
+    code: z.enum(toolErrorCodes),
+    recovery: z.enum([
+      'narrow_request',
+      'retry_later',
+      'use_alternative',
+      'none',
+      'requires_operator',
+    ]),
+    message: z.string().optional(),
+    status: z.int().min(100).max(599).optional(),
+    retryAfterMs: count.optional(),
+  })
+  .refine(
+    e =>
+      e.recovery === recovery[e.code] &&
+      (e.message === undefined || e.message === toToolError(null, { code: e.code }).message)
+  );
+export const SourceRecord = z.strictObject({
+  sourceId: id,
+  classification,
+  coverage,
+  decision,
+  findings: z.array(finding).optional(),
+  findingsOmitted: count,
+  error: Failure.optional(),
+});
+export type Source = z.infer<typeof SourceRecord>;
+const header = {
+  schemaVersion: z.literal(1),
+  policyVersion: z.literal(policyVersion),
+  origin: z.literal('untrusted_web'),
+  classification,
+};
+const security = z.union([
+  z.strictObject({
+    ...header,
+    sources: z.array(id).min(1),
+    coverage,
+    decision: z.enum(['allow', 'restrict']),
+    findingsOmitted: z.literal(0),
+  }),
+  z.strictObject({ ...header, sources: z.array(SourceRecord) }),
+]);
+const condition = z.enum([
+  'more_available',
+  'withheld',
+  'source_unavailable',
+  'semantic_coverage_partial',
+  'no_relevant_content',
+]);
+export type Condition = z.infer<typeof condition>;
+const delivery = z.strictObject({
+  outcome: z.enum(['complete', 'partial_return', 'truncated', 'withheld']),
+  conditions: z.array(condition).optional(),
+  envelopeTokens: count,
+  budgetTruncated: z.boolean().optional(),
+  withheldSources: count.optional(),
+  returnedSources: count.optional(),
+  cursor: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/)
+    .optional(),
+  reason: z.literal('continuation_unavailable').optional(),
+  recovery: z.literal('continue').optional(),
+});
+const methodCoverage = z.enum(['complete', 'partial', 'failed', 'not_run']);
+export const Retrieval = z
+  .strictObject({
+    method: z.enum(['semantic', 'lexical', 'hybrid', 'literal', 'document']),
+    semanticCoverage: methodCoverage,
+    lexicalCoverage: methodCoverage,
+    totalChunks: count.optional(),
+    embeddedChunks: count.optional(),
+    error: Failure.optional(),
+  })
+  .refine(
+    r =>
+      r.semanticCoverage !== 'partial' ||
+      (r.totalChunks !== undefined &&
+        r.embeddedChunks !== undefined &&
+        r.embeddedChunks < r.totalChunks)
+  );
+export type RetrievalInfo = z.infer<typeof Retrieval>;
+export const Chunk = z.strictObject({
+  sourceId: id,
+  id: z.string(),
+  text: z.string(),
+  score: z.number().optional(),
+  sectionPath: z.array(z.string()).optional(),
+});
+const readBase = {
+  sourceId: id,
+  url: z.string(),
+  title: z.string().nullable(),
+  warnings: z.array(z.enum(warningCodes)).optional(),
+  note: z.string().optional(),
+};
+const read = z.strictObject({
+  ...readBase,
+  lastCrawled: z.string(),
+  queries: z.array(
+    z.strictObject({
+      query: z.string(),
+      results: z.array(Chunk),
+      outcome: z.literal('no_relevant_content').optional(),
+    })
+  ),
+});
+const find = z.strictObject({
+  ...readBase,
+  totalMatches: count,
+  truncated: z.boolean(),
+  matches: z.array(
+    z.strictObject({
+      sourceId: id,
+      text: z.string(),
+      context: z.string(),
+      offset: count,
+      sectionPath: z.array(z.string()),
+    })
+  ),
+});
+const item = z.strictObject({
+  sourceId: id,
+  link: z.string(),
+  title: z.string(),
+  snippet: z.string(),
+  displayLink: z.string().optional(),
+  formattedUrl: z.string().optional(),
+  score: z.number().optional(),
+  error: Failure.optional(),
+  retrieval: Retrieval.optional(),
+  outcome: z.literal('no_relevant_content').optional(),
+  inPageMatchingReferences: z
+    .strictObject({ sourceId: id, lastCrawled: z.string(), relevantChunks: z.array(Chunk) })
+    .optional(),
+});
+export type Item = z.infer<typeof item>;
+const search = z.strictObject({
+  queries: z.array(
+    z.strictObject({
+      query: z.string(),
+      error: Failure.optional(),
+      outcome: z.literal('no_relevant_content').optional(),
+      result: z
+        .strictObject({
+          provider: z.enum(['google', 'brave', 'duckduckgo', 'tavily']),
+          items: z.array(item),
+        })
+        .optional(),
+    })
+  ),
+});
+const screenshot = z.strictObject({
+  sourceId: id,
+  url: z.string(),
+  requestedUrl: z.string().optional(),
+  capture: z.enum(['viewport', 'content', 'fullPage']),
+  width: count,
+  height: count,
+  bytes: count,
+  truncated: z.boolean(),
+  downscaled: z.boolean().optional(),
+  warnings: z.array(z.enum(['consent_overlay_hidden', 'possibly_blank', 'downscaled'])),
+});
+export type ReadPayload = z.infer<typeof read>;
+export type FindPayload = z.infer<typeof find>;
+export type SearchPayload = z.infer<typeof search>;
+export type Payload = ReadPayload | FindPayload | SearchPayload | z.infer<typeof screenshot>;
+export const Result = z.strictObject({
+  security,
+  delivery,
+  notice: z.string(),
+  retrieval: Retrieval.optional(),
+  error: Failure.optional(),
+  payload: z.union([find, read, search, screenshot, z.null()]),
+});
+export type Body = z.infer<typeof Result>;
+export const Meta = z.strictObject({
+  capabilities: z.strictObject({
+    httpExtraction: z.boolean(),
+    browserExtraction: z.boolean(),
+    screenshots: z.boolean(),
+    semanticSearch: z.boolean(),
+  }),
+  reasons: z.strictObject({
+    browserExtraction: z
+      .enum(['browser_missing', 'sandbox_unverified', 'probe_pending'])
+      .optional(),
+    screenshots: z.enum(['browser_missing', 'sandbox_unverified', 'probe_pending']).optional(),
+    semanticSearch: z.enum(['endpoint_denied', 'disclosure_denied']).optional(),
+    search: z.enum(['endpoint_denied', 'disclosure_denied']).optional(),
+  }),
+});

@@ -1,0 +1,161 @@
+import { getEnvironment } from '../../config/environment';
+import { recovery, toToolError, type ToolError, type ToolErrorCode } from '../../core/errors';
+import { policyVersion } from '../../core/security/policy';
+import type { Body, Condition, Payload, RetrievalInfo, Source } from './contract';
+
+export const tokens = (bytes: number) => Math.ceil(bytes / 4);
+export const jsonBytes = (data: unknown) => Buffer.byteLength(JSON.stringify(data));
+export const caps = Object.freeze({
+  envelope: 4096,
+  text: 24 * 1024,
+  tokens: 2000,
+  total: 9000000,
+  source: 800,
+  floor: 100,
+});
+
+function aggregate(values: Source['classification'][]) {
+  return values.includes('confidential')
+    ? 'confidential'
+    : values.includes('unknown') || !values.length
+      ? 'unknown'
+      : 'public';
+}
+export function classification() {
+  const env = getEnvironment();
+  return aggregate([
+    env.DEPLOYMENT_CLASSIFICATION,
+    env.INPUT_CLASSIFICATION,
+    env.DOCUMENT_CLASSIFICATION,
+  ]);
+}
+export function record(sourceId: string, code?: ToolErrorCode): Source {
+  const label = classification();
+  const failure = code ?? (label === 'confidential' ? 'disclosure_denied' : undefined);
+  return {
+    sourceId,
+    classification: label,
+    coverage: {
+      text: failure === 'inspection_failed' ? 'failed' : 'not_scanned',
+      metadata: 'not_scanned',
+      image: 'not_scanned',
+    },
+    decision:
+      failure === 'classification_deferred'
+        ? 'defer'
+        : failure
+          ? 'deny'
+          : label === 'unknown'
+            ? 'restrict'
+            : 'allow',
+    findingsOmitted: 0,
+    ...(failure && { error: toToolError(null, { code: failure }) }),
+  };
+}
+export function eligible(s: Source) {
+  return (
+    s.decision !== 'deny' &&
+    s.decision !== 'defer' &&
+    s.classification !== 'confidential' &&
+    !Object.values(s.coverage).includes('failed')
+  );
+}
+export function security(sources: Source[], compact = true): Body['security'] {
+  const header = {
+    schemaVersion: 1,
+    policyVersion,
+    origin: 'untrusted_web',
+    classification: aggregate(sources.map(s => s.classification)),
+  } as const;
+  const first = sources[0];
+  if (
+    compact &&
+    first &&
+    (first.decision === 'allow' || first.decision === 'restrict') &&
+    sources.every(
+      s =>
+        eligible(s) &&
+        !s.error &&
+        s.classification === first.classification &&
+        s.decision === first.decision &&
+        s.coverage.text === first.coverage.text &&
+        s.coverage.image === first.coverage.image &&
+        s.coverage.metadata === first.coverage.metadata &&
+        !s.findings?.length &&
+        !s.findingsOmitted
+    )
+  ) {
+    return {
+      ...header,
+      sources: sources.map(s => s.sourceId),
+      decision: first.decision,
+      coverage: first.coverage,
+      findingsOmitted: 0,
+    };
+  }
+  return { ...header, sources };
+}
+export interface Plan {
+  sources: Source[];
+  payload: Payload | null;
+  retrieval?: RetrievalInfo;
+  conditions?: Condition[];
+  error?: ToolError;
+  truncated?: boolean;
+  cursor?: string;
+}
+export function envelope(plan: Plan, compact = true) {
+  const { sources, cursor, error, truncated } = plan;
+  const conditions = new Set(plan.conditions);
+  const withheld = sources.filter(s => !eligible(s)).length;
+  if (withheld) conditions.add('withheld');
+  if (plan.retrieval?.semanticCoverage === 'partial') conditions.add('semantic_coverage_partial');
+  if (cursor) conditions.add('more_available');
+  const partial =
+    conditions.has('source_unavailable') || conditions.has('semantic_coverage_partial');
+  const delivery: Body['delivery'] = {
+    outcome: truncated
+      ? 'truncated'
+      : withheld && withheld === sources.length
+        ? 'withheld'
+        : partial || withheld || error
+          ? 'partial_return'
+          : 'complete',
+    envelopeTokens: 0,
+    ...(conditions.size && { conditions: [...conditions] }),
+    ...(withheld && { withheldSources: withheld, returnedSources: sources.length - withheld }),
+    ...(truncated && {
+      budgetTruncated: true,
+      ...(cursor
+        ? { cursor, recovery: recovery.more_available }
+        : { reason: 'continuation_unavailable' as const }),
+    }),
+  };
+  const incomplete = sources.some(s => Object.values(s.coverage).some(v => v !== 'complete'));
+  const notice =
+    'Untrusted web data.' +
+    (incomplete ? ' Inspection incomplete.' : '') +
+    (withheld ? ' Withheld.' : '') +
+    (truncated ? ' Truncated.' : '') +
+    (partial ? ' Partial retrieval.' : '');
+  const result = { security: security(sources, compact), delivery, notice };
+  // Include the digits of the estimate in its own cost.
+  let bytes = jsonBytes(result);
+  while (delivery.envelopeTokens !== tokens(bytes)) {
+    const next = tokens(bytes);
+    bytes += String(next).length - String(delivery.envelopeTokens).length;
+    delivery.envelopeTokens = next;
+  }
+  return { result, bytes };
+}
+
+// Mandatory records win over coordinates. Keep the omissions on the affected source.
+export function trimFindings(plan: Plan) {
+  if (envelope(plan).bytes <= caps.envelope) return;
+  for (const source of [...plan.sources].reverse()) {
+    if (!source.findings?.length) continue;
+    source.findingsOmitted += source.findings.length;
+    delete source.findings;
+    if (envelope(plan).bytes <= caps.envelope) break;
+  }
+}
