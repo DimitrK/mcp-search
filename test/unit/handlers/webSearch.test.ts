@@ -1,4 +1,5 @@
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
+import { withCall } from '../../../src/core/security/budget';
 import { handleWebSearch } from '../../../src/handlers/webSearch';
 import { loadPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
@@ -931,5 +932,124 @@ describe('search projection and admission', () => {
       const best = q.result.items[0].inPageMatchingReferences?.relevantChunks[0];
       expect(Buffer.byteLength(best?.text ?? '')).toBeGreaterThanOrEqual(400);
     }
+  });
+
+  function equalQueries(queries: string[], title = '') {
+    fixture([]).mockResolvedValue({
+      queries: queries.map(query => ({
+        query,
+        result: {
+          provider: 'google',
+          items: [
+            {
+              ...item,
+              link: 'https://example.com/doc' + query,
+              title,
+              snippet: 's'.repeat(500),
+            },
+          ],
+        },
+      })),
+    });
+  }
+  test('four successful queries share the serialized capacity before score growth', async () => {
+    const query = ['1', '2', '3', '4'];
+    equalQueries(query, item.title);
+    mockLoadPage.mockResolvedValue(
+      page({
+        queries: [{ results: [{ id: 'a'.repeat(64), text: 'w'.repeat(500), score: 0.99 }] }],
+        lastCrawled: '2026-01-01T00:00:00.000Z',
+      })
+    );
+    const result = await handleWebSearch({ query }, log);
+    const body = JSON.parse(result.content[0].text);
+    expect(body.delivery.outcome).toBe('truncated');
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8000);
+    expect(body.payload.queries).toHaveLength(4);
+    const sizes = [];
+    for (const q of body.payload.queries) {
+      const match = q.result.items[0]?.inPageMatchingReferences?.relevantChunks[0];
+      sizes.push(match?.text?.length ?? 0);
+    }
+    expect(Math.min(...sizes)).toBeGreaterThanOrEqual(100);
+    // The indivisible remainder is smaller than one byte per query.
+    expect(Math.max(...sizes) - Math.min(...sizes)).toBeLessThan(4);
+  });
+  test('two links and both 176-byte snippets fit a 100-token pool', async () => {
+    const query = ['1', '2'];
+    equalQueries(query);
+    const result = await withCall(
+      () => handleWebSearch({ query, enableSimilaritySearch: false }, log),
+      undefined,
+      { evidenceTokens: 100 }
+    );
+    const body = JSON.parse(result.content[0].text);
+    expect(body.delivery.outcome).toBe('truncated');
+    expect(body.payload.queries).toHaveLength(2);
+    for (const q of body.payload.queries) {
+      expect(q.result.items[0]?.snippet).toBe('s'.repeat(176));
+    }
+  });
+  test('provider evidence survives when four reference containers cannot fit together', async () => {
+    const query = ['1', '2', '3', '4'];
+    equalQueries(query);
+    mockLoadPage.mockResolvedValue(
+      page({
+        queries: [{ results: [{ id: 'a'.repeat(600), text: 'w'.repeat(500), score: 0.99 }] }],
+        lastCrawled: '2026',
+      })
+    );
+    const result = await handleWebSearch({ query }, log);
+    const body = JSON.parse(result.content[0].text);
+    for (const q of body.payload.queries) {
+      expect(q.result.items[0]?.snippet.length).toBeGreaterThanOrEqual(100);
+    }
+  });
+  test('a 3200-byte optional heading cannot displace a match or provider evidence', async () => {
+    fixture([item]);
+    mockLoadPage.mockResolvedValue(
+      page({
+        queries: [
+          {
+            results: [
+              { id: 'best', text: 'matched', score: 0.99, sectionPath: ['h'.repeat(3200)] },
+            ],
+          },
+        ],
+        lastCrawled: '2026',
+      })
+    );
+    const result = await handleWebSearch({ query: 'test' }, log);
+    const entry = JSON.parse(result.content[0].text).payload.queries[0].result.items[0];
+    expect(entry).toMatchObject({
+      title: item.title,
+      snippet: item.snippet,
+      inPageMatchingReferences: { relevantChunks: [{ text: 'matched' }] },
+    });
+    expect(entry.inPageMatchingReferences.relevantChunks[0]).not.toHaveProperty('sectionPath');
+    expect(result.structuredContent.delivery.outcome).toBe('truncated');
+  });
+  test('an unfit chunk does not block a smaller chunk, title or snippet', async () => {
+    fixture([item]);
+    mockLoadPage.mockResolvedValue(
+      page({
+        queries: [
+          {
+            results: [
+              { id: 'x'.repeat(4000), text: 'too expensive', score: 0.99 },
+              { id: 'small', text: 'fits', score: 0.95, sectionPath: ['Useful'] },
+            ],
+          },
+        ],
+        lastCrawled: '2026',
+      })
+    );
+    const result = await handleWebSearch({ query: 'test' }, log);
+    const entry = JSON.parse(result.content[0].text).payload.queries[0].result.items[0];
+    expect(entry).toMatchObject({
+      title: item.title,
+      snippet: item.snippet,
+      inPageMatchingReferences: { relevantChunks: [{ text: 'fits', sectionPath: ['Useful'] }] },
+    });
   });
 });

@@ -18,7 +18,7 @@ import {
   eligible,
   type Plan,
 } from '../mcp/results/envelope';
-import { allocate, type Offer } from '../mcp/results/allocation';
+import { allocate, reserve, type Offer } from '../mcp/results/allocation';
 import type { Item, SearchPayload, Condition, Source } from '../mcp/results/contract';
 
 function safeError(error: ToolError, minimal?: boolean) {
@@ -108,6 +108,8 @@ export async function handleWebSearch(
       offers: Offer[];
       group: number;
     }[] = [];
+    type Reference = NonNullable<Item['inPageMatchingReferences']>['relevantChunks'][number];
+    const headings = new Map<Reference, string[]>();
     const optional: { item: Item; displayLink?: string; formattedUrl?: string }[] = [];
     const groups: Offer[][] = queries.map(() => []);
     let omitted = false;
@@ -140,8 +142,14 @@ export async function handleWebSearch(
         ...(score !== undefined && { score }),
       };
       const offers: Offer[] = [];
-      const offer = (text: string, set: (v: string) => void, priority = score ?? 0.5) =>
-        offers.push({ sourceId, text, set, score: priority, stream: item });
+      const offer = (text: string, set: (v: string) => void, chunkScore?: number) =>
+        offers.push({
+          sourceId,
+          text,
+          set,
+          score: chunkScore ?? score ?? 0.5,
+          searchField: chunkScore === undefined ? 'provider' : 'chunk',
+        });
       const enrich = query.trim() && rank < 3 && input.enableSimilaritySearch !== false;
       if (enrich && confidential) {
         item.error = safeError(toToolError(null, { code: 'disclosure_denied' }), input.minimal);
@@ -164,12 +172,17 @@ export async function handleWebSearch(
             lastCrawled: page.payload.lastCrawled,
             relevantChunks: [],
           };
-          for (const [i, c] of chunks.entries()) {
+          for (const c of chunks) {
+            const { sectionPath, ...fields } = c;
+            const chunk: Reference = { ...fields, sourceId, text: '' };
+            if (sectionPath) headings.set(chunk, sectionPath);
             offer(
               c.text,
               v => {
-                if (v) refs.relevantChunks[i] = { ...c, sourceId, text: v };
-                else refs.relevantChunks.splice(i, 1);
+                if (v && !chunk.text) refs.relevantChunks.push(chunk);
+                if (!v && chunk.text)
+                  refs.relevantChunks.splice(refs.relevantChunks.indexOf(chunk), 1);
+                chunk.text = v;
                 if (refs.relevantChunks.length) item.inPageMatchingReferences = refs;
                 else delete item.inPageMatchingReferences;
               },
@@ -216,12 +229,7 @@ export async function handleWebSearch(
       ranked[candidate.group].push(candidate);
     }
     for (const list of ranked) list.sort((a, b) => b.offers[0].score - a.offers[0].score);
-    const order = ranked
-      .flatMap(list => list.map((candidate, rank) => ({ candidate, rank })))
-      .sort((a, b) => a.rank - b.rank);
-    for (const {
-      candidate: { item, source, items, offers, group },
-    } of order) {
+    const admit = ({ item, source, items, offers, group }: (typeof projected)[number]) => {
       const fresh = !plan.sources.includes(source);
       if (fresh) plan.sources.push(source);
       items.push(item);
@@ -233,22 +241,36 @@ export async function handleWebSearch(
       if (item.outcome) conditions.push(item.outcome);
       if (item.retrieval?.semanticCoverage === 'partial')
         conditions.push('semantic_coverage_partial');
-      if (!groups[group].length) allocate(plan, [offers], true);
       if (!fits(plan)) {
         items.pop();
         conditions.length = priorConditions;
         plan.partial = priorPartial;
         if (fresh) plan.sources.pop();
         omitted = true;
-        continue;
+        return false;
       }
       groups[group].push(...offers);
+      return true;
+    };
+    // Admit the first affordable link for each query before reserving any
+    // text. Keep those reservations in place while trying additional links.
+    for (const list of ranked) {
+      while (list.length) if (admit(list.shift()!)) break;
     }
-    for (const group of groups) {
-      for (const o of [...group].reverse()) o.set('');
-      group.sort((a, b) => b.score - a.score);
+    const reserved = reserve(plan, groups);
+    for (let rank = 0; ranked.some(list => list[rank]); rank++)
+      for (const list of ranked) if (list[rank]) admit(list[rank]);
+    for (const group of groups) group.sort((a, b) => b.score - a.score);
+    const lengths = allocate(plan, groups, reserved);
+    // Keep the truncation notice reserved until all optional paths have been tried.
+    for (const [chunk, path] of headings) {
+      if (!chunk.text) continue;
+      chunk.sectionPath = path;
+      if (!fits(plan)) {
+        delete chunk.sectionPath;
+        omitted = true;
+      }
     }
-    const lengths = allocate(plan, groups);
     plan.truncated = omitted || groups.flat().some(o => (lengths.get(o) ?? 0) < o.text.length);
     // Display labels are optional and must never displace evidence.
     for (const { item, ...fields } of optional) {
