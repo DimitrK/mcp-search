@@ -1,0 +1,365 @@
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer, type RequestListener, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import { clearEnvironmentCache } from '../../src/config/environment';
+import { TavilySearchProvider } from '../../src/core/search/providers/tavilySearchProvider';
+import { GoogleClient } from '../../src/core/search/googleClient';
+import { scope, withCall } from '../../src/core/security/budget';
+import { authorizeEndpoints } from '../../src/core/security/policy';
+import * as addresses from '../../src/core/security/publicHttpUrl';
+import { replaceChunksForUrl, similaritySearch } from '../../src/core/vector/store/chunks';
+import { getDocument } from '../../src/core/vector/store/documents';
+import { closeGlobalPool, getPool } from '../../src/core/vector/store/pool';
+import { handleReadFromPage, handleWebSearch } from '../../src/handlers';
+import type { ReadFromPageOutputType } from '../../src/mcp/schemas';
+import { createLogger } from '../../src/utils/logger';
+
+const original = process.env;
+const logger = createLogger({ write() {} });
+const servers: Server[] = [];
+let data: string;
+const routes = ['fresh', '304', 'transient'] as const;
+type Route = (typeof routes)[number];
+type Reply = number[] | 400 | 503 | 'stall';
+
+async function listen(handler: RequestListener) {
+  const server = createServer(handler).listen(0, '127.0.0.1');
+  servers.push(server);
+  await once(server, 'listening');
+  return 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+}
+
+beforeEach(async () => {
+  data = await mkdtemp(join(process.cwd(), '.retrieval-'));
+});
+
+afterEach(async () => {
+  jest.restoreAllMocks();
+  for (const server of servers.splice(0)) {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+  await closeGlobalPool();
+  process.env = original;
+  clearEnvironmentCache();
+  await rm(data, { recursive: true, force: true });
+});
+
+async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}) {
+  const posts: string[] = [];
+  const searches: string[] = [];
+  const responses: number[] = [];
+  const page = await listen((req, res) => {
+    if (route === '304' && req.headers['if-none-match']) {
+      responses.push(304);
+      return res.writeHead(304).end();
+    }
+    responses.push(200);
+    res
+      .writeHead(200, { etag: '"contract"' })
+      .end('<article>' + 'needle sibling '.repeat(14) + '</article>');
+  });
+  const url = page + '/article';
+  const validate = addresses.assertPublicHttpUrl;
+  jest
+    .spyOn(addresses, 'assertPublicHttpUrl')
+    .mockImplementation(value => (new URL(value).origin === page ? value : validate(value)));
+  const replies = new Map<string, Reply[]>();
+  const endpoint = await listen(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/search') {
+      searches.push(req.url);
+      return res.end(JSON.stringify({ results: [] }));
+    }
+    if (req.method === 'GET') {
+      searches.push(req.url!);
+      return res.end(JSON.stringify({ items: [{ link: url, title: 'article' }] }));
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const input: string[] = JSON.parse(body).input;
+    posts.push(...input);
+    const vectors = input.map(text => replies.get(text)?.shift() ?? [1, 0]);
+    if (vectors.includes('stall')) return res.writeHead(200).write('[');
+    const failure = vectors.find(v => typeof v === 'number');
+    if (typeof failure === 'number') return res.writeHead(failure).end('{}');
+    res.end(JSON.stringify({ data: vectors.map((embedding, index) => ({ index, embedding })) }));
+  });
+  process.env = {
+    ...original,
+    DATA_DIR: data,
+    VECTOR_DB_MODE: 'inline',
+    DEPLOYMENT_CLASSIFICATION: 'public',
+    INPUT_CLASSIFICATION: 'public',
+    DOCUMENT_CLASSIFICATION: 'public',
+    ALLOW_RETENTION: String(route !== 'transient'),
+    ALLOW_EMBEDDING_DISCLOSURE: 'true',
+    ALLOW_SEARCH_DISCLOSURE: 'true',
+    SEARCH_PROVIDER_URL: endpoint + '/search',
+    EMBEDDING_SERVER_URL: endpoint,
+    SIMILARITY_THRESHOLD: '0.7',
+    CONCURRENCY: '1',
+    ...settings,
+  };
+  clearEnvironmentCache();
+  await authorizeEndpoints();
+  async function read(query: string[], maxResults = 2): Promise<ReadFromPageOutputType> {
+    const result = await handleReadFromPage(
+      { url, query, maxResults, forceRefresh: route === 'fresh' },
+      logger
+    );
+    const output = JSON.parse(result.content[0].text);
+    expect(output.error).toBeUndefined();
+    expect(responses.at(-1)).toBe(route === '304' && responses.length > 1 ? 304 : 200);
+    return output;
+  }
+  if (route === '304') {
+    await read(['warmup']);
+    expect(responses).toEqual([200]);
+    posts.length = 0;
+  }
+  async function index(rows: [string, string, number[]][]) {
+    const document = await getDocument(url);
+    await replaceChunksForUrl(
+      url,
+      rows.map(([id, text, embedding]) => ({
+        id,
+        text,
+        embedding,
+        tokens: 40,
+        section_path: 'article',
+      })),
+      {
+        document: document ?? { content_hash: 'contract' },
+        embeddingConfig: { modelName: original.EMBEDDING_MODEL_NAME!, dimension: 2 },
+      }
+    );
+  }
+  return { read, replies, posts, searches, url, index, responses };
+}
+
+const fallback = {
+  outcome: 'lexical_match',
+  method: 'lexical',
+  warnings: ['embedding_unavailable'],
+  results: [{ score: 0.5, text: expect.stringContaining('needle') }],
+};
+const hybrid = { outcome: 'hybrid_match', method: 'hybrid', results: [{ score: 1 }] };
+const miss = { outcome: 'no_match', method: 'hybrid', results: [], note: 'no_match' };
+
+// §8.7.1 outcomes, independence, warnings and absence through the serialized page tool.
+describe.each(routes)('%s', route => {
+  test('semantic_match, hybrid_match and completed no_match retain independent scores and notes', async () => {
+    const { read, replies } = await fixture(route);
+    replies.set('missing', [[0, 1]]);
+    const result = await read(['synonym', 'needle', 'missing']);
+    expect(result.queries).toMatchObject([
+      { query: 'synonym', outcome: 'semantic_match', method: 'semantic', results: [{ score: 1 }] },
+      { query: 'needle', ...hybrid },
+      { query: 'missing', ...miss },
+    ]);
+    expect(result.note).toBeUndefined();
+    expect(result.warnings ?? []).toEqual([]);
+  });
+
+  test('completed semantic miss plus lexical hit is lexical_match without degradation (#53)', async () => {
+    const { read, replies } = await fixture(route);
+    replies.set('needle', [[0, 1]]);
+    const result = await read(['needle']);
+    expect(result.queries).toMatchObject([
+      { outcome: 'lexical_match', method: 'lexical', results: [{ score: 0.5 }] },
+    ]);
+    expect(result.queries[0].warnings ?? []).toEqual([]);
+    expect(result.warnings ?? []).toEqual([]);
+    expect(result.note).toBeUndefined();
+  });
+
+  test('absence requires every query to miss both paths', async () => {
+    const { read, replies } = await fixture(route);
+    replies.set('missing', [
+      [0, 1],
+      [0, 1],
+      [0, 1],
+    ]);
+    replies.set('absent', [
+      [0, 1],
+      [0, 0],
+    ]);
+    const complete = await read(['missing', 'absent']);
+    expect(complete.queries).toMatchObject([miss, miss]);
+    expect(complete.note).toContain('no_relevant_content');
+    const degraded = await read(['missing', 'absent']);
+    expect(degraded.queries).toMatchObject([
+      miss,
+      {
+        outcome: 'no_match',
+        method: 'lexical',
+        results: [],
+        note: 'no_match',
+        warnings: ['embedding_unavailable'],
+      },
+    ]);
+    expect(degraded.warnings).toContain('embedding_unavailable');
+    expect(degraded.note).toBeUndefined();
+  });
+  test('not_attempted has no method and cannot establish absence alongside a completed miss', async () => {
+    const { read, replies } = await fixture(route);
+    replies.set('missing', [[0, 1]]);
+    const unfinished = await withCall(() => read(['missing', 'needle']), undefined, { queries: 1 });
+    expect(unfinished.queries[0]).toMatchObject(miss);
+    expect(unfinished.queries[1]).toEqual({
+      query: 'needle',
+      outcome: 'not_attempted',
+      results: [],
+      note: 'limit_exceeded',
+    });
+    expect(unfinished.note).toBeUndefined();
+  });
+
+  test('duplicate queries keep separate valid, zero, wrong-size and rejected attempts', async () => {
+    const { read, replies } = await fixture(route);
+    replies.set('needle', [[1, 0], [0, 0], [1, 0, 0], 400]);
+    const result = await read(['needle', 'needle', 'needle', 'needle']);
+    expect(result.queries).toMatchObject([hybrid, fallback, fallback, fallback]);
+    expect(result.queries[0].warnings).toBeUndefined();
+    expect(result.warnings).toContain('embedding_unavailable');
+  });
+
+  test.each([
+    { reason: 'single 503', reply: 503, slots: 2 },
+    { reason: 'retry exhaustion', reply: 503, slots: 3 },
+    { reason: 'stalled embedding', reply: 'stall', slots: 2 },
+    { reason: 'embedding input ceiling', reply: 503, slots: 4 },
+  ] as const)(
+    '$reason cannot consume a sibling first attempt (#43)',
+    async ({ reason, reply, slots }) => {
+      const { read, replies, posts } = await fixture(route, {
+        MAX_QUERIES: String(slots),
+        REQUEST_TIMEOUT_MS: reason === 'stalled embedding' ? '3000' : '6000',
+        ...(reason === 'embedding input ceiling'
+          ? { MAX_EMBEDDING_INPUTS: route === '304' ? '2' : '3' }
+          : {}),
+      });
+      const control = await read(['sibling']);
+      expect(control.queries[0]).toMatchObject(hybrid);
+      posts.length = 0;
+      replies.set('needle', reason === 'retry exhaustion' ? [503, 503, 503] : [reply]);
+      const result = await read(['needle', 'sibling']);
+      expect(result.queries[1]).toEqual(control.queries[0]);
+      expect(result.queries[0]).toMatchObject(fallback);
+      expect(result.warnings).toContain('embedding_unavailable');
+      expect(posts.filter(p => p === 'sibling')).toHaveLength(1);
+      expect(posts.filter(p => p === 'needle')).toHaveLength(reason === 'retry exhaustion' ? 2 : 1);
+    }
+  );
+
+  test('a spare retry recovers without degrading either query', async () => {
+    const { read, replies, posts } = await fixture(route, { MAX_QUERIES: '3' });
+    replies.set('needle', [503]);
+    const result = await read(['needle', 'sibling']);
+    expect(result.queries).toMatchObject([hybrid, hybrid]);
+    expect(result.warnings ?? []).toEqual([]);
+    expect(posts.filter(p => p === 'needle')).toHaveLength(2);
+  });
+});
+
+// NaN and infinity are supplied directly because JSON cannot encode them.
+test.each([
+  { name: 'zero', vector: [0, 0] },
+  { name: 'NaN', vector: [1, NaN] },
+  { name: 'infinity', vector: [1, Infinity] },
+  { name: 'wrong dimension with matching caller hint', vector: [1, 0, 0] },
+])('validity rejects $name before any database access (#44)', async ({ vector }) => {
+  const { url, index } = await fixture('fresh');
+  await index([['real', 'needle', [1, 0]]]);
+  expect(await similaritySearch(url, [1, 0], 1, 2)).toMatchObject([{ id: 'real', score: 1 }]);
+  const access = jest.spyOn(await getPool(), 'acquire');
+  const [attempt] = await Promise.allSettled([similaritySearch(url, vector, 1, vector.length)]);
+  expect(access).not.toHaveBeenCalled();
+  expect(attempt.status).toBe('rejected');
+});
+
+test('304 selects the highest cosine over the entire index even at limit one (#50)', async () => {
+  const { read, index, responses } = await fixture('304');
+  await index([
+    ['near', 'orthogonal', [0, 1]],
+    ['best', 'parallel', [10, 0]],
+  ]);
+  const two = await read(['synonym'], 2);
+  expect(two.queries[0]).toMatchObject({
+    outcome: 'semantic_match',
+    results: [{ id: 'best', score: 1 }],
+  });
+  const one = await read(['synonym'], 1);
+  expect(responses).toEqual([200, 304, 304]);
+  expect(one.queries).toEqual(two.queries);
+  expect(one.note).toBeUndefined();
+});
+
+test('304 hybrid merge counts both consolidated sources once and retains unique lexical evidence (#51)', async () => {
+  const { read, index, responses } = await fixture('304');
+  const overlap =
+    'needle evidence enables computers to learn and improve from experience without being explicitly programmed.';
+  await index([
+    ['a', 'Machine learning is a subset of artificial intelligence. ' + overlap, [1, 0]],
+    [
+      'b',
+      overlap + ' It focuses on the development of algorithms and statistical models.',
+      [0.95, 0.1],
+    ],
+    ['c', 'needle in independent material', [0, 1]],
+  ]);
+  const result = await read(['needle'], 2);
+  expect(responses).toEqual([200, 304]);
+  expect(result.queries[0]).toMatchObject({
+    outcome: 'hybrid_match',
+    method: 'hybrid',
+    results: [
+      { text: expect.stringMatching(/Machine learning.*statistical models/s) },
+      { id: 'c', text: 'needle in independent material', score: 0.5 },
+    ],
+  });
+});
+
+test.each([true, false])(
+  'minimal=%s enrichment preserves degradation at item and request levels',
+  async minimal => {
+    await fixture('transient', { ALLOW_EMBEDDING_DISCLOSURE: 'false' });
+    const result = JSON.parse(
+      (await handleWebSearch({ query: 'needle', minimal }, logger)).content[0].text
+    );
+    expect(result.warnings).toContain('embedding_unavailable');
+    const item = result.queries[0].result.items[0];
+    expect(item.warnings).toContain('embedding_unavailable');
+    expect(item.retrieval).toMatchObject({ outcome: 'lexical_match', method: 'lexical' });
+    expect(item.inPageMatchingReferences.relevantChunks[0].text).toContain('needle');
+  }
+);
+
+test.each(['google', 'tavily'])(
+  'only the admitted %s submission spends a query (#52)',
+  async provider => {
+    const { searches } = await fixture('transient', {
+      MAX_QUERIES: '2',
+      SEARCH_PROVIDER: provider,
+    });
+    const client = () =>
+      provider === 'tavily'
+        ? new TavilySearchProvider(original.SEARCH_ENGINE_API_KEY!, 1, logger)
+        : new GoogleClient(
+            original.SEARCH_ENGINE_API_KEY!,
+            original.GOOGLE_SEARCH_ENGINE_ID!,
+            logger,
+            1
+          );
+    await withCall(async () => {
+      await Promise.allSettled([client().search('first'), client().search('second')]);
+      expect(searches).toHaveLength(1);
+      expect(scope().budget.used.queries).toBe(1);
+      await client().search('remaining');
+      expect(searches).toHaveLength(2);
+      expect(scope().budget.used.queries).toBe(2);
+    });
+  }
+);
