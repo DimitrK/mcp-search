@@ -325,3 +325,64 @@ Snapshots:   0 total
 Time:        335.886 s
 Ran all test suites.
 ```
+
+## Round 10
+
+### Generator and baseline
+
+The [handler property](../unit/handlers/searchAllocation.test.ts) retains the six original seeds, 512 indices per seed and complete response comparison. The additional generator checks the expected reference IDs in **each** response as well as equality of the complete serialized responses. A consistently wrong choice passes a permutation comparison alone.
+
+The new streams use the tie score times 1,000 as the seed (990, 995 or 999). Each seed has 790 indices. For indices 0–629, cost is one plus the integer part of index divided by two. Even indices sweep a score-1 provider's text from 1 through 315 tokens plus its six-token URL against 314 tokens. Odd indices move that provider to another query and move the cost into the URL, leaving the opening affordable and the text within the shared preference. The other links tie at the seed score. For costs 1–300 the provider fields leave three bytes for a reference. At cost 301 the shortest fixture URL leaves two bytes, enough for a prefix. The four-byte apple cannot open in either case. At higher costs neither tied link can return text.
+
+Indices 630–789 vary URL padding in four-byte increments from 0 to 124 bytes and share one URL across two to four queries. The earlier query wins a score tie. Its eight-token choice leaves six tokens for the next query, plus seven for each additional query before padding. When additional queries score 1 they keep their own matches. When they tie with the earlier queries the final query can use its six-token alias to let an earlier query keep a seven-token match. These fixtures check both unused and winning aliases.
+
+| Category | Fixtures | Wrong winners at `a24fab1` | Wire differences on permutation |
+| --- | ---: | ---: | ---: |
+| Original six seeds | 3,072 | No absolute winner assertion | 0 |
+| Apple with a fallback on the same link | 945 | 903 | 0 |
+| Apple alone, affordable reference on a sibling link | 945 | 903 | 0 |
+| Unused low-scoring alias | 288 | 288 | 0 |
+| Contested alias needed by a later query | 192 | 192 | 0 |
+| Total | 5,442 | 2,286 | 0 |
+
+The combined generator covers 13,597 query groups and 32,171 link occurrences. All 4,497 multi-query fixtures changed provider query order. All 5,366 fixtures with a multi-link group changed link order within the existing enrichment window. The other 76 fixtures have only singleton link lists.
+
+### Point regressions
+
+Each cell gives forward and reversed IDs and UTF-8 bytes for the entire response. Both controls retained their expected IDs at the same sizes in both orders. `49ee6cc` is the production parent before the previous search allocation change.
+
+| Case | `49ee6cc` | `a24fab1` | Fixed |
+| --- | --- | --- | --- |
+| #24, score-1 provider and a four-byte reference | b / b · 5,200 | b / b · 5,200 | a / a · 5,200 |
+| #29, additional 0.70 alias for X | a,x / a,x · 3,148 | c,d / c,d · 3,148 | a,x / a,x · 3,148 |
+
+A further #24 test puts the seven-token provider in a second query at score 0.5. Its protected text counts against the pool. At 314 tokens only a survives. At 315 tokens the apple opens and b follows it.
+
+### Scope of permutation checks
+
+Caller query order still determines score ties. A provider reorder that crosses the requested results limit or the first three enrichment positions can change the candidate set. The test only permutes links within those boundaries.
+
+Two separate review probes outside the repository suite still fail their stronger invariance assertions. In #30, duplicate links with a missing score and an explicit 0.5 tie on all comparison keys. Stable input order decides which representation is used first. The serialized score costs space, leaving 1,038 versus 1,025 snippet bytes at the same 4,000-byte result size. In #31 the same inspection and HTTP failures produce the same two conditions, `withheld` and `source_unavailable`, in fetch order.
+
+### Mutation gate
+
+Each run used an isolated archive of `984cc0f` and the complete 18-test allocation file. Both substitutions were in `src/mcp/results/search.ts`. The two sets of generated failures are disjoint. Their union equals the pre-fix failure indices for every seed.
+
+| Substitution | Original permutation failures | Extended winner failures | Point failures | Jest failed / passed |
+| --- | ---: | ---: | --- | ---: |
+| #24, pass an empty selection to `tieWinner` instead of the measured prefixes | 0 | 1,806 | Earlier provider and lower-scored reservation both gave b | 5 / 13 |
+| #29, filter every source offered to another query out of provisional choices | 0 | 480 | Unused alias gave c,d at 3,148 bytes | 4 / 14 |
+| Unmodified selector | 0 | 0 | None | 0 / 18 |
+
+The extended property alone catches both substitutions at all three scores. Neither substitution changes the wire across permutations. Absolute winners are essential to this check.
+
+### Verification
+
+On Node 26.12.1, `npm run format:check`, `npm run lint`, `npm run typecheck` and `npm run build` exited 0. Prettier also passed on the allocation test. All 3,072 original generator outputs, including permutations, matched the generator at `a24fab1` byte for byte. The full `npm test -- --runInBand` exited 0. No latency run was performed.
+
+```text
+Test Suites: 1 skipped, 64 passed, 64 of 65 total
+Tests:       37 skipped, 839 passed, 876 total
+Snapshots:   0 total
+Time:        516.833 s
+```

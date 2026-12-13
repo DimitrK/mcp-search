@@ -6,6 +6,12 @@ The comparison starts at `47beb0b` on `feat/security-i1b` in the dedicated I1b w
 
 **Latency remains uncertified. This gate cannot be certified while other work is running on the host.** The [five round 1 pairs](i1b-offline.md#round-1-descriptive-comparison) gave a descriptive median of +2.394675% under a superseded protocol. The shared process, fixed order, missing raw samples and missing control preclude release conclusions. Both revisions completed all twelve tasks in twelve calls in those runs. The largest ordinary candidate envelope was 90 estimated tokens. See the [v5.2 protocol](i1b-offline.md#protocol-for-v52) and [publication costs](i1b-offline.md#round-1-response-costs).
 
+## Round 10 allocation (§9)
+
+The [search selector](../../src/mcp/results/search.ts) ranks all nonempty offers from eligible links before measuring affordability. The [allocator](../../src/mcp/results/allocation.ts) keeps the measured reservation lengths separate from subsequent score growth. For each provider tie the selector holds earlier winners and any remaining protected text in other queries. It tries reference openings in rank order with that set and the link's preceding fields. If the order changes, it measures the allocation again before resolving the next tie. A provisional reservation can use any source, including a contested one, only when one real opening per missing query fits with the selected prefixes. The joint trial charges every URL, shares normalized source allowances and checks both wire representations. Provisional openings are discarded after the check.
+
+See the [round 10 generator, controls and mutation results](i1b-mutations.md#round-10).
+
 ## Round 8 allocation (§9)
 
 The handler retains caller query positions, provider limits, fetch order and the three-link enrichment window. At `src/handlers/webSearch.ts:185` it passes the complete set of candidates to `selectSearch`. A later denial still excludes all occurrences of the same normalized source.
