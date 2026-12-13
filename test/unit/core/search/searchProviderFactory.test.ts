@@ -1,4 +1,4 @@
-import {getEnvironment} from '../../../../src/config/environment';
+import { getEnvironment } from '../../../../src/config/environment';
 import { describe, expect, test } from '@jest/globals';
 import { createSearchProviderFromEnvironment } from '../../../../src/core/search/searchProviderFactory';
 import { GoogleClient } from '../../../../src/core/search/googleClient';

@@ -1,6 +1,6 @@
-import {admitRecord} from '../../src/core/security/policy';
+import { admitRecord } from '../../src/core/security/policy';
 import '../fixtures/publicDeployment';
-import {Readable} from 'node:stream';
+import { Readable } from 'node:stream';
 import { describe, test, expect, beforeEach, jest } from '@jest/globals';
 import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPersist';
 import { clearEnvironmentCache } from '../../src/config/environment';
@@ -119,8 +119,14 @@ describe('fetchAndPersistDocument integration (200→304)', () => {
         canonicalUrl: null,
       },
     };
-    await upsertDocument({ url: 'https://example.com/a', title: 'Stored', etag: 'e1', metadata,content_hash:'stored' });
-    admitRecord('http:https://example.com/a','stored');
+    await upsertDocument({
+      url: 'https://example.com/a',
+      title: 'Stored',
+      etag: 'e1',
+      metadata,
+      content_hash: 'stored',
+    });
+    admitRecord('http:https://example.com/a', 'stored');
     mockRequest.mockImplementation(() =>
       Promise.resolve({
         statusCode: 304,

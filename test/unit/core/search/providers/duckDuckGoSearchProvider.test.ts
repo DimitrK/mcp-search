@@ -46,7 +46,8 @@ describe('DuckDuckGoSearchProvider', () => {
 
     expect(mockedRequest).toHaveBeenCalledWith(
       expect.stringContaining('api.duckduckgo.com'),
-      expect.any(Object), expect.any(String)
+      expect.any(Object),
+      expect.any(String)
     );
     expect(result.queries[0].result).toMatchObject({
       provider: 'duckduckgo',

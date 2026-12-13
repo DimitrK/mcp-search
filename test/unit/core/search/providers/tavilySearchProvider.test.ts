@@ -78,7 +78,8 @@ describe('TavilySearchProvider', () => {
           max_results: 5,
           time_range: 'week',
         }),
-      }), expect.any(String)
+      }),
+      expect.any(String)
     );
     expect(result.queries[0].result).toMatchObject({
       provider: 'tavily',
@@ -168,7 +169,8 @@ describe('TavilySearchProvider', () => {
           search_depth: 'ultra-fast',
           max_results: 20,
         }),
-      }), expect.any(String)
+      }),
+      expect.any(String)
     );
   });
 
@@ -190,7 +192,11 @@ describe('web.search with a Tavily HTTP response', () => {
   const logger = pino({ level: 'silent' });
 
   beforeEach(() => {
-    jest.replaceProperty(process, 'env', {...process.env, SEARCH_PROVIDER:'tavily', ALLOW_SEARCH_DISCLOSURE:'true'});
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      SEARCH_PROVIDER: 'tavily',
+      ALLOW_SEARCH_DISCLOSURE: 'true',
+    });
     clearEnvironmentCache();
   });
 

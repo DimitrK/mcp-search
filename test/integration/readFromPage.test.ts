@@ -1,6 +1,6 @@
-import {admitRecord} from '../../src/core/security/policy';
+import { admitRecord } from '../../src/core/security/policy';
 import '../fixtures/publicDeployment';
-import {Readable} from 'node:stream';
+import { Readable } from 'node:stream';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from '@jest/globals';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,9 +19,10 @@ import { ReadFromPageOutputType, RelevantChunkType } from '../../src/mcp/schemas
 
 // Mock undici module globally
 jest.mock('undici');
-jest.mock('../../src/core/security/fetchGuard',()=>({
- ...jest.requireActual('../../src/core/security/fetchGuard'),
- serviceRequest: (url: string,options:unknown)=>jest.requireMock('undici').request(url,options)
+jest.mock('../../src/core/security/fetchGuard', () => ({
+  ...jest.requireActual('../../src/core/security/fetchGuard'),
+  serviceRequest: (url: string, options: unknown) =>
+    jest.requireMock('undici').request(url, options),
 }));
 
 // Helper to parse MCP content format
@@ -52,7 +53,7 @@ type MockRequestCall = [MockRequestOptions?];
 type MockRequest = jest.MockedFunction<(options?: MockRequestOptions) => Promise<MockResponse>>;
 
 function createHtmlBody(html: string): MockBody {
-  return Object.assign(Readable.from([Buffer.from(html)]),{
+  return Object.assign(Readable.from([Buffer.from(html)]), {
     text: jest.fn().mockResolvedValue(html),
     json: jest.fn().mockResolvedValue({}),
     arrayBuffer: jest.fn().mockResolvedValue(htmlToArrayBuffer(html)),
@@ -68,7 +69,9 @@ function createJsonBody(data: unknown): MockBody {
 }
 
 function createEmptyBody(): MockBody {
- return Object.assign(Readable.from([]),{arrayBuffer:jest.fn().mockResolvedValue(new ArrayBuffer(0))});
+  return Object.assign(Readable.from([]), {
+    arrayBuffer: jest.fn().mockResolvedValue(new ArrayBuffer(0)),
+  });
 }
 
 function versionedPage(version: string): MockResponse {
@@ -88,7 +91,11 @@ function versionedPage(version: string): MockResponse {
 }
 
 function notModified(etag: string): MockResponse {
-  return { statusCode: 304, headers: { etag }, body: Object.assign(Readable.from([]),createEmptyBody()) };
+  return {
+    statusCode: 304,
+    headers: { etag },
+    body: Object.assign(Readable.from([]), createEmptyBody()),
+  };
 }
 
 function requestEtag(options?: MockRequestOptions): string | undefined {
@@ -110,8 +117,14 @@ function pausePageRetrieval(url: string, queries?: string[]) {
   const all = chunkStore.getAllChunksByUrl;
   const search = SimilaritySearchManager.prototype.searchSimilar;
   const gate = queries
-    ? jest.spyOn(SimilaritySearchManager.prototype, 'searchSimilar').mockImplementation(
-        async function (this: SimilaritySearchManager, readUrl, query, ...args) {
+    ? jest
+        .spyOn(SimilaritySearchManager.prototype, 'searchSimilar')
+        .mockImplementation(async function (
+          this: SimilaritySearchManager,
+          readUrl,
+          query,
+          ...args
+        ) {
           if (readUrl === url && query === queries[1]) {
             await firstQuery.pending;
             reached.resume();
@@ -120,8 +133,7 @@ function pausePageRetrieval(url: string, queries?: string[]) {
           const results = await search.call(this, readUrl, query, ...args);
           if (readUrl === url && query === queries[0]) firstQuery.resume();
           return results;
-        }
-      )
+        })
     : jest.spyOn(chunkStore, 'getAllChunksByUrl').mockImplementation(async (readUrl, options) => {
         if (readUrl === url) {
           reached.resume();
@@ -234,10 +246,10 @@ describe('readFromPage Integration', () => {
         })),
         {
           embeddingConfig: { modelName: 'test-model', dimension },
-          document: { etag: '"cached"',content_hash:'fixture' },
+          document: { etag: '"cached"', content_hash: 'fixture' },
         }
       );
-      admitRecord('index:'+normalizedTestUrl,'fixture');
+      admitRecord('index:' + normalizedTestUrl, 'fixture');
       mockClientRequest.mockResolvedValueOnce(notModified('"cached"'));
       const readChunks = jest.spyOn(chunkStore, 'getAllChunksByUrl');
       try {
@@ -359,7 +371,7 @@ describe('readFromPage Integration', () => {
             sendProgress: refreshProgress,
           });
           expect(refreshLog.mock.calls.map(([line]) => JSON.parse(line))).toContainEqual(
-            expect.objectContaining({ reason:'page_wait' })
+            expect.objectContaining({ reason: 'page_wait' })
           );
           expect(JSON.stringify(refreshLog.mock.calls)).not.toContain(normalizedTestUrl);
           gate.resume();
@@ -371,7 +383,10 @@ describe('readFromPage Integration', () => {
           expect(refreshProgress.mock.invocationCallOrder[0]).toBeGreaterThan(
             readerProgress.mock.invocationCallOrder[completed]
           );
-          expect(readResult).toMatchObject({ title: 'title-old', metadata: { title: 'title-old' } });
+          expect(readResult).toMatchObject({
+            title: 'title-old',
+            metadata: { title: 'title-old' },
+          });
           expect(readResult.queries).toHaveLength(query?.length ?? 1);
           for (const result of readResult.queries) {
             expect(result.results.length).toBeGreaterThan(0);
@@ -507,10 +522,7 @@ describe('readFromPage Integration', () => {
         statusCode: 200,
         headers: { 'content-type': 'application/json' },
         body: createJsonBody({
-          data: [
-            { embedding: Array(1024).fill(0.8) },
-            { embedding: Array(1024).fill(0.8) },
-          ],
+          data: [{ embedding: Array(1024).fill(0.8) }, { embedding: Array(1024).fill(0.8) }],
         }),
       });
 

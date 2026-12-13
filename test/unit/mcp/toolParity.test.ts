@@ -12,7 +12,17 @@ import {
 import baseline from '../../fixtures/tools-baseline.json';
 
 jest.mock('../../../src/handlers', () => ({}));
-jest.mock('../../../src/core/security/capabilities',()=>({capabilityState:()=>({capabilities:{httpExtraction:true,browserExtraction:true,screenshots:true,semanticSearch:true}, reasons:{}})}));
+jest.mock('../../../src/core/security/capabilities', () => ({
+  capabilityState: () => ({
+    capabilities: {
+      httpExtraction: true,
+      browserExtraction: true,
+      screenshots: true,
+      semanticSearch: true,
+    },
+    reasons: {},
+  }),
+}));
 
 describe('tools/list schema parity', () => {
   let client: Client | undefined;

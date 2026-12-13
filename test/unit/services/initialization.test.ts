@@ -9,7 +9,7 @@ describe('Initialization Service', () => {
   beforeEach(() => {
     initService = new InitializationService();
     // Reset environment variables
-    process.env = { ...originalEnv, ALLOW_SEARCH_DISCLOSURE:'true' };
+    process.env = { ...originalEnv, ALLOW_SEARCH_DISCLOSURE: 'true' };
     process.env.SEARCH_PROVIDER = 'google';
     delete process.env.SEARCH_ENGINE_API_KEY;
     delete process.env.GOOGLE_SEARCH_ENGINE_ID;

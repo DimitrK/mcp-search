@@ -1,5 +1,5 @@
 import * as addresses from '../../../../src/core/security/publicHttpUrl';
-import {probeBrowser} from '../../../../src/core/security/capabilities';
+import { probeBrowser } from '../../../../src/core/security/capabilities';
 import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
 import { createServer } from 'http';
 import { toToolError } from '../../../../src/core/errors';
@@ -55,10 +55,14 @@ describe('HTMLContentExtractor Integration', () => {
     const address = pageServer.address();
     if (!address || typeof address === 'string') throw new Error('Missing test port');
     emptyPageUrl = `http://127.0.0.1:${address.port}/empty`;
-    if(process.env.MCP_SEARCH_RUN_BROWSER_TESTS==='true') {
+    if (process.env.MCP_SEARCH_RUN_BROWSER_TESTS === 'true') {
       await probeBrowser();
-      const validate=addresses.assertPublicHttpUrl;
-      jest.spyOn(addresses,'assertPublicHttpUrl').mockImplementation(value=>new URL(value).origin===new URL(emptyPageUrl).origin?value:validate(value));
+      const validate = addresses.assertPublicHttpUrl;
+      jest
+        .spyOn(addresses, 'assertPublicHttpUrl')
+        .mockImplementation(value =>
+          new URL(value).origin === new URL(emptyPageUrl).origin ? value : validate(value)
+        );
     }
   });
   afterAll(async () => {
@@ -149,10 +153,7 @@ describe('HTMLContentExtractor Integration', () => {
   `;
 
   test('successfully extracts content using readability for good articles', async () => {
-    const result = await extractContent(
-      goodArticleHTML,
-      'https://example.com/good-article'
-    );
+    const result = await extractContent(goodArticleHTML, 'https://example.com/good-article');
 
     expect(result).toBeDefined();
     expect(result.title).toBe('Complete Test Article');
@@ -169,10 +170,7 @@ describe('HTMLContentExtractor Integration', () => {
   });
 
   test('falls back through extraction chain for skeleton pages', async () => {
-    const result = await extractContent(
-      skeletonPageHTML,
-      emptyPageUrl
-    );
+    const result = await extractContent(skeletonPageHTML, emptyPageUrl);
 
     expect(result).toBeDefined();
     // SPA extraction should fail due to insufficient content and fall back to raw
@@ -182,40 +180,45 @@ describe('HTMLContentExtractor Integration', () => {
     expect(result.note).toContain('severely degraded');
   }, 35000);
 
-  browserTest('falls back to raw extraction when browser navigation returns 404', async () => {
-    const missingPageUrl = new URL('/missing', emptyPageUrl).href;
-    const result = await extractContent(skeletonPageHTML, missingPageUrl);
+  browserTest(
+    'falls back to raw extraction when browser navigation returns 404',
+    async () => {
+      const missingPageUrl = new URL('/missing', emptyPageUrl).href;
+      const result = await extractContent(skeletonPageHTML, missingPageUrl);
 
-    expect(missingPageRequests).toBeGreaterThan(0);
-    expect(result.extractionMethod).toBe('raw');
-    expect(result.textContent).toContain('Loading');
-    expect(result.textContent).not.toContain(errorPageText);
-  }, 35000);
+      expect(missingPageRequests).toBeGreaterThan(0);
+      expect(result.extractionMethod).toBe('raw');
+      expect(result.textContent).toContain('Loading');
+      expect(result.textContent).not.toContain(errorPageText);
+    },
+    35000
+  );
 
-  browserTest('harvests metadata populated by JavaScript during browser navigation', async () => {
-    const url = new URL('/rendered', emptyPageUrl).href;
-    const result = await extractContent(skeletonPageHTML, url);
-    const metadata = extractMetadata(result.renderedHtml ?? skeletonPageHTML, {
-      url,
-      extraction: result,
-    });
+  browserTest(
+    'harvests metadata populated by JavaScript during browser navigation',
+    async () => {
+      const url = new URL('/rendered', emptyPageUrl).href;
+      const result = await extractContent(skeletonPageHTML, url);
+      const metadata = extractMetadata(result.renderedHtml ?? skeletonPageHTML, {
+        url,
+        extraction: result,
+      });
 
-    expect(result.extractionMethod).toBe('browser');
-    expect(result.textContent).toContain('This article text was populated by JavaScript.');
-    expect(metadata).toMatchObject({
-      title: 'Rendered Article',
-      byline: 'Rendered Author',
-      publishedAt: '2024-06-01T10:00:00Z',
-      truncated: false,
-      sources: { title: 'json-ld', byline: 'json-ld', publishedAt: 'json-ld' },
-    });
-  }, 35000);
+      expect(result.extractionMethod).toBe('browser');
+      expect(result.textContent).toContain('This article text was populated by JavaScript.');
+      expect(metadata).toMatchObject({
+        title: 'Rendered Article',
+        byline: 'Rendered Author',
+        publishedAt: '2024-06-01T10:00:00Z',
+        truncated: false,
+        sources: { title: 'json-ld', byline: 'json-ld', publishedAt: 'json-ld' },
+      });
+    },
+    35000
+  );
 
   test('uses readability despite noise when content is substantial', async () => {
-    const result = await extractContent(
-      noisyButGoodHTML,
-      'https://example.com/noisy'
-    );
+    const result = await extractContent(noisyButGoodHTML, 'https://example.com/noisy');
 
     expect(result).toBeDefined();
     expect(result.title).toBe('Noisy Article');
@@ -229,18 +232,13 @@ describe('HTMLContentExtractor Integration', () => {
   });
 
   test('falls back through extraction chain for short content', async () => {
-    const result = await extractContent(
-      cheerioFallbackHTML,
-      emptyPageUrl
-    );
+    const result = await extractContent(cheerioFallbackHTML, emptyPageUrl);
 
     expect(result).toBeDefined();
     // SPA extraction should fail due to insufficient content and fall back to raw
     expect(result.extractionMethod).toBe('raw');
     expect(result.textContent).toContain('Fallback Article');
-    expect(result.textContent).toContain(
-      'Short article that might not pass readability threshold'
-    );
+    expect(result.textContent).toContain('Short article that might not pass readability threshold');
     expect(result.lang).toBeUndefined(); // Raw extraction doesn't detect language
     expect(result.note).toContain('severely degraded');
   }, 35000);
@@ -260,10 +258,7 @@ describe('HTMLContentExtractor Integration', () => {
       </html>
     `;
 
-    const result = await extractContent(
-      scriptHTML,
-      'https://example.com/script-test'
-    );
+    const result = await extractContent(scriptHTML, 'https://example.com/script-test');
 
     expect(result).toBeDefined();
     expect(result.textContent).toContain('Content before script');
@@ -272,17 +267,27 @@ describe('HTMLContentExtractor Integration', () => {
     expect(result.textContent).not.toContain('This should be removed');
   });
 
-  browserTest('reports extraction_failed for completely empty HTML', async () => {
-    const cause = await extractContent('<html></html>', emptyPageUrl).catch((error: unknown) => error);
-    expect(toToolError(cause).code).toBe('extraction_failed');
-  }, 35000);
+  browserTest(
+    'reports extraction_failed for completely empty HTML',
+    async () => {
+      const cause = await extractContent('<html></html>', emptyPageUrl).catch(
+        (error: unknown) => error
+      );
+      expect(toToolError(cause).code).toBe('extraction_failed');
+    },
+    35000
+  );
 
-  browserTest('empty HTML with aborted navigation reports browser_failed', async () => {
-    const url = new URL('/aborted', emptyPageUrl).href;
-    const cause = await extractContent('<html></html>', url).catch((error: unknown) => error);
-    expect(abortedPageRequests).toBeGreaterThan(0);
-    expect(toToolError(cause).code).toBe('browser_failed');
-  }, 35000);
+  browserTest(
+    'empty HTML with aborted navigation reports browser_failed',
+    async () => {
+      const url = new URL('/aborted', emptyPageUrl).href;
+      const cause = await extractContent('<html></html>', url).catch((error: unknown) => error);
+      expect(abortedPageRequests).toBeGreaterThan(0);
+      expect(toToolError(cause).code).toBe('browser_failed');
+    },
+    35000
+  );
 
   test('preserves section paths across extraction methods', async () => {
     const structuredHTML = `
@@ -309,10 +314,7 @@ describe('HTMLContentExtractor Integration', () => {
     </html>
     `;
 
-    const result = await extractContent(
-      structuredHTML,
-      'https://example.com/structured'
-    );
+    const result = await extractContent(structuredHTML, 'https://example.com/structured');
 
     expect(result).toBeDefined();
     // With substantial content, this should use readability extraction
@@ -327,17 +329,12 @@ describe('HTMLContentExtractor Integration', () => {
 
   test('includes correlationId in options when provided', async () => {
     const correlationId = 'test-correlation-123';
-    const result = await extractContent(
-      goodArticleHTML,
-      'https://example.com/correlation',
-      {
-        correlationId
-      }
-    );
+    const result = await extractContent(goodArticleHTML, 'https://example.com/correlation', {
+      correlationId,
+    });
 
     expect(result).toBeDefined();
     expect(result.extractionMethod).toBe('readability');
     // Correlation ID is handled by the logger, not returned in the result
   });
 });
-

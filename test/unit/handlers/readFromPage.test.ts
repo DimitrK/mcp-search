@@ -1,4 +1,4 @@
-import {admitRecord} from '../../../src/core/security/policy';
+import { admitRecord } from '../../../src/core/security/policy';
 import '../../fixtures/publicDeployment';
 import { describe, test, expect, afterEach, beforeAll, beforeEach } from '@jest/globals';
 import { handleReadFromPage } from '../../../src/handlers/readFromPage';
@@ -86,9 +86,11 @@ jest.mock('../../../src/core/vector/store/chunks', () => ({
 
 jest.mock('../../../src/core/vector/embeddingIntegrationService', () => ({
   EmbeddingIntegrationService: jest.fn().mockImplementation(() => ({
-    storeWithEmbeddings: jest.fn(async (url: string, _chunks: unknown, options?: StoreWithEmbeddingsOptions) => {
-      if (options?.document) await upsertDocument({ ...options.document, url });
-    }),
+    storeWithEmbeddings: jest.fn(
+      async (url: string, _chunks: unknown, options?: StoreWithEmbeddingsOptions) => {
+        if (options?.document) await upsertDocument({ ...options.document, url });
+      }
+    ),
     searchSimilar: jest.fn().mockResolvedValue([
       {
         id: 'test-chunk-1',
@@ -324,11 +326,14 @@ describe('Read From Page Handler', () => {
     };
 
     beforeEach(() => {
-      jest.mocked(getAllChunksByUrl).mockClear().mockResolvedValueOnce([
-        { id: 'beta', text: 'Beta content' },
-        { id: 'gamma', text: 'Gamma content' },
-        { id: 'alpha', text: 'An Alpha match', section_path: 'Body|Details' },
-      ]);
+      jest
+        .mocked(getAllChunksByUrl)
+        .mockClear()
+        .mockResolvedValueOnce([
+          { id: 'beta', text: 'Beta content' },
+          { id: 'gamma', text: 'Gamma content' },
+          { id: 'alpha', text: 'An Alpha match', section_path: 'Body|Details' },
+        ]);
     });
 
     afterEach(() => {
@@ -336,8 +341,13 @@ describe('Read From Page Handler', () => {
     });
 
     test('ignores a trailing space when matching cached chunks', async () => {
-      admitRecord('index:'+url,'fixture');
-      await upsertDocument({ url,content_hash:'fixture',etag:'e1', last_crawled: '2024-01-01T00:00:00Z' });
+      admitRecord('index:' + url, 'fixture');
+      await upsertDocument({
+        url,
+        content_hash: 'fixture',
+        etag: 'e1',
+        last_crawled: '2024-01-01T00:00:00Z',
+      });
       jest
         .mocked(fetchUrl)
         .mockResolvedValueOnce({ statusCode: 304, bodyText: '', notModified: true });
@@ -454,7 +464,9 @@ describe('Read From Page Handler', () => {
     mockedFetch.mockRejectedValueOnce(new TimeoutError('Navigation deadline', 100));
     const timeout = await handleReadFromPage({ url: 'https://example.com' }, mockLogger);
     expect(JSON.parse(timeout.content[0].text).error.code).toBe('timeout');
-    mockedFetch.mockRejectedValueOnce(Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+    mockedFetch.mockRejectedValueOnce(
+      Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })
+    );
     const network = await handleReadFromPage({ url: 'https://example.com' }, mockLogger);
     expect(JSON.parse(network.content[0].text).error.code).toBe('network_error');
   });
@@ -468,7 +480,9 @@ describe('Read From Page Handler', () => {
       expect(payload.warnings).toContain('embedding_unavailable');
       expect(payload.note).toContain('Embedding service unavailable');
       expect(payload.queries[0].results[0].text).toBe('Test content for embedding');
-    } finally { spy.mockRestore(); }
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test('Raw fallback keeps its note and metadata.truncated null', async () => {
@@ -489,13 +503,17 @@ describe('Read From Page Handler', () => {
   });
 
   test('Configuration failure returns internal_error as a tool result', async () => {
-    const spy = jest.spyOn(require('../../../src/config/environment'), 'getEnvironment')
-      .mockImplementationOnce(() => { throw new Error('Invalid configuration'); });
+    const spy = jest
+      .spyOn(require('../../../src/config/environment'), 'getEnvironment')
+      .mockImplementationOnce(() => {
+        throw new Error('Invalid configuration');
+      });
     try {
       const result = await handleReadFromPage({ url: 'https://example.com' }, mockLogger);
       expect(JSON.parse(result.content[0].text).error.code).toBe('internal_error');
       expect(result).toHaveProperty('isError', true);
-    } finally { spy.mockRestore(); }
+    } finally {
+      spy.mockRestore();
+    }
   });
-
 });
