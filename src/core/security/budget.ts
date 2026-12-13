@@ -10,6 +10,18 @@ export function requireLimit(ok: boolean): asserts ok {
   if (!ok) throw new ControlError('limit_exceeded');
 }
 const settings = new WeakMap<ReturnType<typeof getEnvironment>, Limits>();
+function configuredLimits() {
+  const env = getEnvironment();
+  let base = settings.get(env);
+  if (!base) {
+    base = operatorLimits(env);
+    settings.set(env, base);
+  }
+  return base;
+}
+export function effectiveLimits() {
+  return scopes.getStore()?.budget.limits ?? configuredLimits();
+}
 export class Budget {
   readonly generation = configurationGeneration();
   readonly limits: Limits;
@@ -39,12 +51,7 @@ export class Budget {
       this.limits = reduceLimits(parent.limits, reductions ?? {});
       return;
     }
-    const env = getEnvironment();
-    let base = settings.get(env);
-    if (!base) {
-      base = operatorLimits(env);
-      settings.set(env, base);
-    }
+    const base = configuredLimits();
     this.limits = reductions ? reduceLimits(base, reductions) : base;
   }
   remaining(unit: Unit): number {

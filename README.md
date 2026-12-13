@@ -811,7 +811,17 @@ Cursors require public classifications and explicit retention permission. If the
 
 The logical envelope including the notice has a 4 KiB ceiling. `delivery.envelopeTokens` estimates its cost at one token per four UTF-8 bytes, rounded up. Both copies, JSON escaping, capability metadata and image descriptions count toward the earlier of 24 KiB and 2,000 estimated tokens. JPEG data counts toward the 9 MB serialized ceiling. `MAX_EVIDENCE_TOKENS` defaults to 2,400 and accepts 1 through 2,400. Remaining response space can reduce it further. Each source shares 800 estimated tokens across queries, including duplicates. Allocation prefers up to 100 tokens per successful query before ranking the remainder. Provider links, display labels, titles and snippets all consume evidence space.
 
-The response byte and token ceilings, logical envelope ceiling and per-source ceiling are fixed in this release. Clients can rely on the same maximum message size across deployments. Keeping the response and envelope limits fixed leaves room for mandatory decisions, notices and recovery information even on errors. The fixed 800-token cap keeps a single source from occupying more of the response when it appears across multiple queries. Operators can reduce the evidence pool with `MAX_EVIDENCE_TOKENS` without shrinking that space. The acquisition limits above apply separately.
+Operators can lower these limits independently of acquisition budgets. Each setting takes a whole number and defaults to its maximum.
+
+| Setting | Range | Applies to |
+| --- | ---: | --- |
+| `MAX_RESPONSE_BYTES` | 3,072–24,576 | Serialized text including both representations |
+| `MAX_RESPONSE_TOKENS` | 768–2,000 | Estimated tokens for that same text |
+| `MAX_ENVELOPE_BYTES` | 1,024–4,096 | Single logical envelope including the notice |
+| `MAX_SOURCE_TOKENS` | 1–800 | Aggregate evidence per normalized source |
+| `MAX_EVIDENCE_TOKENS` | 1–2,400 | Evidence across all sources |
+
+Startup rejects an envelope allowance larger than the response byte allowance. The minima leave space for mandatory error records and framing. The first limit reached governs delivery, so the full envelope or evidence allowance may be unusable. Caller reductions cannot raise operator limits. Reloading configuration invalidates existing continuations.
 
 ### Recovery
 

@@ -1,20 +1,10 @@
 import { issuedForRead } from '../../core/security/continuations';
 import { z } from 'zod';
-import { getEnvironment } from '../../config/environment';
 import { toToolError, type ToolErrorContext, type ToolErrorCode } from '../../core/errors';
-import { requireLimit, scope, withCall } from '../../core/security/budget';
+import { effectiveLimits, requireLimit, scope, withCall } from '../../core/security/budget';
 import { capabilityState } from '../../core/security/capabilities';
 import { Result, Meta, find, literalRetrieval, type Body, type Payload } from './contract';
-import {
-  caps,
-  eligible,
-  envelope,
-  jsonBytes,
-  record,
-  tokens,
-  trimFindings,
-  type Plan,
-} from './envelope';
+import { eligible, envelope, jsonBytes, record, tokens, trimFindings, type Plan } from './envelope';
 
 const imageBlock = z.strictObject({
   type: z.literal('image'),
@@ -114,13 +104,14 @@ export function withinLimits(
   peak: number,
   estimated = tokens(textBytes)
 ) {
+  const limits = effectiveLimits();
   return (
-    envelopeBytes <= caps.envelope &&
-    textBytes <= caps.text &&
-    estimated <= caps.tokens &&
-    totalBytes <= caps.total &&
-    evidenceTokens <= getEnvironment().MAX_EVIDENCE_TOKENS &&
-    peak <= caps.source
+    envelopeBytes <= limits.envelopeBytes &&
+    textBytes <= limits.resultTextBytes &&
+    estimated <= limits.resultTokens &&
+    totalBytes <= 9_000_000 &&
+    evidenceTokens <= limits.evidenceTokens &&
+    peak <= limits.sourceTokens
   );
 }
 

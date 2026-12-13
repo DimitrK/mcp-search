@@ -1,8 +1,9 @@
+import { effectiveLimits } from '../../core/security/budget';
 import { issue, type PageState, type Position } from '../../core/security/continuations';
 import { flows } from '../../core/security/policy';
 import { allocate, type Offer } from './allocation';
 import { literalRetrieval, type FindPayload, type ReadPayload } from './contract';
-import { caps, pageRecord, type Plan } from './envelope';
+import { pageRecord, type Plan } from './envelope';
 import { fits, publish, tryPublish } from './publish';
 
 export function findPage(payload: FindPayload) {
@@ -15,7 +16,8 @@ export function findPage(payload: FindPayload) {
   };
   // Overlapping literal matches can merge into a single multi-megabyte
   // range. Do not materialize two serialized copies of an oversized window.
-  const large = (s: string) => s.length > caps.source * 4;
+  const sourceBytes = effectiveLimits().sourceTokens * 4;
+  const large = (s: string) => s.length > sourceBytes;
   const oversized = (m: FindPayload['matches'][number]) =>
     large(m.text) || large(m.context) || m.sectionPath.some(large);
   if (!(payload.title && large(payload.title)) && !payload.matches.some(oversized)) {
@@ -70,8 +72,9 @@ export function readPage(
     conditions: payload.queries.some(q => q.outcome) ? ['no_relevant_content'] : [],
   };
   // Avoid serializing a large document just to discover that it cannot fit.
+  const sourceBytes = effectiveLimits().sourceTokens * 4;
   const small = payload.queries.every(
-    q => q.results.length <= 40 && q.results.every(c => c.text.length <= 3200)
+    q => q.results.length <= 40 && q.results.every(c => c.text.length <= sourceBytes)
   );
   if (small) {
     const full = tryPublish(plan);

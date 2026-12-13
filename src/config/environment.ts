@@ -13,7 +13,6 @@ const permission = z
 const EnvironmentSchema = z
   .object({
     ...limitSettings,
-    MAX_EVIDENCE_TOKENS: z.coerce.number().int().min(1).max(2400).default(2400),
     DEPLOYMENT_CLASSIFICATION: classification,
     INPUT_CLASSIFICATION: classification,
     DOCUMENT_CLASSIFICATION: classification,

@@ -1,5 +1,5 @@
-import { checkDeadline } from '../../core/security/budget';
-import { caps, eligible, type Plan } from './envelope';
+import { checkDeadline, effectiveLimits } from '../../core/security/budget';
+import { eligible, type Plan } from './envelope';
 import { fits } from './publish';
 
 // Each offer owns one field or chunk in a typed payload. A zero-length trial
@@ -50,7 +50,7 @@ export function allocate(plan: Plan, groups: Offer[][], reserveOnly = false) {
   // Reserve a preference per query before competitive allocation. A short
   // offer yields the rest of its preference to the next offer of that query.
   for (const group of groups) {
-    let left = caps.floor * 4;
+    let left = 100 * 4;
     for (const offer of group) {
       left -= grow(offer, left);
       if (!left || (lengths.get(offer) ?? 0) < offer.text.length) break;
@@ -71,7 +71,7 @@ export function allocate(plan: Plan, groups: Offer[][], reserveOnly = false) {
   while (queues.some(q => q.length)) {
     const queue = queues.filter(q => q.length).sort((a, b) => b[0].score - a[0].score)[0];
     const offer = queue.shift()!;
-    grow(offer, caps.source * 4);
+    grow(offer, effectiveLimits().sourceTokens * 4);
     if (lengths.get(offer) !== offer.text.length) queue.length = 0;
   }
   return lengths;

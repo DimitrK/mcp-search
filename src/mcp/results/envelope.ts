@@ -1,19 +1,11 @@
 import { getEnvironment } from '../../config/environment';
 import { recovery, toToolError, type ToolError, type ToolErrorCode } from '../../core/errors';
+import { effectiveLimits } from '../../core/security/budget';
 import { policyVersion } from '../../core/security/policy';
 import type { Body, Condition, Payload, RetrievalInfo, Source } from './contract';
 
 export const tokens = (bytes: number) => Math.ceil(bytes / 4);
 export const jsonBytes = (data: unknown) => Buffer.byteLength(JSON.stringify(data));
-export const caps = Object.freeze({
-  envelope: 4096,
-  text: 24 * 1024,
-  tokens: 2000,
-  total: 9000000,
-  source: 800,
-  floor: 100,
-});
-
 function aggregate(values: Source['classification'][]) {
   return values.includes('confidential')
     ? 'confidential'
@@ -208,7 +200,10 @@ function renderEnvelope(plan: Plan, compact: boolean) {
 }
 
 // Mandatory records win over coordinates. Keep the omissions on the affected source.
-export function trimFindings(plan: Plan, fits = () => envelope(plan).bytes <= caps.envelope) {
+export function trimFindings(
+  plan: Plan,
+  fits = () => envelope(plan).bytes <= effectiveLimits().envelopeBytes
+) {
   if (fits()) return;
   for (const source of [...plan.sources].reverse()) {
     if (!source.findings?.length) continue;

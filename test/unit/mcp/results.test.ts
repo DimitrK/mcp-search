@@ -1,6 +1,6 @@
 import { authorizeEndpoints } from '../../../src/core/security/policy';
 import { findPage } from '../../../src/mcp/results/pages';
-import { clearEnvironmentCache } from '../../../src/config/environment';
+import { clearEnvironmentCache, validateEnvironment } from '../../../src/config/environment';
 import { withCall, scope } from '../../../src/core/security/budget';
 import {
   envelope,
@@ -12,7 +12,7 @@ import {
   type Plan,
 } from '../../../src/mcp/results/envelope';
 import { Meta, Result, type Body, type Source } from '../../../src/mcp/results/contract';
-import { evidence, publish, withinLimits } from '../../../src/mcp/results/publish';
+import { evidence, failure, publish, withinLimits } from '../../../src/mcp/results/publish';
 import { toToolError, toolErrorCodes } from '../../../src/core/errors';
 
 const finding = {
@@ -345,4 +345,76 @@ test('cached framing follows current provider authorization and exact byte cost'
     process.env = env;
     clearEnvironmentCache();
   }
+});
+
+describe('operator result limits', () => {
+  const env = process.env;
+  beforeEach(() => {
+    process.env = { ...env };
+    clearEnvironmentCache();
+  });
+  afterEach(() => {
+    process.env = env;
+    clearEnvironmentCache();
+  });
+
+  test.each([
+    ['MAX_ENVELOPE_BYTES', 'envelopeBytes', 0, 2048, 4096],
+    ['MAX_RESPONSE_BYTES', 'resultTextBytes', 1, 6000, 24576],
+    ['MAX_RESPONSE_TOKENS', 'resultTokens', 5, 1200, 2000],
+    ['MAX_SOURCE_TOKENS', 'sourceTokens', 4, 100, 800],
+  ] as const)(
+    '%s binds independently and callers can only lower it',
+    async (key, unit, index, cap, max) => {
+      process.env[key] = String(cap);
+      const check = (limit: number) => {
+        for (const delta of [-1, 0, 1]) {
+          const costs: [number, number, number, number, number, number] = [1, 1, 1, 1, 1, 1];
+          costs[index] = limit + delta;
+          expect(withinLimits(...costs)).toBe(delta <= 0);
+        }
+      };
+      check(cap);
+      await withCall(
+        async () => {
+          check(cap);
+          await withCall(async () => check(cap - 1), undefined, { [unit]: cap - 1 });
+        },
+        undefined,
+        { [unit]: max }
+      );
+      for (const invalid of ['0', '1.5', 'bad', String(max + 1)]) {
+        process.env[key] = invalid;
+        clearEnvironmentCache();
+        expect(validateEnvironment).toThrow(key);
+      }
+    }
+  );
+
+  test.each([
+    { MAX_RESPONSE_BYTES: '3071', MAX_ENVELOPE_BYTES: '1024' },
+    { MAX_RESPONSE_TOKENS: '767' },
+    { MAX_ENVELOPE_BYTES: '1023' },
+    { MAX_RESPONSE_BYTES: '3072', MAX_ENVELOPE_BYTES: '3073' },
+  ])('startup rejects unsupported response combinations %j', settings => {
+    Object.assign(process.env, settings);
+    expect(validateEnvironment).toThrow('invalid_limit_combination');
+  });
+
+  test('the minimum supported response carries every fixed error', async () => {
+    Object.assign(process.env, {
+      MAX_RESPONSE_BYTES: '3072',
+      MAX_RESPONSE_TOKENS: '768',
+      MAX_ENVELOPE_BYTES: '1024',
+      MAX_SOURCE_TOKENS: '1',
+      MAX_EVIDENCE_TOKENS: '1',
+    });
+    await withCall(async () => {
+      for (const code of toolErrorCodes) {
+        const output = failure(null, { code });
+        expect(output.structuredContent.error?.code).toBe(code);
+        expect(jsonBytes(output)).toBeLessThanOrEqual(3072);
+      }
+    });
+  });
 });
