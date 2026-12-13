@@ -14,9 +14,7 @@ import {
   type RelevantChunkType,
 } from '../mcp/schemas';
 import { fetchUrl } from '../core/content/httpContentFetcher';
-import { extractContent } from '../core/content/htmlContentExtractor';
-import { extractMetadata } from '../core/content/metadata';
-import { semanticChunker } from '../core/content/chunker';
+import { preparePage } from '../core/content/pageProcessor';
 import { getDocument, type DocumentRow } from '../core/vector/store/documents';
 import { getAllChunksByUrl } from '../core/vector/store/chunks';
 import { normalizeUrl } from '../utils/urlValidator';
@@ -219,33 +217,18 @@ async function retrieve(
       document = existing;
     } else {
       await context?.sendProgress(30, 100, 'extract');
-      const extraction = await extractContent(response.bodyText, url);
-      budget.charge(
-        'textBytes',
-        Buffer.byteLength(extraction.textContent) + Buffer.byteLength(extraction.markdownContent)
-      );
-      const metadata = extractMetadata(extraction.renderedHtml ?? response.bodyText, {
+      const { extraction, metadata, chunks } = await preparePage(
+        response.bodyText,
         url,
-        extraction,
-      });
+        !!input.find,
+        env.EMBEDDING_TOKENS_SIZE
+      );
       if (extraction.extractionMethod === 'raw') {
         warnings.push('raw_fallback');
         note = extraction.note;
       }
       const page = rememberPageText(url, extraction, metadata);
       if (input.find) return findResponse(input, input.find, page, context);
-      await context?.sendProgress(40, 100, 'chunk');
-      checkDeadline();
-      const chunks = semanticChunker.chunk(
-        extraction,
-        {
-          maxTokens: env.EMBEDDING_TOKENS_SIZE,
-          overlapPercentage: 15,
-          maxChunks: budget.limits.chunks - budget.used.chunks,
-        },
-        url
-      );
-      budget.charge('chunks', chunks.length);
       const fields = {
         title: metadata.title ?? undefined,
         metadata,

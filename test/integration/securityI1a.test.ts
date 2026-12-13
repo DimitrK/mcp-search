@@ -498,3 +498,20 @@ test('browser subrequests share counters, enforce destinations and stop at 40', 
   });
   expect(fulfill).toHaveBeenCalledTimes(1);
 });
+
+test('large DOM processing is terminated on expiry and the next invocation fetches fresh content', async () => {
+  let hits = 0;
+  const url = await fixture((_req, res) => {
+    hits++;
+    res.end('<article>' + 'needle sentence. '.repeat(2400) + '</article>');
+  }, true);
+  configure({ REQUEST_TIMEOUT_MS: '150' });
+  expect(
+    body(await handleReadFromPage({ url, find: { pattern: 'needle' } }, logger)).error.code
+  ).toBe('timeout');
+  configure();
+  const next = body(await handleReadFromPage({ url, find: { pattern: 'needle' } }, logger));
+  expect(next.totalMatches).toBe(2400);
+  expect(hits).toBe(2);
+  expect(getPageText(url + '/')).toBeUndefined();
+});

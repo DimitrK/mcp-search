@@ -35,7 +35,7 @@ function isJsHeavyHost(url: string): boolean {
 export async function extractContent(
   html: string,
   url: string,
-  options?: { correlationId?: string }
+  options?: { correlationId?: string; render?: () => Promise<ExtractionResult> }
 ): Promise<ExtractionResult> {
   const correlationId = options?.correlationId || generateCorrelationId();
   const logger = createChildLogger(correlationId);
@@ -79,7 +79,7 @@ export async function extractContent(
 
     let browserError: unknown;
     try {
-      const spa = await extractWithSpa(html, extractorOptions);
+      const spa = await (options?.render?.() ?? extractWithSpa(html, extractorOptions));
       if (spa.textContent.trim()) {
         return {
           ...spa,
