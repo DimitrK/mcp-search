@@ -93,7 +93,7 @@ export async function handleWebSearch(
 ): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
   const input = SearchInput.parse(args);
   return withCall(async () => {
-    scope().budget.queries(input.query);
+    scope().budget.validateQueries(input.query);
     if (!flows().search) return toolErrorResult(undefined, { code: 'disclosure_denied' });
     const queries = Array.isArray(input.query) ? input.query : [input.query];
     const childLogger = logger.child({ correlationId: generateCorrelationId() });

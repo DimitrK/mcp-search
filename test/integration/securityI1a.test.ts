@@ -1344,3 +1344,49 @@ test('a valid page token cannot be replayed for another acquisition', async () =
   });
   expect(hits).toEqual(['/one']);
 });
+
+test('successive similarity batches spend the same query balance', async () => {
+  let hits = 0;
+  const endpoint = await fixture((_req, res) => {
+    hits++;
+    res.writeHead(400).end('{}');
+  });
+  configure({
+    ...trusted,
+    ALLOW_RETENTION: 'true',
+    EMBEDDING_SERVER_URL: endpoint,
+    MAX_QUERIES: '1',
+  });
+  await authorizeEndpoints();
+  const url = 'https://example.test/record';
+  admitRecord('index:' + url, 'fixture');
+  jest.spyOn(documents, 'getDocument').mockResolvedValue({ url, content_hash: 'fixture' });
+  const manager = (await SimilaritySearchManager.create(logger))!;
+  await withCall(async () => {
+    await manager.searchMultiple(['a'], url, 1);
+    expect(hits).toBe(1);
+    await expect(manager.searchMultiple(['a'], url, 1)).rejects.toThrow('limit_exceeded');
+  });
+  expect(hits).toBe(1);
+  await manager.close();
+});
+test('direct provider requests accumulate per call', async () => {
+  let hits = 0;
+  const endpoint = await fixture((_req, res) => {
+    hits++;
+    res.end('{}');
+  });
+  const send = () => serviceRequest(providers.brave + '?q=a&count=1', { method: 'GET' }, 'brave');
+  configure({
+    SEARCH_PROVIDER: 'brave',
+    ALLOW_SEARCH_DISCLOSURE: 'true',
+    SEARCH_PROVIDER_URL: endpoint,
+    MAX_QUERIES: '1',
+  });
+  await authorizeEndpoints();
+  await withCall(async () => {
+    await send();
+    await expect(send()).rejects.toThrow('limit_exceeded');
+  });
+  expect(hits).toBe(1);
+});

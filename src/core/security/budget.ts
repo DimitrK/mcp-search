@@ -5,7 +5,7 @@ import { TimeoutError } from '../../mcp/errors';
 import { ControlError } from '../errors';
 import { operatorLimits, reduceLimits, type Limits } from './limits';
 
-type Unit = 'pages' | 'chunks' | 'embeddingInputs' | 'textBytes' | 'images';
+type Unit = 'queries' | 'pages' | 'chunks' | 'embeddingInputs' | 'textBytes' | 'images';
 export function requireLimit(ok: boolean): asserts ok {
   if (!ok) throw new ControlError('limit_exceeded');
 }
@@ -14,6 +14,7 @@ export class Budget {
   readonly generation = configurationGeneration();
   readonly limits: Limits;
   readonly used = {
+    queries: 0,
     pages: 0,
     chunks: 0,
     embeddingInputs: 0,
@@ -54,11 +55,16 @@ export class Budget {
     this.used[unit] += count;
   }
   queries(input?: string | string[]) {
+    const count = this.validateQueries(input);
+    this.charge('queries', count);
+  }
+  validateQueries(input?: string | string[]) {
     const list = Array.isArray(input) ? input : input === undefined ? [] : [input];
     requireLimit(
-      list.length <= this.limits.queries &&
+      list.length <= this.remaining('queries') &&
         list.every(q => Buffer.byteLength(q) <= this.limits.queryBytes)
     );
+    return list.length;
   }
   // These limits are per response, page or image. Keep the aggregate counters
   // visible in enclosing calls without turning them into per-call caps.

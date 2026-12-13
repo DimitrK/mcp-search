@@ -97,7 +97,7 @@ export async function handleReadFromPage(
   const input = ReadFromPageInput.parse(args);
   return withPage(async token => {
     const { budget } = scope();
-    budget.queries(input.query);
+    budget.validateQueries(input.query);
     let url: string;
     try {
       url = normalizeUrl(input.url);
@@ -278,9 +278,11 @@ async function retrieve(
         } catch {
           checkDeadline();
           degraded();
+          budget.queries(queries);
           results = lexical(local, queries, input.maxResults);
         }
       } else {
+        budget.queries(queries);
         if (canEmbed && queries.length) {
           try {
             results = await rankTransient(local, queries, input.maxResults);
@@ -311,6 +313,7 @@ async function retrieve(
         }
       }
       if (!results) {
+        if (!manager) budget.queries(queries);
         if (!eligibleRecord(key, document.content_hash))
           throw new DatabaseError('unverified_record');
         const all = cachedChunks ?? (await getAllChunksByUrl(url, { correlationId }));

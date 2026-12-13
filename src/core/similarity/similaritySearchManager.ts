@@ -146,7 +146,7 @@ export class SimilaritySearchManager {
     options: SimilaritySearchOptions = {}
   ): Promise<ConsolidatedChunk[]> {
     return withCall(async () => {
-      scope().budget.queries(query);
+      scope().budget.validateQueries(query);
       const env = getEnvironment();
       const childLogger = this.logger.child({
         correlationId: options.correlationId,
@@ -229,7 +229,7 @@ export class SimilaritySearchManager {
   ): Promise<Map<string, ConsolidatedChunk[]>> {
     return withCall(async () => {
       const { budget } = scope();
-      budget.queries(queries);
+      budget.validateQueries(queries);
       const concurrency = Math.min(
         options.concurrency ?? budget.limits.concurrency,
         budget.limits.concurrency

@@ -71,7 +71,7 @@ export abstract class BatchedSearchProvider implements SearchProvider {
   ): Promise<SearchProviderResponse> {
     return withCall(async () => {
       const { budget } = scope();
-      budget.queries(query);
+      budget.validateQueries(query);
       const concurrency = Math.min(this.concurrency, budget.limits.concurrency);
       const queries = Array.isArray(query) ? query : [query];
       this.logger?.debug(
