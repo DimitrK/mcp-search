@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { accessSync, constants } from 'node:fs';
 import { createServer } from 'node:http';
 import { delimiter, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -12,9 +13,19 @@ const agentScript = resolve(__dirname, '../../../scripts/run-agent.mjs');
 
 // Leave time for the child watchdog to include diagnostics before Jest times out.
 const childTimeout = 30_000;
-const execute = jest.fn((options: { env: NodeJS.ProcessEnv; timeout: number }) =>
-  promisify(execFile)(process.execPath, [agentScript], options)
-);
+const execute = jest.fn((url: string, timeout: number) => {
+  // A non-executable shim would silently fall through to the real npm on PATH.
+  accessSync(resolve(fixtureBin, 'npm'), constants.X_OK);
+  return promisify(execFile)(process.execPath, [agentScript], {
+    cwd: fixtureBin,
+    env: {
+      ...process.env,
+      PATH: `${fixtureBin}${delimiter}${process.env.PATH ?? ''}`,
+      LMSTUDIO_URL: url,
+    },
+    timeout,
+  });
+});
 jest.setTimeout(childTimeout + 15_000);
 
 let modelServer: ReturnType<typeof createServer> | undefined;
@@ -67,17 +78,10 @@ async function stubModel(replies: Completion[]): Promise<{
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Expected a TCP model endpoint');
   const runAgent = () =>
-    execute({
-      env: {
-        ...process.env,
-        PATH: `${fixtureBin}${delimiter}${process.env.PATH ?? ''}`,
-        LMSTUDIO_URL: `http://127.0.0.1:${address.port}/v1`,
-      },
-      timeout: childTimeout,
-    }).catch(error => {
+    execute(`http://127.0.0.1:${address.port}/v1`, childTimeout).catch(error => {
       const { code, signal, killed, stdout, stderr } = error;
       const message = [
-        error.message,
+        error.message.split('\n', 1)[0],
         `code=${code} signal=${signal} killed=${killed}`,
         `stdout\n${stdout || '<empty>'}`,
         `stderr\n${stderr || '<empty>'}`,
@@ -105,7 +109,7 @@ test('the agent keeps its text tools and sends results back across multiple roun
   const { stdout } = await runAgent();
   expect(stdout).toContain('Final stub answer');
   // Check the watchdog without sleeping under artificial contention.
-  expect(execute).toHaveBeenLastCalledWith(expect.objectContaining({ timeout: 30_000 }));
+  expect(execute).toHaveBeenLastCalledWith(expect.any(String), 30_000);
   expect(requests).toHaveLength(3);
   for (const request of requests) {
     expect(request.tool_choice).toBe('auto');
@@ -144,16 +148,16 @@ test.each([
   async (name, args, error) => {
     const { requests, runAgent } = await stubModel([toolCall('rejected', name, args)]);
 
-    const rejected = runAgent();
-    await expect(rejected).rejects.toMatchObject({
+    const result = await runAgent().catch(
+      (failure: Error & { stdout: string; stderr: string }) => failure
+    );
+    expect(result).toMatchObject({
       code: 1,
       signal: null,
       killed: false,
+      stdout: expect.stringContaining('Starting agent'),
       stderr: expect.stringContaining(error),
-      message: expect.stringContaining('Starting agent'),
-    });
-    await expect(rejected).rejects.toMatchObject({
-      message: expect.stringContaining(error),
+      message: expect.stringContaining(`stdout\n${result.stdout}\nstderr\n${result.stderr}`),
     });
     expect(requests).toHaveLength(1);
   }
