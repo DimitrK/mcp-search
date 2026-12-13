@@ -34,6 +34,20 @@ interface Candidate {
   items: Item[];
 }
 
+type SearchOffer = Offer & { id?: string };
+type Ranked = { score?: number; id?: string };
+
+// Query position is compared between groups. Inside one query, use the same
+// reference order for admission, reservation, growth and optional headings.
+function compareWithinQuery(a: Ranked, b: Ranked) {
+  const score = (b.score ?? 0.5) - (a.score ?? 0.5);
+  if (score) return score;
+  // Provider fields follow tied references and retain title before snippet.
+  if (a.id === undefined || b.id === undefined)
+    return Number(a.id === undefined) - Number(b.id === undefined);
+  return a.id.length - b.id.length || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
 export async function handleWebSearch(
   args: unknown,
   logger: pino.Logger,
@@ -105,13 +119,13 @@ export async function handleWebSearch(
       source: Source;
       items: Item[];
       item: Item;
-      offers: Offer[];
+      offers: SearchOffer[];
       group: number;
     }[] = [];
     type Reference = NonNullable<Item['inPageMatchingReferences']>['relevantChunks'][number];
     const headings = new Map<Reference, string[]>();
     const optional: { item: Item; displayLink?: string; formattedUrl?: string }[] = [];
-    const groups: Offer[][] = queries.map(() => []);
+    const groups: SearchOffer[][] = queries.map(() => []);
     let omitted = false;
     let nextId = 1;
     // Round-robin source admission leaves room for later queries before ranking.
@@ -141,14 +155,15 @@ export async function handleWebSearch(
         snippet: '',
         ...(score !== undefined && { score }),
       };
-      const offers: Offer[] = [];
-      const offer = (text: string, set: (v: string) => void, chunkScore?: number) =>
+      const offers: SearchOffer[] = [];
+      const offer = (text: string, set: (v: string) => void, chunk?: Reference) =>
         offers.push({
           sourceId,
           text,
           set,
-          score: chunkScore ?? score ?? 0.5,
-          searchField: chunkScore === undefined ? 'provider' : 'chunk',
+          score: (chunk ? chunk.score : score) ?? 0.5,
+          searchField: chunk ? 'chunk' : 'provider',
+          id: chunk?.id,
         });
       const enrich = query.trim() && rank < 3 && input.enableSimilaritySearch !== false;
       if (enrich && confidential) {
@@ -163,9 +178,7 @@ export async function handleWebSearch(
           );
           if ('matches' in page) throw new Error('unexpected_literal');
           item.retrieval = page.retrieval;
-          const chunks = [...page.payload.queries[0].results].sort(
-            (a, b) => (b.score ?? 0.5) - (a.score ?? 0.5)
-          );
+          const chunks = [...page.payload.queries[0].results].sort(compareWithinQuery);
           if (!chunks.length) item.outcome = 'no_relevant_content';
           const refs: NonNullable<Item['inPageMatchingReferences']> = {
             sourceId,
@@ -186,7 +199,7 @@ export async function handleWebSearch(
                 if (refs.relevantChunks.length) item.inPageMatchingReferences = refs;
                 else delete item.inPageMatchingReferences;
               },
-              c.score ?? 0.5
+              chunk
             );
           }
         } catch (cause) {
@@ -225,10 +238,10 @@ export async function handleWebSearch(
     const ranked = queries.map(() => [] as typeof projected);
     for (const candidate of projected) {
       if (!eligible(candidate.source)) continue;
-      candidate.offers.sort((a, b) => b.score - a.score);
+      candidate.offers.sort(compareWithinQuery);
       ranked[candidate.group].push(candidate);
     }
-    for (const list of ranked) list.sort((a, b) => b.offers[0].score - a.offers[0].score);
+    for (const list of ranked) list.sort((a, b) => compareWithinQuery(a.offers[0], b.offers[0]));
     const admit = ({ item, source, items, offers, group }: (typeof projected)[number]) => {
       const fresh = !plan.sources.includes(source);
       if (fresh) plan.sources.push(source);
@@ -260,7 +273,7 @@ export async function handleWebSearch(
     const reserved = reserve(plan, groups);
     for (let rank = 0; ranked.some(list => list[rank]); rank++)
       for (const list of ranked) if (list[rank]) admit(list[rank]);
-    for (const group of groups) group.sort((a, b) => b.score - a.score);
+    for (const group of groups) group.sort(compareWithinQuery);
     const lengths = allocate(plan, groups, reserved);
     // Keep the truncation notice reserved until all optional paths have been tried.
     for (const [chunk, path] of headings) {

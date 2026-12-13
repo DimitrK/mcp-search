@@ -1059,6 +1059,39 @@ describe('search projection and admission', () => {
     });
   });
 
+  test('equal scores within a query use ID length then lexicographic ID in either order', async () => {
+    const later = { ...hit, id: 'b'.repeat(64) };
+    const longer = { ...hit, id: '0'.repeat(65) };
+    for (const pair of [
+      [hit, later],
+      [later, hit],
+      [longer, hit],
+      [hit, longer],
+    ]) {
+      expect(await rankedLinks(7444, () => pair)).toMatchObject({
+        matches: [[hit], [hit], [hit], [hit]],
+        snippets: [10, 10, 10, 10],
+      });
+    }
+  });
+
+  test('tied references on different links use the same ID order for the first reservation', async () => {
+    const later = { ...hit, id: 'b'.repeat(64) };
+    for (const pair of [
+      [later, hit],
+      [hit, later],
+    ]) {
+      fixture(pair.map(c => ({ ...item, link: item.link + c.id })));
+      for (const chunk of pair)
+        mockLoadPage.mockResolvedValueOnce(
+          page({ queries: [{ results: [chunk] }], lastCrawled: '2026' })
+        );
+      const result = await handleWebSearch({ query: 'test', minimal: true }, log);
+      const items = JSON.parse(result.content[0].text).payload.queries[0].result.items;
+      expect(items[0].inPageMatchingReferences.relevantChunks).toMatchObject([hit]);
+    }
+  });
+
   test.each([8000, 7444])(
     'a second chunk cannot displace four affordable best matches at %i bytes',
     async limit => {
