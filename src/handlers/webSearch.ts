@@ -27,10 +27,19 @@ import {
   eligible,
   type Plan,
 } from '../mcp/results/envelope';
-import { reserveSearch, selectSearch, type SearchLink } from '../mcp/results/search';
+import {
+  pricedSourceId,
+  reserveSearch,
+  selectSearch,
+  type SearchLink,
+  type SearchOwner,
+} from '../mcp/results/search';
 import type { Item, SearchPayload, Condition } from '../mcp/results/contract';
 
-function safeError(error: ToolError, minimal?: boolean) {
+function safeError(
+  error: ToolError,
+  { minimal }: { minimal?: boolean }
+): NonNullable<Item['error']> {
   const code = toolErrorCodes.includes(error.code) ? error.code : 'internal_error';
   const clean = toToolError(null, { code, status: error.status, retryAfterMs: error.retryAfterMs });
   return minimal ? minimalToolError(clean) : clean;
@@ -66,7 +75,7 @@ export async function handleWebSearch(
             provider: provider.name,
             resultsPerQuery: input.resultsPerQuery,
             count: Math.min(queries.length, budget.remaining('queries')),
-            unfunded: safeError(toToolError(null, { code: 'limit_exceeded' }), input.minimal),
+            unfunded: safeError(toToolError(null, { code: 'limit_exceeded' }), input),
           })
         : undefined;
     const conditionsByQuery = queries.map(() => [] as Condition[]);
@@ -179,6 +188,19 @@ export async function handleWebSearch(
       ...new Set([...accepted.values()].flatMap(state => state.items.map(c => c.url))),
     ].sort();
     const records = new Map(urls.map((url, i) => [url, makeRecord('s' + (i + 1))]));
+    const owners: (SearchOwner | undefined)[] | undefined =
+      pricing &&
+      queries.map((_, i) => {
+        const rank = budgets[i]?.allowance?.rank;
+        if (rank === undefined) return;
+        const state = accepted.get(i);
+        return {
+          ...pricing[rank],
+          conditions: conditionsByQuery[i],
+          warnings: [...(state?.warnings ?? [])],
+          width: ('s' + (pricing[rank].otherDestinations + (state?.items.length ?? 0))).length,
+        };
+      });
     const projected: SearchLink[] = [];
     for (const [group, attempt] of settled.entries()) {
       const conditions = conditionsByQuery[group];
@@ -190,7 +212,7 @@ export async function handleWebSearch(
       const state = accepted.get(group);
       const cause = attempt.status === 'rejected' ? toToolError(attempt.reason) : attempt.value;
       if (!state) {
-        const error = safeError(cause ?? toToolError(undefined), input.minimal);
+        const error = safeError(cause ?? toToolError(undefined), input);
         reportFailure(error);
         payload.queries.push({ query, error });
         continue;
@@ -208,7 +230,9 @@ export async function handleWebSearch(
         checkDeadline();
         const source = records.get(url)!;
         if (!eligible(source)) continue;
-        const sourceId = source.sourceId;
+        // Settlement serializes the item, reference wrapper and every chunk.
+        // Price them at the same width as final selection, before any text is cut.
+        const sourceId = pricedSourceId(source.sourceId, owners?.[group]);
         const score =
           typeof raw.score === 'number' && Number.isFinite(raw.score) ? raw.score : undefined;
         const item: Item = {
@@ -223,8 +247,8 @@ export async function handleWebSearch(
         if (error) {
           reportFailure(error);
           if (denied(error.code) && !confidential)
-            Object.assign(source, record(sourceId, error.code));
-          else item.error = safeError(error, input.minimal);
+            Object.assign(source, record(source.sourceId, error.code));
+          else item.error = safeError(error, input);
         } else if (page && !('matches' in page)) {
           const { outcome, method, note, results } = page.payload.queries[0];
           item.retrieval = outcome
@@ -344,6 +368,14 @@ export async function handleWebSearch(
         if (q.result.truncated || q.result.items.some(item => item.truncated)) omitted = true;
         q.result.items = [];
       }
+    // Only the canonical IDs from the sorted URL set go on the wire.
+    for (const { source, item } of candidates) {
+      item.sourceId = source.sourceId;
+      const refs = item.inPageMatchingReferences;
+      if (!refs) continue;
+      refs.sourceId = source.sourceId;
+      for (const chunk of refs.relevantChunks) chunk.sourceId = source.sourceId;
+    }
     const allFailed = payload.queries.every(q => q.error);
     const plan: Plan & { payload: SearchPayload } = {
       payload,
@@ -354,23 +386,24 @@ export async function handleWebSearch(
     };
     // A later denial also removes earlier occurrences of the same source.
     const withheld = [...records.values()].filter(source => !eligible(source));
+    // Standalone pages expose coverage but no per-query outcome, and are
+    // ranked together outside settlement. Only attempted links determine
+    // that format. Missing pages and crawl errors retain their grants.
+    const standalonePages =
+      accepted.size === queries.length &&
+      [...accepted.values()].every(
+        ({ items, links }) =>
+          links.length > 0 &&
+          links.every(index => {
+            const page = items[index].page;
+            return page && !('matches' in page) && !page.payload.queries[0].outcome;
+          })
+      );
     const selected = selectSearch(plan, candidates, {
       omitted,
       minimal: input.minimal,
       withheld,
-      owners:
-        pricing &&
-        queries.map((_, i) => {
-          const rank = budgets[i]?.allowance?.rank;
-          if (rank === undefined) return;
-          const state = accepted.get(i);
-          return {
-            ...pricing[rank],
-            conditions: conditionsByQuery[i],
-            warnings: [...(state?.warnings ?? [])],
-            destinations: state?.items.length ?? 0,
-          };
-        }),
+      owners: standalonePages ? undefined : owners,
     });
     return publish(selected);
   });

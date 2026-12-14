@@ -214,9 +214,11 @@ export function fits(plan: Plan) {
   return assemble(plan, false).ok;
 }
 
+export type Take = (sourceId: string, bytes: number, wire: number, equivalent?: string) => boolean;
+
 // The remaining wire allowance includes both JSON copies, with escaping.
 // A source keeps its own rounding remainder across all of its aliases.
-export function capacity(plan: Plan, reservedWire = 0) {
+export function capacity(plan: Plan, reservedWire = 0): Take {
   const { textBytes, cost, bySource } = assemble(plan, false);
   const limits = effectiveLimits();
   return allowance(
@@ -233,7 +235,7 @@ export function ownerCapacities(
   frame: Plan,
   ranks: (number | undefined)[],
   overhead: number[] = []
-): ReturnType<typeof capacity>[] {
+): Take[] {
   const limits = effectiveLimits();
   const count = ranks.filter(rank => rank !== undefined).length;
   const wire =

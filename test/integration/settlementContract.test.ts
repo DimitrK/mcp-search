@@ -1,4 +1,5 @@
 import '../fixtures/publicDeployment';
+import type { SearchPayload } from '../../src/mcp/results/contract';
 import * as pages from '../../src/mcp/results/pages';
 import * as selection from '../../src/mcp/results/search';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
@@ -740,6 +741,23 @@ test.each(['needle', 'sibling'])(
   }
 );
 
+// The large provider snippet leaves room for a hybrid hit, but the
+// lexical fallback's warning pushes that entry over its settlement share.
+function checkEmbeddingEntry(
+  entry: SearchPayload['queries'][number],
+  { isDegraded }: { isDegraded: boolean }
+) {
+  if (isDegraded) {
+    expect(entry.result).toMatchObject({ truncated: true, items: [] });
+  } else {
+    expect(entry.result?.items[0]).toMatchObject({
+      retrieval: { method: 'hybrid', outcome: 'hybrid_match' },
+      inPageMatchingReferences: { relevantChunks: [{ score: 1 }] },
+    });
+    expect(entry.result?.items[0].warnings).toBeUndefined();
+  }
+}
+
 describe.each([pair, [...pair].reverse()])('C1 public pricing, %s then %s', (first, second) => {
   const order = [first, second];
   test.each([
@@ -801,6 +819,7 @@ describe.each([pair, [...pair].reverse()])('C1 public pricing, %s then %s', (fir
       expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(4 * resultTokens);
       const entries = body.payload.queries;
       const other = entries[order.indexOf(affected)];
+      if (isEmbedding) checkEmbeddingEntry(other, { isDegraded });
       if (isDegraded && isEmbedding) expect(body.payload.warnings).toContain('embedding_unavailable');
       if (isDegraded && mode === '503') expect(other.error.code).toBe('http_error');
       if (isDegraded && mode === 'timeout') expect(other.error.code).toBe('timeout');
@@ -1463,7 +1482,7 @@ describe.each(pair)('enriched search when %s fails', failed => {
           ? 'needle sibling '.repeat(400)
           : '"'.repeat(6000);
 
-    async function published(order: string[], degraded: boolean) {
+    async function published(order: string[], { isDegraded: degraded }: { isDegraded: boolean }) {
       class Provider extends FixtureProvider {
         protected async searchSingle(q: string) {
           const entry = await super.searchSingle(q);
@@ -1513,6 +1532,7 @@ describe.each(pair)('enriched search when %s fails', failed => {
       const body = JSON.parse(reply.content[0].text);
       expect(body).toEqual(reply.structuredContent);
       const other = body.payload.queries[order.indexOf(failed)];
+      if (embedding) checkEmbeddingEntry(other, { isDegraded: degraded });
       if (degraded) {
         if (mode === '503') expect(other.error.code).toBe('http_error');
         if (mode === 'provider deadline') expect(other.error.code).toBe('timeout');
@@ -1525,6 +1545,7 @@ describe.each(pair)('enriched search when %s fails', failed => {
         if (embedding) expect(body.payload.warnings).toContain('embedding_unavailable');
       }
       const item = body.payload.queries[order.indexOf(target)].result.items[0];
+      if (manyUrls) expect(item.sourceId).toBe(degraded ? 's1' : 's10');
       const chunks = item?.inPageMatchingReferences?.relevantChunks ?? [];
       const bytes: Buffer[] = chunks.map((chunk: { text: string }) =>
         Buffer.from(chunk.text, 'utf8')
@@ -1535,8 +1556,8 @@ describe.each(pair)('enriched search when %s fails', failed => {
 
     const samples = [];
     for (const order of [pair, [...pair].reverse()]) {
-      const healthy = await published(order, false);
-      const degraded = await published(order, true);
+      const healthy = await published(order, { isDegraded: false });
+      const degraded = await published(order, { isDegraded: true });
       samples.push({ healthy, degraded });
     }
     for (const { healthy, degraded } of samples) {
@@ -1546,7 +1567,210 @@ describe.each(pair)('enriched search when %s fails', failed => {
         expect(healthy.bytes[0]).toHaveLength(46);
         expect(degraded.bytes[0]).toHaveLength(46);
       }
+      if (resultTokens === 768 && target === 'sibling') {
+        // The extra compact source consumes 12 wire bytes, or six ASCII characters.
+        expect(healthy.bytes[0]).toHaveLength(40);
+        expect(degraded.bytes[0]).toHaveLength(40);
+      }
       expect(degraded).toEqual(healthy);
     }
   });
+});
+
+describe.each([pair, [...pair].reverse()])('owner grants, %s then %s', (first, second) => {
+  const order = [first, second];
+  describe.each([false, true])('minimal=%s', minimal => {
+    test.each(pair)('%s keeps reference and provider bytes when source IDs widen', async target => {
+      async function sample(host: string) {
+        class Provider extends FixtureProvider {
+          protected async searchSingle(q: string) {
+            const entry = await super.searchSingle(q);
+            const item = entry.result.items[0];
+            if (q === target) item.snippet = 's'.repeat(3480);
+            else
+              entry.result.items = Array.from({ length: 9 }, (_, i) => ({
+                ...item,
+                link: `https://${host}.example.org/${i}`,
+              }));
+            return entry;
+          }
+        }
+        jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new Provider([url]));
+        jest.mocked(fetchUrl).mockResolvedValue({
+          statusCode: 200,
+          bodyText: 'needle sibling third '.repeat(210),
+        });
+        const reply = await handleWebSearch({ query: order, resultsPerQuery: 10, minimal }, log);
+        const body = JSON.parse(reply.content[0].text);
+        expect(body).toEqual(reply.structuredContent);
+        expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(8000);
+        const index = order.indexOf(target);
+        const other = body.payload.queries[1 - index].result;
+        expect(other.items).toHaveLength(9);
+        const item = body.payload.queries[index].result.items[0];
+        expect(item.retrieval.outcome).toBe('hybrid_match');
+        expect(item.sourceId).toBe(host === 'a' ? 's10' : 's1');
+        const refs = item.inPageMatchingReferences;
+        expect(refs.sourceId).toBe(item.sourceId);
+        expect(refs.relevantChunks[0].sourceId).toBe(item.sourceId);
+        const text = refs.relevantChunks[0].text;
+        expect(text.length).toBeGreaterThan(0);
+        return { text, title: item.title, snippet: item.snippet };
+      }
+      const oneDigit = await sample('z');
+      const twoDigits = await sample('a');
+      expect(oneDigit.text).toHaveLength(target === 'needle' ? 28 : 24);
+      expect(twoDigits).toEqual(oneDigit);
+    });
+
+    test.each(pair)('%s keeps fallback fields through a sibling 503', async target => {
+      async function sample({ isFailed }: { isFailed: boolean }) {
+        class Provider extends FixtureProvider {
+          protected async searchSingle(q: string) {
+            const entry = await super.searchSingle(q);
+            const item = entry.result.items[0];
+            if (q === target) {
+              item.title = 'résumé';
+              item.snippet = 's'.repeat(1600);
+              item.displayLink = 'www.example.org';
+              item.formattedUrl = 'example.org/article';
+            } else {
+              if (isFailed) throw new HttpStatusError(503);
+              item.link = 'https://example.org/articlf';
+            }
+            return entry;
+          }
+        }
+        jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new Provider([url]));
+        jest.mocked(fetchUrl).mockImplementation(async link => {
+          if (link === url) await wait(5000);
+          return { statusCode: 200, bodyText: 'needle sibling third '.repeat(210) };
+        });
+        const run = await timed(() =>
+          withCall(() => handleWebSearch({ query: order, minimal }, log), undefined, {
+            resultTokens: 2000,
+            callMs: 3000,
+            concurrency: 1,
+          })
+        );
+        jest.useRealTimers();
+        if (!('content' in run)) throw new Error(run.error);
+        const { returnedAt: _time, ...reply } = run;
+        const body = JSON.parse(reply.content[0].text);
+        expect(body).toEqual(reply.structuredContent);
+        expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(8000);
+        const index = order.indexOf(target);
+        const other = body.payload.queries[1 - index];
+        if (isFailed) expect(other.error.code).toBe('http_error');
+        else expect(other.result.items[0].retrieval.outcome).toBe('hybrid_match');
+        const item = body.payload.queries[index].result.items[0];
+        expect(item.error.code).toBe('timeout');
+        expect(item.snippet.length).toBeGreaterThan(0);
+        const { title, snippet, displayLink, formattedUrl } = item;
+        return { title, snippet, displayLink, formattedUrl };
+      }
+      const healthy = await sample({ isFailed: false });
+      const failed = await sample({ isFailed: true });
+      expect(Buffer.byteLength(failed.snippet)).toBe(Buffer.byteLength(healthy.snippet));
+      expect(failed).toEqual(healthy);
+    });
+  });
+  test.each([1100, 4500])('keeps section paths on the same portions of %i bytes', async size => {
+    process.env.ALLOW_RETENTION = 'true';
+    clearEnvironmentCache();
+    const text = 'x'.repeat(size);
+    await replaceChunksForUrl(
+      url,
+      [
+        {
+          id: 'one',
+          text,
+          tokens: 10,
+          section_path: 'Chapter|Overview',
+          embedding: [1, 0],
+        },
+      ],
+      {
+        embeddingConfig: { modelName: process.env.EMBEDDING_MODEL_NAME!, dimension: 2 },
+        document: { content_hash: 'contract', etag: 'v1' },
+      }
+    );
+    async function walk({ isDegraded }: { isDegraded: boolean }) {
+      embeddings(q => (isDegraded && q === 'sibling' ? [0, 0] : [1, 0]));
+      const start = jest.mocked(fetchUrl).mock.calls.length;
+      const portions: { text: string; sectionPath?: string[] }[] = [];
+      let input: { url: string; query: string[] } | { cursor: string } = { url, query: order };
+      for (let page = 0; page < 20; page++) {
+        const reply = await handleReadFromPage(input, log);
+        const body = JSON.parse(reply.content[0].text);
+        expect(body).toEqual(reply.structuredContent);
+        expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(8000);
+        const queries = body.payload.queries;
+        if (!page) {
+          const other = queries[order.indexOf('sibling')];
+          expect(other.outcome).toBe(isDegraded ? 'no_match' : 'semantic_match');
+          if (isDegraded) expect(other.warnings).toContain('embedding_unavailable');
+        }
+        for (const chunk of queries[order.indexOf('needle')].results) {
+          portions.push({ text: chunk.text, sectionPath: chunk.sectionPath });
+        }
+        if (!body.delivery.cursor) break;
+        input = { cursor: body.delivery.cursor };
+      }
+      expect(jest.mocked(fetchUrl).mock.calls.length - start).toBe(1);
+      expect(portions.map(c => c.text).join('')).toEqual(text);
+      if (size === 4500) expect(portions.length).toBeGreaterThan(1);
+      return portions;
+    }
+    const healthy = await walk({ isDegraded: false });
+    const degraded = await walk({ isDegraded: true });
+    expect(degraded.map(c => c.text)).toEqual(healthy.map(c => c.text));
+    expect(degraded.map(c => c.sectionPath)).toEqual(healthy.map(c => c.sectionPath));
+    expect(healthy.map(c => Buffer.byteLength(c.text))).toEqual(
+      size === 4500 ? [1372, 1393, 1393, 342] : [1100]
+    );
+    expect(healthy.at(-1)?.sectionPath).toEqual(['Chapter', 'Overview']);
+  });
+});
+
+test('enriched search prices both nonempty display labels against the owner grant', async () => {
+  const labels = { displayLink: 'www.example.org', formattedUrl: 'example.org/article' };
+  const fields = { title: 'résumé', snippet: 's'.repeat(75) };
+  jest.mocked(fetchUrl).mockResolvedValue({ statusCode: 200, bodyText: 'needle sibling' });
+  for (const sibling of ['healthy', '503']) {
+    class Provider extends FixtureProvider {
+      protected async searchSingle(q: string) {
+        const entry = await super.searchSingle(q);
+        if (q === 'needle') Object.assign(entry.result.items[0], fields, labels);
+        else if (sibling === '503') throw new HttpStatusError(503);
+        return entry;
+      }
+    }
+    for (const order of [pair, [...pair].reverse()]) {
+      // The labels and their JSON framing cost 146 bytes across both copies.
+      for (const resultTokens of [873, 874]) {
+        jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new Provider([url]));
+        const reply = await withCall(() => handleWebSearch({ query: order }, log), undefined, {
+          resultTokens,
+        });
+        const body = JSON.parse(reply.content[0].text);
+        expect(body).toEqual(reply.structuredContent);
+        expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(4 * resultTokens);
+        const entries = body.payload.queries;
+        const other = entries[order.indexOf('sibling')];
+        if (sibling === '503') expect(other.error.code).toBe('http_error');
+        else expect(other.result.items[0].retrieval.outcome).toBe('hybrid_match');
+        const item = entries[order.indexOf('needle')].result.items[0];
+        expect(item).toMatchObject({
+          ...fields,
+          inPageMatchingReferences: { relevantChunks: [{ text: 'needle sibling' }] },
+        });
+        if (resultTokens === 874) expect(item).toMatchObject(labels);
+        else {
+          expect(item.displayLink).toBeUndefined();
+          expect(item.formattedUrl).toBeUndefined();
+        }
+      }
+    }
+  }
 });

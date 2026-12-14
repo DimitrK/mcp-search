@@ -1,3 +1,4 @@
+import { textBytes } from '../../core/content/textBytes';
 import { allPathsMissed } from '../../core/similarity/retrieval';
 import { effectiveLimits } from '../../core/security/budget';
 import { issue, type PageState, type Position } from '../../core/security/continuations';
@@ -6,7 +7,7 @@ import { allocate, partition, type Offer } from './allocation';
 import { boundedPath, boundedText } from './fields';
 import { cursorBytes, literalRetrieval, type FindPayload } from './contract';
 import { pageRecord, type Plan } from './envelope';
-import { bothCopies, fits, ownerCapacities, publish, tryPublish } from './publish';
+import { bothCopies, fits, ownerCapacities, publish, tryPublish, type Take } from './publish';
 
 export function findPage(payload: FindPayload) {
   const titleField = payload.title && boundedText(payload.title, 'title');
@@ -123,7 +124,7 @@ function terminal(plan: ReadPlan) {
 
 // Keep the query strings and cursor in the common frame. Each owner pays
 // for its own outcome, chunk framing and any degradation notices it needs.
-function readCapacities(plan: ReadPlan, ranks: (number | undefined)[]) {
+function readCapacities(plan: ReadPlan, ranks: (number | undefined)[]): Take[] {
   const { payload, retrieval } = plan;
   const queries = payload.queries.map((q, i) =>
     ranks[i] === undefined ? q : { query: q.query, results: [] }
@@ -149,22 +150,36 @@ function readCapacities(plan: ReadPlan, ranks: (number | undefined)[]) {
   return ownerCapacities(frame, ranks, charges);
 }
 
-function priceRead(plan: ReadPlan, ranks: (number | undefined)[], groups: Offer[][]) {
+interface ReadOffer extends Offer {
+  sectionPath?: string[];
+}
+
+function priceRead(plan: ReadPlan, ranks: (number | undefined)[], groups: ReadOffer[][]) {
   const owners = readCapacities(plan, ranks);
   const lengths = new Map<Offer, number>();
+  let omittedPath = false;
   for (const [i, group] of groups.entries()) {
     const take = owners[i];
     const delivered = partition(
       [group],
       new Map(group.map((offer, j) => [offer, j])),
-      (offer, bytes, wire, first) =>
+      (offer, bytes, wire, { first }) =>
         take(offer.sourceId, bytes, wire + (first ? offer.framing ?? 0 : 0)),
       (offer, value) => offer.set(value),
-      true
+      { paged: true }
     );
     for (const [offer, length] of delivered) lengths.set(offer, length);
+    // Paging commits a prefix in cursor order. Spend only this owner's
+    // remaining grant on headings, after all of its text has been priced.
+    for (const [j, chunk] of plan.payload.queries[i].results.entries()) {
+      const path = group[j].sectionPath;
+      if (!path) continue;
+      const wire = bothCopies(',"sectionPath":' + JSON.stringify(path));
+      if (take(chunk.sourceId, textBytes(path), wire)) chunk.sectionPath = path;
+      else omittedPath = true;
+    }
   }
-  return lengths;
+  return { lengths, omittedPath };
 }
 
 export function readPage(
@@ -185,6 +200,8 @@ export function readPage(
     const { continuation, ...snapshot } = state;
     state = { ...snapshot, payload: { ...snapshot.payload, queries: continuation } };
   }
+  const { title } = plan.payload;
+  const wasTruncated = plan.truncated;
   plan.truncated = true;
   plan.payload.title = null;
   const retain = flows().retain;
@@ -192,7 +209,8 @@ export function readPage(
     const chunks = q.results;
     q.results = [];
     return chunks.map(
-      ({ sectionPath: _path, ...c }, index): Offer => ({
+      ({ sectionPath, ...c }, index): ReadOffer => ({
+        sectionPath,
         framing: bothCopies(JSON.stringify({ ...c, text: '' })) + (index ? 2 : 0),
         sourceId: c.sourceId,
         text: boundedText(c.text, 'reference'),
@@ -204,7 +222,9 @@ export function readPage(
     );
   });
   const priced = retain ? { ...plan, cursor: cursorReserve } : plan;
-  const lengths = ranks ? priceRead(priced, ranks, groups) : allocate(priced, groups);
+  const { lengths, omittedPath } = ranks
+    ? priceRead(priced, ranks, groups)
+    : { lengths: allocate(priced, groups), omittedPath: false };
   let more = false;
   for (const [i, group] of groups.entries()) {
     const pos = positions[i];
@@ -223,10 +243,15 @@ export function readPage(
       pos.offset = 0;
     }
   }
-  // Never take a full-response shortcut until every owner's text fits.
+  // Only restore page metadata. Rebuilding from the snapshot would also
+  // restore headings that did not fit their owner's grant.
   if (ranks && !more) {
-    const full = remaining(state, position);
-    if (terminal(full)) return publish(full);
+    const full = {
+      ...plan,
+      payload: { ...plan.payload, title },
+      truncated: wasTruncated || omittedPath,
+    };
+    if (fits(full)) return publish(full);
   }
   if (retain && more && lengths.size) {
     const next = remaining(state, positions);

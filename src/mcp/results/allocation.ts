@@ -27,9 +27,9 @@ function price(text: string) {
 export function partition<T extends Field>(
   groups: T[][],
   priority: ReadonlyMap<T, number>,
-  charge: (field: T, bytes: number, wire: number, first: boolean) => boolean,
+  charge: (field: T, bytes: number, wire: number, options: { first: boolean }) => boolean,
   commit: (field: T, value: string) => void,
-  paged = false
+  { paged = false }: { paged?: boolean } = {}
 ) {
   const lengths = new Map<T, number>();
   const queries = groups.map(group => ({
@@ -63,7 +63,7 @@ export function partition<T extends Field>(
     // debited in one operation. An unsuccessful debit changes nothing.
     if (!start && (active === 1 || next.level === preference)) {
       const cost = query.costs[query.index];
-      if (charge(field, cost.bytes, cost.wire, true)) {
+      if (charge(field, cost.bytes, cost.wire, { first: true })) {
         query.bytes += cost.bytes;
         lengths.set(field, field.text.length);
         commit(field, field.text);
@@ -72,7 +72,7 @@ export function partition<T extends Field>(
       }
     }
     const wire = price(scalar).wire;
-    if (!charge(field, bytes, wire, !start)) {
+    if (!charge(field, bytes, wire, { first: !start })) {
       if (start) commit(field, field.text.slice(0, start));
       query.index = paged ? query.group.length : query.index + 1;
       continue;
@@ -101,9 +101,9 @@ export function allocate(plan: Plan, groups: Offer[][]) {
   return partition(
     eligibleGroups,
     new Map(ranked.map(({ offer }, i) => [offer, i])),
-    (offer, bytes, wire, first) =>
+    (offer, bytes, wire, { first }) =>
       take(offer.sourceId, bytes, wire + (first ? offer.framing ?? 0 : 0)),
     (offer, value) => offer.set(value),
-    true
+    { paged: true }
   );
 }
