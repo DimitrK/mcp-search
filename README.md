@@ -778,6 +778,23 @@ Cursors require public classifications and explicit retention permission. If the
 
 The logical envelope including the notice has a 4 KiB ceiling. `delivery.envelopeTokens` estimates its cost at one token per four UTF-8 bytes, rounded up. Both copies, JSON escaping, capability metadata and image descriptions count toward the earlier of 24 KiB and 2,000 estimated tokens. JPEG data counts toward the 9 MB serialized ceiling. `MAX_EVIDENCE_TOKENS` defaults to 2,400 and accepts 1 through 2,400. Remaining response space can reduce it further. Each source shares 800 estimated tokens across queries, including duplicates. Allocation prefers up to 100 tokens per successful query before ranking the remainder. Provider links, display labels, titles and snippets all consume evidence space.
 
+#### Inbound observations
+
+The server inspects the extracted fields selected for delivery. It decodes a separate copy and leaves the payload, eligibility decisions and delivery outcomes unchanged. I3 reports compact findings in `security.sources[].findings`. Treat each as a heuristic observation. A quoted example can resemble an active instruction, and an empty findings list cannot establish safety.
+
+Each I3 finding has `code`, `representation`, `unit`, `start` and `end`. The interval is zero-based, end-exclusive UTF-16 in the original encoded source fields. Representations are `raw`, `escaped`, `percent`, `entity` and `base64`. A Base64 finding covers the encoded blob. To reconstruct a source’s coordinates, collect its nonempty text fields, then its nonempty metadata fields, joining adjacent fields with one LF. Preserve duplicate occurrences and array order. Each field is inspected separately.
+
+| Payload | Text order | Metadata order |
+| --- | --- | --- |
+| Read | Chunk text by query and result | Title, URL, then each chunk’s heading path |
+| Literal | Matched text then context for each match | Title, URL, then each match’s heading path |
+| Search | Each snippet followed by its reference texts | Each title, link, display link, formatted URL, then reference heading paths |
+| Screenshot | None | URL, requested URL |
+
+Coverage describes the fields in this response. `complete` means all fields of that modality were inspected, `partial` means some succeeded, `failed` means none of the attempts succeeded, and `not_scanned` makes no inspection claim. Pixels remain unscanned. The caller’s query is outside the inbound scan. Coordinates yield to mandatory evidence and are counted in `findingsOmitted`. If even expanded source records cannot fit, the original I1b frame takes precedence and the server retains the observation locally.
+
+The current observation rule records a would-withhold decision for each source with a finding and a negative decision for every other source. The server keeps the latest decisions for up to 1,024 distinct inputs in memory under the current policy version. Restart clears the comparison window. Only aggregate counts, rates and timing measurements enter logs. See the [I3 fixture report](test/integration/security-i3.md) for reproduction and limits.
+
 #### Evidence field limits
 
 The [field caps](src/mcp/results/fields.ts) use the §9 source ceiling of 800 tokens × 4 UTF-8 bytes per token. Titles and short labels get a quarter of that maximum. Snippets and provider URLs get half. A reference or an entire section path can use up to the source maximum. These limits apply independently before the aggregate budgets.

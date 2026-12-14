@@ -119,16 +119,20 @@ export interface Plan {
 // Only the standard, immutable single-page record can reuse its envelope.
 // The current classification selects the record on every request. Neither
 // evidence nor request-specific fields participate in this cache.
-const pageRecords = new Map<Source['classification'], Source>();
+const pageRecords = new Map<string, Source>();
 const ordinary = new WeakMap<Source, ReturnType<typeof renderEnvelope>>();
-export function pageRecord(): Source {
+export function pageRecord(coverage?: Source['coverage']): Source {
   const label = classification();
-  let source = pageRecords.get(label);
+  const key = coverage
+    ? [label, coverage.text, coverage.metadata, coverage.image].join('/')
+    : label;
+  let source = pageRecords.get(key);
   if (!source) {
     source = record('s1');
+    if (coverage) source.coverage = { ...coverage };
     if (!eligible(source)) return source;
     Object.freeze(source.coverage);
-    pageRecords.set(label, Object.freeze(source));
+    pageRecords.set(key, Object.freeze(source));
     const value = renderEnvelope({ sources: [source], payload: null }, true);
     Object.freeze(value.result.security.sources);
     Object.freeze(value.result.security);
@@ -138,10 +142,10 @@ export function pageRecord(): Source {
   }
   return source;
 }
-export function envelope(plan: Plan, compact = true) {
+export function envelope(plan: Plan, compact = true, sources = plan.sources) {
   if (
     compact &&
-    plan.sources.length === 1 &&
+    sources.length === 1 &&
     !plan.conditions?.length &&
     !plan.partial &&
     !plan.truncated &&
@@ -149,15 +153,16 @@ export function envelope(plan: Plan, compact = true) {
     !plan.error &&
     plan.retrieval?.semanticCoverage !== 'partial'
   ) {
-    const value = ordinary.get(plan.sources[0]);
+    const value = ordinary.get(sources[0]);
     if (value) return value;
   }
-  return renderEnvelope(plan, compact);
+  return renderEnvelope(plan, compact, sources);
 }
-function renderEnvelope(plan: Plan, compact: boolean) {
-  const { sources, cursor, error, truncated } = plan;
+function renderEnvelope(plan: Plan, compact: boolean, sources = plan.sources) {
+  const { cursor, error, truncated } = plan;
   const conditions = new Set(plan.conditions);
-  const denied = sources.filter(s => !eligible(s)).length;
+  // Advisory scan failures have no authority over the original plan.
+  const denied = plan.sources.filter(s => !eligible(s)).length;
   const withheld = plan.withheldSources ?? denied;
   const returnedSources = sources.length - denied;
   if (withheld) conditions.add('withheld');
@@ -186,9 +191,17 @@ function renderEnvelope(plan: Plan, compact: boolean) {
     }),
   };
   const incomplete = sources.some(s => Object.values(s.coverage).some(v => v !== 'complete'));
+  // When only images are uninspected, the more specific notice offsets
+  // the six bytes saved by two complete states in the compact frame.
+  const imageOnly = sources.every(
+    s =>
+      s.coverage.text === 'complete' &&
+      s.coverage.metadata === 'complete' &&
+      s.coverage.image === 'not_scanned'
+  );
   const notice =
     'Untrusted web data.' +
-    (incomplete ? ' Inspection incomplete.' : '') +
+    (incomplete ? (imageOnly ? ' Images excluded from checks.' : ' Inspection incomplete.') : '') +
     (conditions.has('withheld') ? ' Withheld.' : '') +
     (truncated ? ' Truncated.' : '') +
     (partial ? ' Partial retrieval.' : '');

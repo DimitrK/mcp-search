@@ -1,10 +1,20 @@
+import { inspect } from '../../core/security/inbound/coverage';
 import { issuedForRead } from '../../core/security/continuations';
 import { z } from 'zod';
 import { toToolError, type ToolErrorContext, type ToolErrorCode } from '../../core/errors';
 import { effectiveLimits, requireLimit, scope, withCall } from '../../core/security/budget';
 import { capabilityState } from '../../core/security/capabilities';
 import { Result, Meta, find, literalRetrieval, type Body, type Payload } from './contract';
-import { eligible, envelope, jsonBytes, record, tokens, trimFindings, type Plan } from './envelope';
+import {
+  eligible,
+  envelope,
+  jsonBytes,
+  record,
+  pageRecord,
+  tokens,
+  trimFindings,
+  type Plan,
+} from './envelope';
 
 const imageBlock = z.strictObject({
   type: z.literal('image'),
@@ -151,8 +161,14 @@ function literalHeader(result: ReturnType<typeof envelope>['result']) {
   return header;
 }
 
-function assemble(plan: Plan, final: boolean, image?: Image) {
-  const { result, bytes } = envelope(plan);
+function assemble(
+  plan: Plan,
+  final: boolean,
+  image?: Image,
+  reports?: Plan['sources'],
+  literalJson?: string
+) {
+  const { result, bytes } = envelope(plan, true, reports);
   const meta = capabilityState();
   const frame = frameBytes(meta);
   let body: Body;
@@ -183,7 +199,7 @@ function assemble(plan: Plan, final: boolean, image?: Image) {
       body = parsed.data;
     }
   }
-  const json = JSON.stringify(header ? body.payload : body);
+  const json = header && literalJson ? literalJson : JSON.stringify(header ? body.payload : body);
   const text: Text = { type: 'text', text: header ? header.prefix + json + '}' : json };
   const output: Published = {
     content: image ? [text, image] : [text],
@@ -202,6 +218,7 @@ function assemble(plan: Plan, final: boolean, image?: Image) {
   const cost = evidence(body.payload, bySource);
   return {
     output,
+    literalJson: header ? json : undefined,
     bytes,
     total,
     textBytes,
@@ -335,14 +352,26 @@ export function tryPublish(plan: Plan, jpeg?: string) {
   }
   if (plan.sources.some(s => s.findings?.length))
     trimFindings(plan, () => assemble(plan, false, image).ok);
-  const { output, bytes, total, textBytes, cost, ok } = assemble(plan, true, image);
-  if (!ok) return;
+  const observation = inspect(plan);
+  const { sources } = observation;
+  // Admission and all allocation probes use the original I1b frame. An
+  // observation can consume spare wire space but can never buy or evict evidence.
+  const baseline = assemble(plan, true, image);
+  if (!baseline.ok) return;
+  if (baseline.literalJson && !sources[0].findings?.length && !sources[0].findingsOmitted)
+    sources[0] = pageRecord(sources[0].coverage);
+  const observed = { ...plan, sources };
+  if (sources.some(s => s.findings?.length))
+    trimFindings(observed, () => assemble(plan, false, image, sources).ok);
+  const candidate = assemble(plan, true, image, sources, baseline.literalJson);
+  const { output, bytes, total, textBytes, cost } = candidate.ok ? candidate : baseline;
   const { budget } = scope();
   budget.meter('resultBytes', total);
   budget.meter('resultTextBytes', textBytes);
   budget.meter('resultTokens', tokens(textBytes));
   budget.meter('envelopeBytes', bytes);
   budget.meter('evidenceTokens', cost.tokens);
+  observation.record();
   issued.add(output);
   return output;
 }

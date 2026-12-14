@@ -19,6 +19,41 @@ const codes = new Set<string>([
   'event',
 ]);
 
+// Only this emitter can pass metrics through the hook. Rebuild the event
+// from finite primitives so neither keys nor serializers come from evidence.
+const metrics = new WeakSet<object>();
+const inboundFields = [
+  'sources',
+  'positiveCount',
+  'negativeCount',
+  'detectionRate',
+  'falsePositiveRate',
+  'falseNegativeRate',
+  'englishDetectionRate',
+  'greekDetectionRate',
+  'wouldWithholdRate',
+  'wouldWithholdCount',
+  'scannerMicros',
+  'p50Micros',
+  'p95Micros',
+  'addedTokens',
+  'taskCompletionImpact',
+  'completedBefore',
+  'completedAfter',
+] as const;
+export function logInbound(
+  values: Partial<Record<(typeof inboundFields)[number], number>>,
+  log = getLogger()
+) {
+  const event: Record<string, string | number> = { reason: 'inbound' };
+  for (const field of inboundFields) {
+    const value = values[field];
+    if (typeof value === 'number' && Number.isFinite(value)) event[field] = value;
+  }
+  metrics.add(event);
+  log.info(event);
+}
+
 // Child bindings bypass Pino's log formatter. Keep both paths closed, including
 // positional messages, interpolation arguments, nested errors and serializers.
 export function createLogger(destination?: pino.DestinationStream): pino.Logger {
@@ -43,6 +78,10 @@ export function createLogger(destination?: pino.DestinationStream): pino.Logger 
               counts[code] = count;
           }
           method.call(this, { reason: 'outbound_inspection', counts });
+          return;
+        }
+        if (typeof first === 'object' && first !== null && metrics.has(first)) {
+          method.call(this, first);
           return;
         }
         const reason =
