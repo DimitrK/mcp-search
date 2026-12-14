@@ -780,20 +780,20 @@ The logical envelope including the notice has a 4 KiB ceiling. `delivery.envelop
 
 #### Inbound observations
 
-The server inspects the extracted fields selected for delivery. It decodes a separate copy and leaves the payload, eligibility decisions and delivery outcomes unchanged. I3 reports compact findings in `security.sources[].findings`. Treat each as a heuristic observation. A quoted example can resemble an active instruction, and an empty findings list cannot establish safety.
+The server inspects an analysis copy of each source before choosing evidence for delivery. The scanner never changes the source decision. Coverage and omission counts consume response space, so fewer sources or a shorter passage may fit. The original characters of each delivered passage are preserved.
 
-Each I3 finding has `code`, `representation`, `unit`, `start` and `end`. The interval is zero-based, end-exclusive UTF-16 in the original encoded source fields. Representations are `raw`, `escaped`, `percent`, `entity` and `base64`. A Base64 finding covers the encoded blob. To reconstruct a source’s coordinates, collect its nonempty text fields, then its nonempty metadata fields, joining adjacent fields with one LF. Preserve duplicate occurrences and array order. Each field is inspected separately.
+Coverage describes inspection of the extracted source, independently of delivery. `complete` means the whole modality was inspected. `partial` means only a prefix or some fields were inspected. `failed` means inspection was attempted without success. `not_scanned` means no inspection ran for that modality. A truncated page can have complete inspection coverage. The scanner leaves pixels and caller queries unexamined.
 
-| Payload | Text order | Metadata order |
+| Source | Text input | Metadata input |
 | --- | --- | --- |
-| Read | Chunk text by query and result | Title, URL, then each chunk’s heading path |
-| Literal | Matched text then context for each match | Title, URL, then each match’s heading path |
-| Search | Each snippet followed by its reference texts | Each title, link, display link, formatted URL, then reference heading paths |
-| Screenshot | None | URL, requested URL |
+| Read or literal search | Full extracted text, including text outside selected hits and windows | Title, URL and headings |
+| Revalidated index | All retained chunks before ranking | Title, URL and chunk heading paths |
+| Search | Provider snippets and available page extractions, or reference chunks when only those are available | Titles, links, display links, formatted URLs and available page metadata or reference headings |
+| Screenshot | None | Final and requested URLs |
 
-Coverage describes the fields in this response. `complete` means all fields of that modality were inspected, `partial` means some succeeded, `failed` means none of the attempts succeeded, and `not_scanned` makes no inspection claim. Pixels remain unscanned. The caller’s query is outside the inbound scan. Coordinates yield to mandatory evidence and are counted in `findingsOmitted`. If even expanded source records cannot fit, the original I1b frame takes precedence and the server retains the observation locally.
+Findings in `security.sources[].findings` use `instruction_like_text` or `unicode_direction_control`. The zero-based `offset` and `length` count UTF-16 units in the original `extracted_text` or `metadata` representation. Each representation joins its nonempty fields in source order with one LF. Offsets can lie beyond the delivered text. The server counts findings without a matching wire code and coordinates dropped for space in `findingsOmitted`. Empty findings never establish safety.
 
-The current observation rule records a would-withhold decision for each source with a finding and a negative decision for every other source. The server keeps the latest decisions for up to 1,024 distinct inputs in memory under the current policy version. Restart clears the comparison window. Only aggregate counts, rates and timing measurements enter logs. See the [I3 fixture report](test/integration/security-i3.md) for reproduction and limits.
+The optional scanner considers up to 65,536 UTF-16 units per source and modality, subject to a time budget. Any finding, including a pre-existing omission, records a positive would-withhold decision. A complete clean text and metadata scan records a negative. Otherwise the decision is unknown. The latest 1,024 distinct inputs have process-local, policy-bound records with bounded finding details. Restart clears these records. Only aggregate counts, rates and timing measurements enter logs. See the [I3 fixture report](test/integration/security-i3.md).
 
 #### Evidence field limits
 

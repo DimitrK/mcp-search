@@ -1,3 +1,4 @@
+import { extractions, inspect } from '../../core/security/inbound/coverage';
 import { textBytes } from '../../core/content/textBytes';
 import { allPathsMissed } from '../../core/similarity/retrieval';
 import { effectiveLimits } from '../../core/security/budget';
@@ -22,6 +23,7 @@ import {
 } from './publish';
 
 export function findPage(payload: FindPayload) {
+  const inspection = inspect({ sources: [pageRecord()], payload });
   const titleField = payload.title && boundedText(payload.title, 'title');
   let clipped = titleField !== payload.title;
   const windows = payload.matches.map(m => {
@@ -37,6 +39,7 @@ export function findPage(payload: FindPayload) {
   };
   const plan: Plan = {
     sources: [pageRecord()],
+    inspection,
     payload,
     retrieval: literalRetrieval,
     truncated: payload.truncated,
@@ -101,6 +104,7 @@ function remaining(state: PageState, positions?: Position[]): ReadPlan {
   });
   return {
     sources: [pageRecord()],
+    inspection: state.inspection,
     payload: { ...payload, title, queries },
     retrieval,
     truncated,
@@ -545,6 +549,14 @@ export function readPage(
   position?: Position[],
   previous?: string
 ) {
+  if (!state.inspection) {
+    const payload =
+      state.continuation && !extractions.has(state.payload)
+        ? { ...state.payload, queries: state.continuation }
+        : state.payload;
+    const inspection = inspect({ sources: [pageRecord()], payload });
+    state = { ...state, inspection };
+  }
   const positions = state.payload.queries.map((_, i) => ({
     index: 0,
     offset: 0,

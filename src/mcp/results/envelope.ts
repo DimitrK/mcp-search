@@ -1,3 +1,4 @@
+import { reported, type Inspection } from '../../core/security/inbound/coverage';
 import { getEnvironment } from '../../config/environment';
 import { recovery, toToolError, type ToolError, type ToolErrorCode } from '../../core/errors';
 import { effectiveLimits } from '../../core/security/budget';
@@ -105,6 +106,7 @@ export function security(sources: Source[], compact = true): Body['security'] {
   };
 }
 export interface Plan {
+  inspection?: Inspection;
   sources: Source[];
   // Includes denied records that could not themselves fit the envelope.
   withheldSources?: number;
@@ -142,7 +144,11 @@ export function pageRecord(coverage?: Source['coverage']): Source {
   }
   return source;
 }
-export function envelope(plan: Plan, compact = true, sources = plan.sources) {
+export function mandatory(plan: Plan) {
+  const { inspection, sources } = plan;
+  return inspection ? sources.map(s => reported(s, inspection)) : sources;
+}
+export function envelope(plan: Plan, compact = true, sources = mandatory(plan)) {
   if (
     compact &&
     sources.length === 1 &&

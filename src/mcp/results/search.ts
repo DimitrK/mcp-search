@@ -1,3 +1,4 @@
+import { inspectSearch, type Fields } from '../../core/security/inbound/coverage';
 import { rankSearch, compare, type SearchKey } from './searchOrder';
 import { effectiveLimits } from '../../core/security/budget';
 import { boundedText, boundedPath } from './fields';
@@ -5,10 +6,11 @@ import { partition, type Field as Evidence } from './allocation';
 import type { WarningCode } from '../../core/errors';
 import type { SearchProviderName } from '../../core/search/searchProvider';
 import type { Condition, Item, SearchPayload, Source } from './contract';
-import { eligible, envelope, record, type Plan } from './envelope';
+import { eligible, envelope, mandatory, record, security, type Plan } from './envelope';
 import { bothCopies, capacity, fits, ownerCapacities, type Take } from './publish';
 
 export interface SearchLink {
+  extraction?: Fields;
   source: Source;
   group: number;
   item: Item;
@@ -167,6 +169,7 @@ function orderedFields(links: SearchLink[], queries: string[]): Candidate[] {
 }
 
 interface SourcePricing {
+  expanded?: boolean;
   width: number;
 }
 
@@ -220,10 +223,11 @@ interface Frame {
 }
 
 function frame(plan: Plan, owner?: SourcePricing): Frame {
+  const reports = mandatory(plan);
   const sources = owner
-    ? plan.sources.map(source => ({ ...source, sourceId: pricedSourceId(source.sourceId, owner) }))
-    : plan.sources;
-  const { result, bytes } = envelope({ ...plan, sources });
+    ? reports.map(source => ({ ...source, sourceId: pricedSourceId(source.sourceId, owner) }))
+    : reports;
+  const { result, bytes } = envelope(plan, !owner?.expanded, sources);
   return { bytes, wire: bothCopies(JSON.stringify(result)) };
 }
 
@@ -335,8 +339,13 @@ function admit(base: SearchPlan, ranked: Candidate[], owner?: OwnerBudget) {
           slots.some(other => other !== slot && other.link.source === copy.source))
       )
         continue;
-      if (!take(item.sourceId, bytes, wire, copy.item.sourceId)) return false;
-      base.sources = base.sources.map(s => (s === copy.source ? link.source : s));
+      const sources = base.sources.map(s => (s === copy.source ? link.source : s));
+      const next = frame({ ...base, sources }, owner);
+      if (next.bytes > (owner?.envelopeBytes ?? limits.envelopeBytes)) continue;
+      if (!take(item.sourceId, bytes, wire + next.wire - current.wire, copy.item.sourceId))
+        return false;
+      current = next;
+      base.sources = sources;
       slot.link = link;
       return true;
     }
@@ -448,6 +457,11 @@ function admitSettled(
   const groups = base.payload.queries.map(() => [] as Candidate[]);
   for (const candidate of ranked) groups[candidate.link.group].push(candidate);
   const selected: Selection = new Map();
+  // A single flagged or differently scanned source expands every owner's
+  // record. Charge those records at admission, even for a clean group.
+  const sources = [...new Set(ranked.map(c => c.link.source))];
+  const reports = mandatory({ ...base, sources });
+  const expanded = !('coverage' in security(reports));
   for (const [i, group] of groups.entries()) {
     const owner = owners[i];
     if (!owner) continue;
@@ -472,14 +486,20 @@ function admitSettled(
 
     // Rank zero owns the source slot in the common frame. Price every ID
     // at its possible width even if another provider returned fewer URLs.
-    if (!owner.rank) local.sources = [];
+    // Give the pricing placeholder a non-canonical ID so it cannot pick
+    // up the findings of whichever URL was assigned s1.
+    local.sources = owner.rank
+      ? [{ ...common.sources[0], sourceId: 's0', coverage: reports[0].coverage }]
+      : [];
+    const priced = { ...local, inspection: base.inspection };
     const budget: OwnerBudget = {
       take,
+      expanded,
       current,
       width: owner.width,
       envelopeBytes: owner.envelopeBytes - digits,
     };
-    for (const [link, fields] of admit(local, group, budget)) selected.set(link, fields);
+    for (const [link, fields] of admit(priced, group, budget)) selected.set(link, fields);
   }
   return selected;
 }
@@ -499,6 +519,8 @@ export function selectSearch(
     owners?: (SearchOwner | undefined)[];
   }
 ) {
+  if (!base.inspection)
+    base = { ...base, inspection: inspectSearch(candidates.filter(l => eligible(l.source))) };
   const links = candidates.filter(l => {
     if (!eligible(l.source)) return false;
     if (bound(l)) omitted = true;

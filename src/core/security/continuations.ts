@@ -11,6 +11,7 @@ import type { ReadFromPageInputType } from '../../mcp/schemas';
 import type { ReadPayload, RetrievalInfo } from '../../mcp/results/contract';
 
 export interface PageState {
+  inspection?: import('./inbound/coverage').Inspection;
   generation: number;
   input: ReadFromPageInputType;
   hash: string;

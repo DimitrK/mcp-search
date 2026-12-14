@@ -33,6 +33,7 @@ const inboundFields = [
   'greekDetectionRate',
   'wouldWithholdRate',
   'wouldWithholdCount',
+  'unknownCount',
   'scannerMicros',
   'p50Micros',
   'p95Micros',
