@@ -1,8 +1,8 @@
-import type { ReadFromPageOutputType, RelevantChunkType } from '../../mcp/schemas';
+import type { QueryResult as Entry } from '../../mcp/results/contract';
+import type { RelevantChunkType } from '../../mcp/schemas';
 import { checkDeadline, Settlement, settleQueryBatch } from '../security/budget';
 export { settleEvidence } from './evidence';
 
-type Entry = ReadFromPageOutputType['queries'][number];
 export type SemanticChunk = RelevantChunkType & { sourceChunkIds?: string[] };
 export type SemanticAttempts = (SemanticChunk[] | undefined)[];
 

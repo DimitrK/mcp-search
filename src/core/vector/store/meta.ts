@@ -1,3 +1,4 @@
+import { invalidateContinuations } from '../../security/continuations';
 import { getEnvironment } from '../../../config/environment';
 import { invalidateIndexes, requireRetention } from '../../security/policy';
 import { DatabaseError } from '../../../mcp/errors';
@@ -88,6 +89,7 @@ export async function ensureEmbeddingConfigOnConnection(
       if (needsChunksTable) {
         if (existingDim !== undefined) {
           log?.warn({ existingDim, dimension, modelName }, 'Rebuilding embedding index');
+          invalidateContinuations();
           await promisifyRun(conn, 'DELETE FROM documents');
         }
         if (existingDim === undefined) {
@@ -159,5 +161,8 @@ export async function clearEmbeddingConfig(opts?: { correlationId?: string }): P
         log?.info({}, 'Cleared embedding configuration and chunks table');
       })
   );
-  if (deployment === getEnvironment()) invalidateIndexes();
+  if (deployment === getEnvironment()) {
+    invalidateContinuations();
+    invalidateIndexes();
+  }
 }

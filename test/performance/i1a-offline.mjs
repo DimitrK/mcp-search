@@ -4,74 +4,44 @@
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
+import { pairedStudy, timings } from './paired.mjs';
 import { join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
-const samples = 1000;
-const warmups = 200;
-const runCount = 5;
-const baseline = '2f3f6a8';
+const i1b = process.env.I1B === '1';
+const smoke = process.argv.includes('--smoke');
+const samples = smoke ? 5 : 1000;
+const warmups = smoke ? 2 : 200;
+const baseline = i1b ? '47beb0b' : '2f3f6a8';
+const candidate = i1b ? 'i1b' : 'i1a';
 if (process.argv[2] !== '--variant') {
-  function sample(revision) {
-    return JSON.parse(
-      execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--variant', revision], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'inherit'],
-      })
-    );
-  }
-  function pairs(leftRevision) {
-    const runs = [];
-    for (let run = 1; run <= runCount; run++) {
-      const order = run % 2 ? ['A', 'B'] : ['B', 'A'];
-      const results = {};
-      for (const label of order) results[label] = sample(label === 'A' ? leftRevision : 'i1a');
-      const { A, B } = results;
-      const score = result => Object.values(result.outcomes).filter(Boolean).length;
-      const passedNonLatencyGates =
-        score(A) === 12 &&
-        score(B) === 12 &&
-        B.offset === A.offset &&
-        B.taskCalls <= A.taskCalls * 1.2 &&
-        B.metaTokens <= 100;
-      runs.push({
-        run,
-        order,
-        A,
-        B,
-        deltaP95Percent: 100 * (B.p95ms / A.p95ms - 1),
-        passedNonLatencyGates,
+  const parent = join('test-results', 'offline');
+  await mkdir(parent, { recursive: true });
+  const dir = await mkdtemp(join(parent, candidate + '-'));
+  const save = (file, data) => writeFileSync(join(dir, file), JSON.stringify(data, null, 2));
+  try {
+    const report = pairedStudy(fileURLToPath(import.meta.url), baseline, candidate, smoke, save);
+    if (smoke) {
+      console.log('Smoke completed. Discarding all timings.');
+    } else {
+      save('summary.json', {
+        node: process.version,
+        head: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        samples,
+        warmups,
+        ...report,
       });
+      console.log(dir, report);
     }
-    return runs;
+    if (!report.nonLatencyOK || (!smoke && report.latency !== 'pass')) process.exitCode = 1;
+  } finally {
+    if (smoke) await rm(dir, { recursive: true, force: true });
   }
-  const runs = pairs(baseline);
-  const control = pairs('i1a');
-  const deltas = rows => rows.map(row => row.deltaP95Percent).sort((a, b) => a - b);
-  const medianDeltaP95Percent = deltas(runs)[2];
-  const noise = deltas(control);
-  const controlSpreadPercent = [noise[0], noise.at(-1)];
-  const inside = medianDeltaP95Percent >= noise[0] && medianDeltaP95Percent <= noise.at(-1);
-  const latencyVerdict = inside ? 'inconclusive' : medianDeltaP95Percent > 15 ? 'fail' : 'pass';
-  console.log(
-    JSON.stringify({
-      node: process.version,
-      candidate: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
-      samplesPerVariantPerRun: samples,
-      warmupsPerVariantPerRun: warmups,
-      runs,
-      control,
-      medianDeltaP95Percent,
-      controlSpreadPercent,
-      latencyVerdict,
-    })
-  );
-  if ([...runs, ...control].some(r => !r.passedNonLatencyGates) || latencyVerdict === 'fail')
-    process.exitCode = 1;
 } else {
   const root = await mkdtemp(join(process.cwd(), '.i1a-study-'));
   const servers = [];
@@ -127,21 +97,12 @@ if (process.argv[2] !== '--variant') {
   });
   async function bundle(revision) {
     const outfile = join(root, 'dist', revision + '.mjs');
-    if (revision !== baseline)
-      await build({
-        entryPoints: ['src/core/content/pageProcessor.ts'],
-        bundle: true,
-        platform: 'node',
-        packages: 'external',
-        format: 'esm',
-        outfile: join(root, 'dist/core/content/pageProcessor.js'),
-      });
     const current = revision !== baseline;
-    await build({
+    const options = {
       stdin: {
         contents: `export {mcpServer} from './src/mcp/mcpServer';
       export {closeGlobalPool} from './src/core/vector/store/pool';
-      ${current ? "export {authorizeEndpoints} from './src/core/security/policy';" : ''}`,
+      ${current || i1b ? "export {authorizeEndpoints} from './src/core/security/policy';" : ''}`,
         resolveDir: process.cwd(),
       },
       bundle: true,
@@ -163,7 +124,7 @@ if (process.argv[2] !== '--variant') {
                   'assertPublicHttpUrl(value: string): string {',
                   `assertPublicHttpUrl(value: string): string { if(new URL(value).origin==='${origin}')return value;`
                 );
-              if (!current) {
+              if (!current && !i1b) {
                 contents = contents
                   .replace('https://www.googleapis.com', service)
                   .replace(
@@ -178,7 +139,16 @@ if (process.argv[2] !== '--variant') {
           },
         },
       ],
-    });
+    };
+    if (i1b || revision !== baseline) {
+      const { stdin, ...worker } = options;
+      await build({
+        ...worker,
+        entryPoints: ['src/core/content/pageProcessor.ts'],
+        outfile: join(root, 'dist/core/content/pageProcessor.js'),
+      });
+    }
+    await build(options);
     return import(pathToFileURL(outfile));
   }
 
@@ -196,11 +166,22 @@ if (process.argv[2] !== '--variant') {
     async function call(name, args) {
       calls++;
       const result = await client.callTool({ name, arguments: args });
+      const body = JSON.parse(result.content[0].text);
+      if (revision !== baseline) {
+        const { security, delivery, notice } = body;
+        if (!security || !delivery || !notice) throw Error('missing_envelope');
+        if (delivery.outcome === 'complete' && !delivery.conditions && !body.payload?.warnings)
+          metaTokens = Math.max(
+            metaTokens,
+            Math.ceil(Buffer.byteLength(JSON.stringify({ security, delivery, notice })) / 4)
+          );
+        return body.payload;
+      }
       metaTokens = Math.max(
         metaTokens,
         Math.ceil(Buffer.byteLength(JSON.stringify(result._meta ?? {})) / 4)
       );
-      return JSON.parse(result.content[0].text);
+      return body;
     }
     const read = (key, args) => call('web.readFromPage', { url: origin + '/' + key, ...args });
     const find = (key, pattern) => read(key, { find: { pattern } });
@@ -243,12 +224,12 @@ if (process.argv[2] !== '--variant') {
       const small = await find('small', 'small');
       outcomes.compact = found(small, 'small') && Buffer.byteLength(JSON.stringify(small)) <= 4096;
       const taskCalls = calls;
-      // 200 unmeasured warm-ups and 1000 serial, already eligible MCP find calls.
+      // Preserve acquisition order, excluding warmups only from the percentile.
       const ms = [];
       for (let i = 0; i < warmups + samples; i++) {
         const time = performance.now();
         const result = await find('literal', 'Needle');
-        if (i >= warmups) ms.push(performance.now() - time);
+        ms.push(performance.now() - time);
         if (!found(result, 'Needle') || pages !== start + 1) throw Error('cache_miss');
       }
       return {
@@ -258,8 +239,7 @@ if (process.argv[2] !== '--variant') {
         metaTokens,
         pid: process.pid,
         revision,
-        ms,
-        p95ms: [...ms].sort((a, b) => a - b)[Math.ceil(samples * 0.95) - 1],
+        ...timings(ms, warmups),
       };
     } finally {
       await client.close();
@@ -289,7 +269,9 @@ if (process.argv[2] !== '--variant') {
       ALLOW_RETENTION: 'true',
       ALLOW_EMBEDDING_DISCLOSURE: 'true',
     };
-    process.stdout.write(JSON.stringify(await measure(process.argv[3])));
+    const revision = process.argv[3];
+    if (revision !== baseline && revision !== candidate) throw Error('unknown_variant');
+    process.stdout.write(JSON.stringify(await measure(revision)));
   } finally {
     for (const server of servers) {
       server.closeAllConnections();

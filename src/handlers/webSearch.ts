@@ -1,142 +1,97 @@
-import { withCall, scope, checkDeadline, settleQueryBatch } from '../core/security/budget';
-import { flows, snapshotAdmissions } from '../core/security/policy';
 import { textBytes } from '../core/content/textBytes';
 import { deliverEvidence } from '../core/similarity/evidence';
+
 import type pino from 'pino';
-import {
-  SearchInput,
-  type SearchOutputType,
-  type ReadFromPageOutputType,
-  type RelevantChunkType,
-  type SearchResultWithSimilarityType,
-} from '../mcp/schemas';
+import { scope, checkDeadline, settleQueryBatch } from '../core/security/budget';
+import { flows, snapshotAdmissions } from '../core/security/policy';
+import { SearchInput, ReadFromPageInput } from '../mcp/schemas';
 import { getEnvironment } from '../config/environment';
-import { normalizeUrl } from '../utils/urlValidator';
+import { isHttpUrl, normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId } from '../utils/logger';
-import { InPageMatchingReferencesMapper } from '../core/similarity/mappers/inPageMatchingReferencesMapper';
-import { handleReadFromPage } from './readFromPage';
+import { loadPage } from './readFromPage';
 import type { HandlerContext } from '../mcp/mcpServer';
 import { createSearchProviderFromEnvironment } from '../core/search/searchProviderFactory';
 import {
   minimalToolError,
   toToolError,
-  toolErrorResult,
-  UrlInputError,
+  toolErrorCodes,
   type ToolError,
   type WarningCode,
-  type ToolResult,
 } from '../core/errors';
-import type { SearchProvider, SearchProviderResult } from '../core/search/searchProvider';
+import type { SearchResultItem } from '../core/search/searchProvider';
+import { sourceUnavailable, denied, runTool, failure, publish } from '../mcp/results/publish';
+import {
+  record,
+  providerRecord,
+  classification,
+  eligible,
+  type Plan,
+} from '../mcp/results/envelope';
+import {
+  pricedSourceId,
+  reserveSearch,
+  selectSearch,
+  type SearchLink,
+  type SearchOwner,
+} from '../mcp/results/search';
+import type { Item, SearchPayload, Condition } from '../mcp/results/contract';
 
-interface PageSearch {
-  warnings?: WarningCode[];
-  retrieval?: Omit<ReadFromPageOutputType['queries'][number], 'results' | 'query'>;
-  chunks: Array<RelevantChunkType & { score: number }>;
-  lastCrawled?: string;
-  metadata?: unknown;
+function safeError(
+  error: ToolError,
+  { minimal }: { minimal?: boolean }
+): NonNullable<Item['error']> {
+  const code = toolErrorCodes.includes(error.code) ? error.code : 'internal_error';
+  const clean = toToolError(null, { code, status: error.status, retryAfterMs: error.retryAfterMs });
+  return minimal ? minimalToolError(clean) : clean;
+}
+interface Candidate {
+  url: string;
+  raw: SearchResultItem;
+  page?: Awaited<ReturnType<typeof loadPage>>;
   error?: ToolError;
-}
-
-async function fetchAndSearchUrl(
-  url: string,
-  query: string,
-  logger: pino.Logger,
-  includeMetadata: boolean,
-  atStart?: (key: string) => boolean
-): Promise<PageSearch> {
-  try {
-    const response = await handleReadFromPage(
-      {
-        url,
-        query,
-        maxResults: 30,
-        includeMetadata,
-        ...(atStart && !atStart('index:' + url) && { forceRefresh: true }),
-      },
-      logger
-    );
-    // A read error is a normal MCP result, so check it before interpreting page data.
-    if ('isError' in response && response.isError) {
-      return { chunks: [], error: response.structuredContent.error };
-    }
-    const page = JSON.parse(response.content[0].text) as ReadFromPageOutputType;
-    const entry = page.queries?.[0];
-    return {
-      chunks: (entry?.results ?? []) as PageSearch['chunks'],
-      warnings: page.warnings,
-      retrieval: entry?.outcome && {
-        outcome: entry.outcome,
-        method: entry.method,
-        note: entry.note,
-      },
-      lastCrawled: page.lastCrawled,
-      metadata: page.metadata,
-    };
-  } catch (cause) {
-    return { chunks: [], error: toToolError(cause) };
-  }
-}
-
-function inputUrlError(url: string): UrlInputError {
-  const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(url)?.[0].toLowerCase();
-  return new UrlInputError(
-    scheme && ['file:', 'data:', 'javascript:', 'ftp:'].includes(scheme)
-      ? 'unsupported_scheme'
-      : 'invalid_url'
-  );
-}
-
-function minimalError(error: ToolError, minimal?: boolean): ToolError | Omit<ToolError, 'message'> {
-  return minimal ? minimalToolError(error) : error;
-}
-
-function minimizeProviderResult(result: NonNullable<SearchResultWithSimilarityType['result']>) {
-  const { raw: _raw, items, ...rest } = result;
-  return {
-    ...rest,
-    ...(Array.isArray(items) && {
-      items: items.map(item => {
-        const { raw: _itemRaw, metadata: _metadata, ...minimal } = item;
-        return minimal;
-      }),
-    }),
-  };
 }
 
 export async function handleWebSearch(
   args: unknown,
   logger: pino.Logger,
   context?: HandlerContext
-): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
+) {
   const input = SearchInput.parse(args);
-  return withCall(async () => {
-    // Validate request shape up front. A partially spent call can still
-    // settle the funded occurrences and report the rest individually.
-    scope().budget.validateQueryShape(input.query);
-    if (!flows().search) return toolErrorResult(undefined, { code: 'disclosure_denied' });
+  return runTool(async () => {
+    const { budget } = scope();
+    budget.validateQueryShape(input.query);
+    if (!flows().search) return failure(null, { code: 'disclosure_denied' });
     const queries = Array.isArray(input.query) ? input.query : [input.query];
-    const childLogger = logger.child({ correlationId: generateCorrelationId() });
-    let provider: SearchProvider;
-    try {
-      provider = createSearchProviderFromEnvironment(getEnvironment(), childLogger);
-    } catch (cause) {
-      return toolErrorResult(cause);
-    }
-
+    const log = logger.child({ correlationId: generateCorrelationId() });
+    const provider = createSearchProviderFromEnvironment(getEnvironment(), log);
     await context?.sendProgress(0, 100, 'search_started');
-    // Keep the provider submission, retries and every enriched item under the
-    // same query's allowance, even when a page read embeds a mixed batch.
+
+    const confidential = classification() === 'confidential';
+    const enrich = input.enableSimilaritySearch !== false;
+    const pricing =
+      enrich && !confidential && queries.length > 1
+        ? reserveSearch({
+            queries,
+            provider: provider.name,
+            resultsPerQuery: input.resultsPerQuery,
+            count: Math.min(queries.length, budget.remaining('queries')),
+            unfunded: safeError(toToolError(null, { code: 'limit_exceeded' }), input),
+          })
+        : undefined;
+    const conditionsByQuery = queries.map(() => [] as Condition[]);
+    const serial = flows().retain && enrich;
+    const atStart = serial && queries.length > 1 ? snapshotAdmissions() : undefined;
     const accepted = new Map<
       number,
       {
-        result: SearchProviderResult;
+        items: Candidate[];
         warnings: Set<WarningCode>;
         links: number[];
         next: number;
+        empty: boolean;
       }
     >();
-    const serial = flows().retain && input.enableSimilaritySearch !== false;
-    const atStart = serial && queries.length > 1 ? snapshotAdmissions() : undefined;
+    let omitted = false;
     const searchQuery = async (query: string, position: number) => {
       const response = await provider.search(query, {
         resultsPerQuery: input.resultsPerQuery,
@@ -150,84 +105,72 @@ export async function handleWebSearch(
         return entry?.error ?? toToolError(undefined);
       }
 
-      const result = { ...entry.result };
-      const items = Array.isArray(entry.result.items)
-        ? entry.result.items.map(item => {
-            const { metadata: _metadata, ...providerItem } = item;
-            return providerItem;
-          })
-        : undefined;
-
-      if (items) result.items = items;
-      // Publish before the first crawl. A child timer can reject the whole
-      // callback at any await, including while a later page drains.
-      // Choose crawl order independently from provider presentation order.
-      const links = (items ?? [])
+      const results = entry.result.items ?? [];
+      const items: Candidate[] = [];
+      for (const raw of results.slice(0, input.resultsPerQuery)) {
+        if (
+          typeof raw.link !== 'string' ||
+          !isHttpUrl(raw.link) ||
+          typeof raw.title !== 'string' ||
+          typeof raw.snippet !== 'string'
+        ) {
+          omitted = true;
+          conditionsByQuery[position].push('source_unavailable');
+          continue;
+        }
+        items.push({ raw, url: normalizeUrl(raw.link) });
+      }
+      // Preserve provider fields even when a later crawl expires.
+      const links = items
         .map((_, i) => i)
         .sort((a, b) => {
-          const left = String(items![a].link),
-            right = String(items![b].link);
+          const left = items[a].raw.link,
+            right = items[b].raw.link;
           return left < right ? -1 : left > right ? 1 : a - b;
         })
         .slice(0, 3);
-      const state = { result, warnings: new Set<WarningCode>(), links, next: 0 };
+      const state = {
+        items,
+        warnings: new Set<WarningCode>(),
+        links,
+        next: 0,
+        empty: !results.length,
+      };
       accepted.set(position, state);
-      if (items && input.enableSimilaritySearch !== false) {
+      if (enrich && query.trim()) {
         for (; state.next < links.length; state.next++) {
           const index = links[state.next];
-          const item = items[index];
-          const link = item.link;
-          if (typeof link !== 'string') continue;
-          let normalizedUrl: string;
-          try {
-            normalizedUrl = normalizeUrl(link);
-          } catch {
-            items[index] = {
-              ...item,
-              error: minimalError(toToolError(inputUrlError(link)), input.minimal),
-            };
+          const candidate = items[index];
+          const { url } = candidate;
+          if (confidential) {
+            candidate.error = toToolError(null, { code: 'disclosure_denied' });
             continue;
           }
           await context?.sendProgress(20 + Math.round((state.next / 3) * 70), 100, 'page_fetch');
           checkDeadline();
-          const page = await fetchAndSearchUrl(
-            normalizedUrl,
-            entry.query,
-            childLogger,
-            input.includeMetadata && !input.minimal,
-            atStart
-          );
-          checkDeadline();
-          if (page.error) {
-            items[index] = { ...item, error: minimalError(page.error, input.minimal) };
-            continue;
+          try {
+            const page = await loadPage(
+              ReadFromPageInput.parse({
+                url,
+                query,
+                maxResults: 30,
+                includeMetadata: false,
+                forceRefresh: !!atStart && !atStart('index:' + url),
+              }),
+              log
+            );
+            checkDeadline();
+            if ('matches' in page) throw new Error('unexpected_literal');
+            candidate.page = page;
+            for (const warning of page.payload.warnings ?? []) state.warnings.add(warning);
+          } catch (cause) {
+            checkDeadline();
+            candidate.error = toToolError(cause);
           }
-          for (const warning of page.warnings ?? []) state.warnings.add(warning);
-          const consolidatedChunks = page.chunks.map(chunk => ({
-            id: chunk.id,
-            text: chunk.text,
-            score: chunk.score,
-            scoreKind: chunk.scoreKind,
-            sourceScores: chunk.sourceScores,
-            section_path: chunk.sectionPath?.join('|'),
-          }));
-          items[index] = {
-            ...item,
-            ...(page.warnings?.length && { warnings: page.warnings }),
-            ...(page.retrieval && { retrieval: page.retrieval }),
-            ...(input.includeMetadata && !input.minimal && { metadata: page.metadata ?? null }),
-            ...(page.chunks.length > 0 && {
-              inPageMatchingReferences: InPageMatchingReferencesMapper.mapChunksToInPageMatching(
-                consolidatedChunks,
-                page.lastCrawled
-              ),
-            }),
-          };
         }
       }
       return undefined;
     };
-
     // Retained pages serialize by URL. Start each query's clock after the
     // preceding read releases its lock, even if both providers return one URL.
     const { settled, budgets } = await settleQueryBatch(
@@ -238,39 +181,135 @@ export async function handleWebSearch(
     );
     checkDeadline();
     const warnings = new Set<WarningCode>();
-    const enhancedResults: SearchResultWithSimilarityType[] = settled.map((attempt, index) => {
-      const query = queries[index];
-      const state = accepted.get(index);
-      const error = attempt.status === 'rejected' ? toToolError(attempt.reason) : attempt.value;
-      if (!state)
-        return { query, error: minimalError(error ?? toToolError(undefined), input.minimal) };
-      const { result, next, links } = state;
-      if (error && result.items) {
-        for (const i of links.slice(next)) {
-          result.items[i] = { ...result.items[i], error: minimalError(error, input.minimal) };
-        }
+    const payload: SearchPayload = { queries: [] };
+
+    const makeRecord = confidential || !enrich ? providerRecord : record;
+    const urls = [
+      ...new Set([...accepted.values()].flatMap(state => state.items.map(c => c.url))),
+    ].sort();
+    const records = new Map(urls.map((url, i) => [url, makeRecord('s' + (i + 1))]));
+    const owners: (SearchOwner | undefined)[] | undefined =
+      pricing &&
+      queries.map((_, i) => {
+        const rank = budgets[i]?.allowance?.rank;
+        if (rank === undefined) return;
+        const state = accepted.get(i);
+        return {
+          ...pricing[rank],
+          conditions: conditionsByQuery[i],
+          warnings: [...(state?.warnings ?? [])],
+          width: ('s' + (pricing[rank].otherDestinations + (state?.items.length ?? 0))).length,
+        };
+      });
+    const projected: SearchLink[] = [];
+    for (const [group, attempt] of settled.entries()) {
+      const conditions = conditionsByQuery[group];
+      const reportFailure = (error: Pick<ToolError, 'code'>) => {
+        if (denied(error.code)) conditions.push('withheld');
+        else if (sourceUnavailable(error.code)) conditions.push('source_unavailable');
+      };
+      const query = queries[group];
+      const state = accepted.get(group);
+      const cause = attempt.status === 'rejected' ? toToolError(attempt.reason) : attempt.value;
+      if (!state) {
+        const error = safeError(cause ?? toToolError(undefined), input);
+        reportFailure(error);
+        payload.queries.push({ query, error });
+        continue;
       }
       for (const warning of state.warnings) warnings.add(warning);
-      return {
+      if (cause) for (const i of state.links.slice(state.next)) state.items[i].error = cause;
+      const items: Item[] = [];
+      payload.queries.push({
         query,
-        result: input.minimal ? minimizeProviderResult(result) : result,
-      };
-    });
+        result: { provider: provider.name, items },
+        ...(state.empty && { outcome: 'no_relevant_content' }),
+      });
+      if (state.empty) conditions.push('no_relevant_content');
+      for (const { raw, url, page, error } of state.items) {
+        checkDeadline();
+        const source = records.get(url)!;
+        if (!eligible(source)) continue;
+        // Settlement serializes the item, reference wrapper and every chunk.
+        // Price them at the same width as final selection, before any text is cut.
+        const sourceId = pricedSourceId(source.sourceId, owners?.[group]);
+        const score =
+          typeof raw.score === 'number' && Number.isFinite(raw.score) ? raw.score : undefined;
+        const item: Item = {
+          sourceId,
+          link: raw.link,
+          title: raw.title,
+          snippet: raw.snippet,
+          // The implicit neutral score has one representation, including on aliases.
+          ...(score !== undefined && score !== 0.5 && { score }),
+        };
 
-    // Completion is advisory. Neither a stalled sink nor a rejected
-    // notification can revoke an accepted result.
+        if (error) {
+          reportFailure(error);
+          if (denied(error.code) && !confidential)
+            Object.assign(source, record(source.sourceId, error.code));
+          else item.error = safeError(error, input);
+        } else if (page && !('matches' in page)) {
+          const { outcome, method, note, results } = page.payload.queries[0];
+          item.retrieval = outcome
+            ? {
+                outcome,
+                method,
+                note,
+                ...(page.retrieval.semanticCoverage === 'partial' && {
+                  semanticCoverage: page.retrieval.semanticCoverage,
+                  lexicalCoverage: 'complete' as const,
+                  totalChunks: page.retrieval.totalChunks,
+                  embeddedChunks: page.retrieval.embeddedChunks,
+                }),
+              }
+            : page.retrieval;
+          if (page.payload.warnings?.length) item.warnings = page.payload.warnings;
+          const relevantChunks = results
+            .filter(c => c?.text)
+            .map(({ id, text, score, sectionPath, scoreKind, sourceScores }) => ({
+              sourceId,
+              id,
+              text,
+              sectionPath,
+              scoreKind,
+              sourceScores,
+              ...(score !== undefined && (outcome || score !== 0.5) && { score }),
+            }));
+          if (relevantChunks.length)
+            item.inPageMatchingReferences = {
+              sourceId,
+              lastCrawled: page.payload.lastCrawled,
+              relevantChunks,
+            };
+        }
+        const display = {
+          ...(typeof raw.displayLink === 'string' && { displayLink: raw.displayLink }),
+          ...(typeof raw.formattedUrl === 'string' && { formattedUrl: raw.formattedUrl }),
+        };
+        items.push(item);
+        projected.push({ source, item, group, display });
+      }
+    }
+    if (warnings.size) payload.warnings = [...warnings].sort();
     const notify = async () => context?.sendProgress(100, 100, 'completed');
     if (accepted.size) void notify().catch(() => {});
     else await notify();
-    if (enhancedResults.length > 0 && enhancedResults.every(entry => entry.error)) {
-      return toolErrorResult(undefined, { code: 'all_queries_failed' }, enhancedResults);
-    }
-    const payload: SearchOutputType = {
-      queries: enhancedResults,
-      ...(warnings.size && { warnings: [...warnings].sort() }),
+    // Settle actual page retrievals. Provider-only fields and display labels
+    // are allocated independently by selectSearch.
+    const enhancedResults = payload.queries;
+    const settlementPayload = {
+      ...payload,
+      queries: enhancedResults.map(entry => {
+        if (!entry.result) return entry;
+        const items = entry.result.items.filter(
+          item => item.retrieval && 'outcome' in item.retrieval
+        );
+        return { ...entry, result: { ...entry.result, items } };
+      }),
     };
     deliverEvidence(
-      enhancedResults.flatMap(({ query, result }, occurrence) =>
+      settlementPayload.queries.flatMap(({ query, result }, occurrence) =>
         (result?.items ?? []).flatMap(item => {
           const refs = item.inPageMatchingReferences;
           if (!refs) return [];
@@ -287,18 +326,22 @@ export async function handleWebSearch(
           ];
         })
       ),
-      payload,
+      settlementPayload,
       budgets,
       (occurrence, omitEvidence) => {
-        const entry = enhancedResults[occurrence];
-        if (!entry.result) return entry;
-        const result = omitEvidence
-          ? { provider: entry.result.provider, items: [] }
-          : minimizeProviderResult(entry.result);
+        const entry = settlementPayload.queries[occurrence];
+        if (!entry.result || !omitEvidence) return entry;
+        const result = { provider: entry.result.provider, items: [] };
         return { ...entry, result: { ...result, truncated: true } };
       }
     );
     enhancedResults.forEach(({ result }, occurrence) => {
+      if (result && settlementPayload.queries[occurrence].result?.truncated) {
+        result.truncated = true;
+        result.items = result.items.filter(
+          item => !item.retrieval || !('outcome' in item.retrieval)
+        );
+      }
       const owner = budgets[occurrence];
       if (!owner) return;
       for (const item of result?.items ?? []) {
@@ -314,6 +357,54 @@ export async function handleWebSearch(
         } else owner.charge('textBytes', bytes);
       }
     });
-    return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }] };
-  }).catch(cause => toolErrorResult(cause));
+
+    // Selection owns the final source and wire accounting. Retain the query frame
+    // and only offer links whose evidence survived the per-owner settlement.
+    const candidates = projected.filter(link =>
+      payload.queries[link.group].result?.items.includes(link.item)
+    );
+    for (const q of payload.queries)
+      if (q.result) {
+        if (q.result.truncated || q.result.items.some(item => item.truncated)) omitted = true;
+        q.result.items = [];
+      }
+    // Only the canonical IDs from the sorted URL set go on the wire.
+    for (const { source, item } of candidates) {
+      item.sourceId = source.sourceId;
+      const refs = item.inPageMatchingReferences;
+      if (!refs) continue;
+      refs.sourceId = source.sourceId;
+      for (const chunk of refs.relevantChunks) chunk.sourceId = source.sourceId;
+    }
+    const allFailed = payload.queries.every(q => q.error);
+    const plan: Plan & { payload: SearchPayload } = {
+      payload,
+      sources: [],
+      conditions: conditionsByQuery.flat(),
+      partial: payload.queries.some(q => q.error),
+      ...(allFailed && { error: toToolError(null, { code: 'all_queries_failed' }) }),
+    };
+    // A later denial also removes earlier occurrences of the same source.
+    const withheld = [...records.values()].filter(source => !eligible(source));
+    // Standalone pages expose coverage but no per-query outcome, and are
+    // ranked together outside settlement. Only attempted links determine
+    // that format. Missing pages and crawl errors retain their grants.
+    const standalonePages =
+      accepted.size === queries.length &&
+      [...accepted.values()].every(
+        ({ items, links }) =>
+          links.length > 0 &&
+          links.every(index => {
+            const page = items[index].page;
+            return page && !('matches' in page) && !page.payload.queries[0].outcome;
+          })
+      );
+    const selected = selectSearch(plan, candidates, {
+      omitted,
+      minimal: input.minimal,
+      withheld,
+      owners: standalonePages ? undefined : owners,
+    });
+    return publish(selected);
+  });
 }

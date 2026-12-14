@@ -9,6 +9,11 @@ export const ceilings = Object.freeze({
   wireBytes: 2 * MiB,
   decodedBytes: 6 * MiB,
   textBytes: 32 * MiB,
+  resultTextBytes: 24 * 1024,
+  resultTokens: 2000,
+  envelopeBytes: 4096,
+  sourceTokens: 800,
+  evidenceTokens: 2400,
   chunks: 2000,
   embeddingInputs: 32,
   browserRequests: 40,
@@ -31,6 +36,11 @@ export const limitSettings = {
   MAX_WIRE_BYTES: bounded('wireBytes'),
   MAX_DECOMPRESSED_BYTES: bounded('decodedBytes'),
   MAX_TEXT_BYTES: bounded('textBytes'),
+  MAX_RESPONSE_BYTES: bounded('resultTextBytes'),
+  MAX_RESPONSE_TOKENS: bounded('resultTokens'),
+  MAX_ENVELOPE_BYTES: bounded('envelopeBytes'),
+  MAX_SOURCE_TOKENS: bounded('sourceTokens'),
+  MAX_EVIDENCE_TOKENS: bounded('evidenceTokens'),
   MAX_CHUNKS: bounded('chunks'),
   MAX_EMBEDDING_INPUTS: bounded('embeddingInputs'),
   MAX_BROWSER_REQUESTS: bounded('browserRequests'),
@@ -49,6 +59,11 @@ export function operatorLimits(env: Record<keyof typeof limitSettings, number>):
     wireBytes: env.MAX_WIRE_BYTES,
     decodedBytes: env.MAX_DECOMPRESSED_BYTES,
     textBytes: env.MAX_TEXT_BYTES,
+    resultTextBytes: env.MAX_RESPONSE_BYTES,
+    resultTokens: env.MAX_RESPONSE_TOKENS,
+    envelopeBytes: env.MAX_ENVELOPE_BYTES,
+    sourceTokens: env.MAX_SOURCE_TOKENS,
+    evidenceTokens: env.MAX_EVIDENCE_TOKENS,
     chunks: env.MAX_CHUNKS,
     embeddingInputs: env.MAX_EMBEDDING_INPUTS,
     browserRequests: env.MAX_BROWSER_REQUESTS,
@@ -66,7 +81,11 @@ function validateLimits(limits: Limits) {
       limits.memoryBytes ||
     limits.pageMs > limits.callMs ||
     limits.concurrency > Math.max(limits.pages, limits.queries) ||
-    limits.wireBytes > limits.decodedBytes
+    limits.wireBytes > limits.decodedBytes ||
+    // Leave room for a denied source, its error, both notices and MCP framing.
+    limits.envelopeBytes < 1024 ||
+    limits.envelopeBytes > limits.resultTextBytes ||
+    Math.min(limits.resultTextBytes, 4 * limits.resultTokens) < 3072
   )
     throw new Error('invalid_limit_combination');
   return Object.freeze(limits);

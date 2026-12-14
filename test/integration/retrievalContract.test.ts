@@ -120,7 +120,11 @@ async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}, vector = 
     const output = JSON.parse(result.content[0].text);
     expect(output.error).toBeUndefined();
     expect(responses.at(-1)).toBe(route === '304' && responses.length > 1 ? 304 : 200);
-    return output;
+    const absent = output.payload.queries.every(
+      (q: { outcome: string; method: string }) => q.outcome === 'no_match' && q.method === 'hybrid'
+    );
+    expect((output.delivery.conditions ?? []).includes('no_relevant_content')).toBe(absent);
+    return output.payload;
   }
   if (route === '304') {
     await read(['warmup']);
@@ -366,7 +370,9 @@ test('304 ranks a merged maximum above a competing cosine (#50, #57)', async () 
   const ranked = [expected, { id: 'c', score: expect.closeTo(0.948683, 6) }];
   const result = await read(['synonym'], 3);
   expect(result.queries[0].results).toMatchObject(ranked);
-  const search = JSON.parse((await handleWebSearch({ query: 'synonym' }, logger)).content[0].text);
+  const search = JSON.parse(
+    (await handleWebSearch({ query: 'synonym' }, logger)).content[0].text
+  ).payload;
   const item = search.queries[0].result.items[0];
   expect(item.inPageMatchingReferences.relevantChunks).toMatchObject(ranked);
   expect(responses).toEqual([200, 304, 304]);
@@ -518,7 +524,7 @@ test.each([true, false])(
       replies.set(first, [503, [1, 0]]);
       posts.length = searches.length = 0;
       const response = await handleWebSearch({ query: [first, second], minimal }, logger);
-      const result = JSON.parse(response.content[0].text);
+      const result = JSON.parse(response.content[0].text).payload;
       expect(searches).toHaveLength(2);
       const sibling = result.queries[1].result.items[0];
       expect(sibling.retrieval).toEqual({ outcome: 'hybrid_match', method: 'hybrid' });
@@ -543,7 +549,7 @@ test.each(replaySeeds)('cold and warm retained permutations seed %i (#64, #67)',
   const search = async (query: string[]) => {
     posts.length = responses.length = 0;
     const response = await handleWebSearch({ query, minimal: !!(seed & 2) }, logger);
-    const result = JSON.parse(response.content[0].text);
+    const result = JSON.parse(response.content[0].text).payload;
     const items = orders[0].map(name => {
       const item = result.queries[query.indexOf(name)].result.items[0];
       return {
@@ -638,7 +644,7 @@ test('a document retry stays within its web query’s embedding inputs (#54)', a
   posts.length = 0;
   await withCall(async () => {
     const response = await handleWebSearch({ query: ['needle', 'sibling'] }, logger);
-    const result = JSON.parse(response.content[0].text);
+    const result = JSON.parse(response.content[0].text).payload;
     expect(result.queries[0].result.items[0].warnings).toEqual(['embedding_unavailable']);
     const sibling = result.queries[1].result.items[0];
     expect(sibling.retrieval).toEqual({ outcome: 'hybrid_match', method: 'hybrid' });
@@ -652,7 +658,7 @@ test('a stalled enrichment leaves time for a sibling on the same retained URL (#
   const { replies } = await fixture('304', { CONCURRENCY: '2', REQUEST_TIMEOUT_MS: '2600' });
   replies.set('needle', ['stall']);
   const response = await handleWebSearch({ query: ['needle', 'sibling'] }, logger);
-  const result = JSON.parse(response.content[0].text);
+  const result = JSON.parse(response.content[0].text).payload;
   const sibling = result.queries[1].result.items[0];
   expect(sibling.retrieval).toEqual({ outcome: 'hybrid_match', method: 'hybrid' });
   expect(sibling.inPageMatchingReferences.relevantChunks).toMatchObject([{ score: 1 }]);
@@ -665,7 +671,7 @@ test.each([true, false])(
     await fixture('transient', { ALLOW_EMBEDDING_DISCLOSURE: 'false' });
     const result = JSON.parse(
       (await handleWebSearch({ query: 'needle', minimal }, logger)).content[0].text
-    );
+    ).payload;
     expect(result.warnings).toContain('embedding_unavailable');
     const item = result.queries[0].result.items[0];
     expect(item.warnings).toContain('embedding_unavailable');

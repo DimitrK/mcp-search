@@ -8,7 +8,7 @@
 
 A Model Context Protocol (MCP) server for web search and page retrieval with optional semantic ranking and local caching.
 
-**0.6.0 changes the defaults.** HTTP reading, lexical matching and literal `find` work without credentials. Search requires permission to disclose queries. Review the [migration example](RELEASE.md#060-breaking-changes-for-i1a) before upgrading.
+**0.6.0 changes the defaults.** HTTP reading, lexical matching and literal `find` work without credentials. Search requires permission to disclose queries. Review the [migration example](RELEASE.md#060-breaking-changes) before upgrading.
 
 ## ✨ Features
 
@@ -417,7 +417,8 @@ const pageResults = await client.callTool({
 });
 
 // Returns semantically relevant text chunks with similarity scores
-console.log(pageResults.queries[0].results[0]);
+const body = JSON.parse(pageResults.content[0].text);
+console.log(body.delivery, body.payload?.queries[0].results[0]);
 // {
 //   id: 'chunk-abc123',
 //   text: 'Relevant content excerpt...',
@@ -749,6 +750,69 @@ npx @modelcontextprotocol/inspector mcp-search
 
 ## 🔧 API Reference
 
+### 0.6.0 result contract
+
+Parse `content[0].text` as JSON or use `structuredContent`. They contain the same object on success, partial return and tool failure. The fixed `notice` is inside the JSON. It warns text-only readers about untrusted data and incomplete inspection, withholding or truncation. Text alone cannot authenticate a notice to a model. Hosts should read the named fields and treat all web content as data.
+
+- `security` names `schemaVersion` 1, the active `policyVersion`, `origin` of `untrusted_web` and the most restrictive classification across all admitted sources, including withheld ones. The compact form lists source IDs in `security.sources`. Every listed ID inherits the exact same classification, decision, coverage and zero `findingsOmitted`. The expanded form lists records with their own `sourceId`, classification, decision, coverage, omission count and any findings or error. Mixed sources, findings and withheld sources require independent records.
+- Join each item, chunk, literal match and screenshot description to its record by `sourceId`. IDs are local to the result. Coverage records inspection separately for `text`, `metadata` and `image`. This release reports `not_scanned` for uninspected channels. A complete delivery makes no inspection guarantee. The decisions are `allow`, `restrict`, `deny` and `defer`. Deferred content requires trusted resolution.
+- `payload` contains only the tool fields described below, or null on a failure without data. `delivery.outcome` is `complete`, `partial_return`, `truncated` or `withheld`. Check all entries of `delivery.conditions` when present. Conditions can coexist.
+- Read `retrieval` at the top level for page reads and on each enriched search item. `method` distinguishes semantic, lexical and hybrid retrieval, literal matching and document order. `semanticCoverage` and `lexicalCoverage` are independent. If embedding capacity is short, local matching runs over all eligible chunks and selects candidates for the available embedding slots.
+
+| Condition | What the caller learned |
+| --- | --- |
+| `more_available` | A usable cursor continues this result. |
+| `withheld` | Policy withheld a source. |
+| `source_unavailable` | Acquisition failed. Check the error for that source. |
+| `semantic_coverage_partial` | Only `embeddedChunks` of `totalChunks` were embedded. |
+| `no_relevant_content` | No match in the eligible text searched by the indicated method. Check individual queries for misses. |
+
+A read without a query returns a page in document order. Large chunks may continue under the same ID. Ranked reads preserve their query, ranking and result limits. Send **only** the returned cursor to the same tool in the same server session. Each use, including a replay, consumes budget again. A cursor is an opaque authenticator for encrypted, process-local state. The server checks current eligibility on every use. The five-minute lifetime runs from the first page. Content replacement, purge, quarantine, configuration changes or a restart can invalidate it earlier. The store permits 256 handles and 16 MiB of encrypted snapshots per scope, 1,024 handles and 32 MiB globally. Pages in one chain share a snapshot.
+
+Cursors require public classifications and explicit retention permission. If the server cannot keep an eligible continuation, look for `delivery.outcome` of `truncated` and `delivery.reason` of `continuation_unavailable`. Search, literal windows and screenshots are bounded without continuations. Acquisition limits produce errors before pagination.
+
+The logical envelope including the notice has a 4 KiB ceiling. `delivery.envelopeTokens` estimates its cost at one token per four UTF-8 bytes, rounded up. Both copies, JSON escaping, capability metadata and image descriptions count toward the earlier of 24 KiB and 2,000 estimated tokens. JPEG data counts toward the 9 MB serialized ceiling. `MAX_EVIDENCE_TOKENS` defaults to 2,400 and accepts 1 through 2,400. Remaining response space can reduce it further. Each source shares 800 estimated tokens across queries, including duplicates. Allocation prefers up to 100 tokens per successful query before ranking the remainder. Provider links, display labels, titles and snippets all consume evidence space.
+
+#### Evidence field limits
+
+The [field caps](src/mcp/results/fields.ts) use the §9 source ceiling of 800 tokens × 4 UTF-8 bytes per token. Titles and short labels get a quarter of that maximum. Snippets and provider URLs get half. A reference or an entire section path can use up to the source maximum. These limits apply independently before the aggregate budgets.
+
+| Returned field | Maximum UTF-8 bytes |
+| --- | ---: |
+| Title or `displayLink` | 800 |
+| Search `link`, `formattedUrl` or snippet | 1,600 |
+| Reference text per result page | 3,200 |
+| Section path, all headings combined | 3,200 |
+
+Cuts preserve whole Unicode scalars. A tight budget can yield a shorter title, snippet or reference. A truncated search URL can be a prefix. Fetching and source identification use the original URL. Display labels are optional and follow evidence selection. Budget omissions report `truncated`. Policy denials use `withheld`.
+
+A complete response pays only its actual delivery cost. Paged reads check whether the remaining text fits after dropping optional metadata. Only a page with more text to deliver needs space for a 43-byte cursor, the unpadded base64url encoding of a 32-byte handle, plus its delivery fields.
+
+Operators can lower the aggregate limits independently of acquisition budgets. Each setting takes a whole number and defaults to its maximum.
+
+| Setting | Range | Applies to |
+| --- | ---: | --- |
+| `MAX_RESPONSE_BYTES` | 3,072–24,576 | Serialized text including both representations |
+| `MAX_RESPONSE_TOKENS` | 768–2,000 | Estimated tokens for that same text |
+| `MAX_ENVELOPE_BYTES` | 1,024–4,096 | Single logical envelope including the notice |
+| `MAX_SOURCE_TOKENS` | 1–800 | Aggregate evidence per normalized source |
+| `MAX_EVIDENCE_TOKENS` | 1–2,400 | Evidence across all sources |
+
+Startup rejects an envelope allowance larger than the response byte allowance. The minima leave space for mandatory error records and framing. The first limit reached governs delivery, so the full envelope or evidence allowance may be unusable. Caller reductions cannot raise operator limits. Reloading configuration invalidates existing continuations.
+
+### Recovery
+
+Recovery is advisory. Only use independently permitted capabilities. Never change destinations to bypass a restriction.
+
+| Recovery | Conditions |
+| --- | --- |
+| `continue` | `more_available` with a cursor in delivery |
+| `narrow_request` | Oversized requests, invalid arguments or URLs, unsupported schemes, expired or superseded `cursor_stale` |
+| `retry_later` | Rate limit, network error, timeout or other HTTP failure |
+| `use_alternative` | Browser or embedding unavailable. Local retrieval may already have supplied evidence. |
+| `requires_operator` | `classification_deferred` |
+| `none` | `invalid_cursor`, policy or security revocation (`cursor_revoked`), prohibited destination or disclosure, credential detection, failed inspection, authentication or access failure, missing source, extraction failure, aggregate or internal error |
+
 ### Tool Schemas
 
 #### `web.search`
@@ -757,8 +821,8 @@ npx @modelcontextprotocol/inspector mcp-search
 interface SearchInput {
   query: string | string[]; // Search queries
   resultsPerQuery?: number; // 1-50, default 5; adapters cap to provider API limits
-  minimal?: boolean; // Return compact normalized result fields, default true
-  includeMetadata?: boolean; // Attach metadata to crawled results, default false; minimal: true overrides it
+  minimal?: boolean; // Omit display fields and nested error messages, default false
+  includeMetadata?: boolean; // Deprecated, ignored
   enableSimilaritySearch?: boolean; // Enrich top results with page chunks, default true
   topic?: 'general' | 'news' | 'finance'; // Provider hint; Tavily supports all values, Brave supports news filtering
   searchDepth?: 'basic' | 'advanced' | 'fast' | 'ultra-fast'; // Tavily-only provider hint
@@ -768,7 +832,7 @@ interface SearchInput {
 interface SearchOutput {
   queries: Array<{
     query: string;
-    result?: unknown; // Normalized provider result with raw provider payload when available
+    result?: unknown; // Provider name and allowlisted items with sourceId, title, link, snippet, optional score and references
     error?: ToolError; // Present when this provider query failed
   }>;
 }
@@ -795,7 +859,7 @@ const shot = await client.callTool({
 | `quality` | 80 | 40–90 JPEG quality |
 | `dismissOverlays` | true | Reject or close recognised consent overlays only |
 
-The first text block contains `url` (the final URL), optional `requestedUrl` after a redirect, `capture`, encoded `width` and `height`, `bytes`, `truncated`, optional `downscaled`, and `warnings`. The second block is `{type: 'image', mimeType: 'image/jpeg', data: '<base64>'}`. Successful screenshots have no `structuredContent`; failures use the standard error envelope and have no image.
+The screenshot payload contains a sourceId, `url` (the final URL), optional `requestedUrl` after a redirect, `capture`, encoded `width` and `height`, `bytes`, `truncated`, optional `downscaled`, and `warnings`. The second block is `{type: 'image', mimeType: 'image/jpeg', data: '<base64>'}`. Screenshot failures use the standard error envelope and have no image.
 
 The screenshot is limited to 1.15 million pixels, a 1,568 px longest edge, and 1,500,000 base64 characters. `truncated` means page content exceeded the 4,000 CSS px capture limit; `downscaled` means image dimensions were reduced. A near-uniform frame is retried once and may return `possibly_blank`. The tool blocks private, local, and cloud metadata addresses on navigation and subresource requests. The HTTP guard checks DNS answers at connection time. Browser operations require full Chromium with a verified sandbox. The server checks its runtime sandbox report before using remote content and removes screenshots from discovery if verification permanently fails.
 
@@ -806,7 +870,7 @@ Plain HTTP(S) page fetches previously checked only the URL scheme. They now chec
 ```typescript
 interface ReadFromPageInput {
   url: string; // Target URL
-  query?: string | string[]; // Semantic search. Omit both query and find to read all chunks.
+  query?: string | string[]; // Semantic search. Omit both query and find to read one page of chunks.
   find?: {
     pattern: string; // Nonblank literal, up to 1024 UTF-16 code units
     caseSensitive?: boolean; // Default false
@@ -816,17 +880,18 @@ interface ReadFromPageInput {
   };
   forceRefresh?: boolean; // Skip cache, default false
   maxResults?: number; // 1-50, default 8. Ignored when query is omitted
-  includeMetadata?: boolean; // Structured page metadata, default true
+  includeMetadata?: boolean; // Deprecated, ignored
 }
 
 interface ReadFromPageOutput {
   url: string;
   title: string | null;
-  metadata?: PageMetadata | null; // Omitted only when includeMetadata is false; null for old stored rows
+  sourceId: string;
   lastCrawled: string;
   queries: Array<{
     query: string;
     results: Array<{
+      sourceId: string;
       id: string; // Stable chunk ID
       text: string; // Content text
       score?: number; // Selected cosine, merged maximum, or 0.5 for lexical results
@@ -840,11 +905,12 @@ interface ReadFromPageOutput {
 }
 ```
 
-For literal search, send `{ "url": "https://example.com", "find": { "pattern": "C++" } }`. Supplying `query` alongside `find` is a validation error. Find returns `url`, `title`, optional metadata, and the following fields in place of `queries` and `lastCrawled`.
+For literal search, send `{ "url": "https://example.com", "find": { "pattern": "C++" } }`. Supplying `query` alongside `find` is a validation error. Find returns `url`, `title`, `sourceId`, and the following fields in place of `queries` and `lastCrawled`.
 
 ```typescript
 interface FindResults {
   matches: Array<{
+    sourceId: string;
     text: string;
     offset: number; // Zero-based UTF-16 code units in the extracted plain text
     context: string; // Includes the match
@@ -860,10 +926,10 @@ Matches follow document order. A miss returns an empty list and a note. The extr
 
 ### Tool failures and warnings
 
-A tool-level failure returns `isError: true`. `content[0].text` is JSON containing the same object as `structuredContent`:
+A tool-level failure returns `isError: true`. `content[0].text` matches `structuredContent`. A rate-limit error inside the envelope looks like this.
 
 ```json
-{ "error": { "code": "rate_limited", "message": "The server rate limited the request.", "status": 429, "retryAfterMs": 30000 } }
+{ "error": { "code": "rate_limited", "recovery": "retry_later", "message": "The server rate limited the request.", "status": 429, "retryAfterMs": 30000 } }
 ```
 
 `code` and the server-authored `message` are required. `status` appears only when there is an HTTP status. `retryAfterMs` appears only when the server supplies a positive `Retry-After` delay; HTTP dates and delta-seconds are supported, and delays are capped at 24 hours. Unknown fields are omitted. The error carries no `url` or `hint`.
@@ -890,9 +956,9 @@ A tool-level failure returns `isError: true`. `content[0].text` is JSON containi
 | `all_queries_failed` | Every provider query failed |
 | `internal_error` | Storage, embedding wiring, or unexpected failure |
 
-`web.search` retains failed crawls as provider items with an `error` field. Failed provider queries remain as ordered `{ query, error }` entries. If every query fails, the whole call has `all_queries_failed` and includes those query entries. With `minimal: true`, per-item and per-query errors omit `message` while retaining `code`, `status`, and `retryAfterMs` when present. Successful degraded page reads keep `note` and add `warnings: ["embedding_unavailable"]` or `["raw_fallback"]`. Unknown tools and schema-invalid arguments remain protocol errors.
+`web.search` retains eligible failed crawls as provider items with an `error` field. Failed provider queries remain as ordered `{ query, error }` entries. If every query fails, the whole call has `all_queries_failed` and includes those query entries. With `minimal: true`, per-item and per-query errors omit `message` while retaining `code`, `status`, and `retryAfterMs` when present. Successful degraded page reads keep `note` and add `warnings: ["embedding_unavailable"]` or `["raw_fallback"]`. Unknown tools and schema-invalid arguments remain protocol errors.
 
-`PageMetadata` contains nullable `title`, `siteName`, `byline`, `publishedAt`, `modifiedAt`, `lang`, and `canonicalUrl`; nullable `wordCount` and `truncated`; and `sources` for the seven declared fields. A source is `json-ld`, `meta`, `inferred`, or `null`. Dates are UTC ISO-8601 strings. The metadata title equals the response title. Search adds the same object to each crawled result when `includeMetadata: true` and `minimal: false`, even when no chunks match. `minimal: true` always omits metadata. Legacy rows have no verifiable eligibility. A restart or deployment change requires fresh acquisition before the server can reuse a stored record.
+Both search modes discard raw provider objects. Page metadata stays internal even if a legacy client supplies `includeMetadata`. A restart or deployment change requires fresh acquisition before the server can reuse a stored record.
 
 ## 🏗️ Contributing
 

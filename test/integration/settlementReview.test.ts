@@ -1,4 +1,5 @@
 import '../../test/fixtures/publicDeployment';
+import * as pages from '../../src/mcp/results/pages';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { clearEnvironmentCache } from '../../src/config/environment';
@@ -122,7 +123,9 @@ test('#84 preserve the affordable lexical result on a 304', async () => {
     jest.advanceTimersByTime(800);
     return { statusCode: 304, notModified: true, bodyText: '' };
   });
+  const deliver = jest.spyOn(pages, 'readPage');
   const sizes: number[][] = [];
+  const published: number[][] = [];
   for (const query of [
     ['needle', 'sibling'],
     ['sibling', 'needle'],
@@ -133,12 +136,24 @@ test('#84 preserve the affordable lexical result on a 304', async () => {
         textBytes: 9738,
         concurrency: 1,
       });
-      const page = JSON.parse(result.content[0].text);
+      const page = deliver.mock.calls.at(-1)![0].payload;
+      const wire = JSON.parse(result.content[0].text).payload;
+      for (const [i, entry] of page.queries.entries()) {
+        const sent = wire.queries[i].results[0]?.text;
+        expect(sent?.length).toBeGreaterThan(0);
+        expect(sent).toBe(entry.results[0].text.slice(0, sent.length));
+      }
+      published.push(
+        ['needle', 'sibling'].map(q =>
+          Buffer.byteLength(wire.queries[query.indexOf(q)].results[0].text)
+        )
+      );
       sizes.push(
         ['needle', 'sibling'].map(q => page.queries[query.indexOf(q)].results[0]?.text.length ?? 0)
       );
     }
   }
+  expect([published[1], published[3]]).toEqual([published[0], published[2]]);
   expect(sizes[0][0]).toBeGreaterThan(0);
   expect([sizes[1], sizes[3]]).toEqual([sizes[0], sizes[2]]);
 });

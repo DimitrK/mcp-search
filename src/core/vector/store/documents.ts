@@ -1,3 +1,4 @@
+import { invalidateContinuations } from '../../security/continuations';
 import {
   requireRetention,
   eligibleRecord,
@@ -52,6 +53,7 @@ function reconcileDocument(url: string, hash?: string) {
 
 export async function writeDocument(conn: DuckDbConnectionLike, doc: DocumentRow): Promise<void> {
   requireRetention();
+  invalidateContinuations(doc.url, doc.content_hash);
   await promisifyRunParams(
     conn,
     `INSERT OR REPLACE INTO documents(url, title, etag, last_modified, last_crawled, content_hash, metadata)
@@ -130,6 +132,7 @@ export async function deleteDocument(
   await pool.runInTransaction(async conn => {
     await promisifyRunParams(conn, `DELETE FROM documents WHERE url = ?`, [url]);
     await promisifyRunParams(conn, `DELETE FROM chunks WHERE url = ?`, [url]);
+    invalidateContinuations(url);
     reconcileDocument(url);
   });
 }

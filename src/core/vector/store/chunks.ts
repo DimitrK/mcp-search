@@ -1,3 +1,4 @@
+import { invalidateContinuations } from '../../security/continuations';
 import { boundedCosine, unitVector, validateVector } from '../validateVector';
 import { EmbeddingError } from '../../../mcp/errors';
 import { chargeStoredChunks } from '../../content/chunkBudget';
@@ -63,7 +64,10 @@ export async function upsertChunks(
       await writeChunkBatches(conn, chunks, false);
     })
   );
-  for (const url of affected) invalidateRecord('index:' + url);
+  for (const url of affected) {
+    invalidateRecord('index:' + url);
+    invalidateContinuations(url);
+  }
 }
 
 export async function replaceChunksForUrl(
@@ -257,7 +261,10 @@ export async function deleteChunkById(id: string): Promise<void> {
       'DELETE FROM chunks WHERE id = ? RETURNING url',
       [id]
     );
-    for (const row of removed) invalidateRecord('index:' + row.url);
+    for (const row of removed) {
+      invalidateRecord('index:' + row.url);
+      invalidateContinuations(row.url);
+    }
   });
 }
 
@@ -266,5 +273,6 @@ export async function deleteChunksByUrl(url: string): Promise<void> {
   await pool.withConnection(async conn => {
     await promisifyRunParams(conn, `DELETE FROM chunks WHERE url = ?`, [url]);
     invalidateRecord('index:' + url);
+    invalidateContinuations(url);
   });
 }

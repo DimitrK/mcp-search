@@ -140,7 +140,8 @@ async function run(order: string[], scenario: Scenario) {
           if (progress === 100 && scenario.progressMs) await wait(scenario.progressMs);
         },
       });
-      return JSON.parse(response.content[0].text);
+      const body = JSON.parse(response.content[0].text);
+      return body.payload ?? body;
     },
     undefined,
     { concurrency, callMs, pageMs: Math.min(callMs, 3000) }
@@ -165,6 +166,9 @@ async function run(order: string[], scenario: Scenario) {
           score: item.inPageMatchingReferences?.relevantChunks[0].score,
           scores: item.inPageMatchingReferences?.relevantChunks.map(
             (chunk: { score: number }) => chunk.score
+          ),
+          chunkBytes: item.inPageMatchingReferences?.relevantChunks.map((chunk: { text: string }) =>
+            Buffer.byteLength(chunk.text)
           ),
           warnings: item.warnings,
         })),
@@ -251,6 +255,7 @@ test('later crawl timeout keeps provider fields, earlier lexical match and warni
       method: 'lexical',
       score: 0.5,
       scores: [0.5],
+      chunkBytes: [100],
       warnings: ['embedding_unavailable'],
     },
     { title: 'a', outcome: 'timeout' },

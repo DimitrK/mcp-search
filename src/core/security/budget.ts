@@ -21,6 +21,18 @@ export function requireLimit(ok: boolean): asserts ok {
   if (!ok) throw new ControlError('limit_exceeded');
 }
 const settings = new WeakMap<ReturnType<typeof getEnvironment>, Limits>();
+function configuredLimits() {
+  const env = getEnvironment();
+  let base = settings.get(env);
+  if (!base) {
+    base = operatorLimits(env);
+    settings.set(env, base);
+  }
+  return base;
+}
+export function effectiveLimits() {
+  return scopes.getStore()?.budget.limits ?? configuredLimits();
+}
 export class Budget {
   readonly generation = configurationGeneration();
   readonly limits: Limits;
@@ -35,6 +47,11 @@ export class Budget {
     decodedBytes: 0,
     browserRequests: 0,
     imageBytes: 0,
+    resultBytes: 0,
+    resultTextBytes: 0,
+    resultTokens: 0,
+    evidenceTokens: 0,
+    envelopeBytes: 0,
   };
   private reservedText = 0;
   reserveOutput(bytes: number) {
@@ -52,12 +69,7 @@ export class Budget {
       this.limits = reduceLimits(parent.limits, reductions ?? {});
       return;
     }
-    const env = getEnvironment();
-    let base = settings.get(env);
-    if (!base) {
-      base = operatorLimits(env);
-      settings.set(env, base);
-    }
+    const base = configuredLimits();
     this.limits = reductions ? reduceLimits(base, reductions) : base;
   }
   remaining(unit: Unit): number {
@@ -100,7 +112,19 @@ export class Budget {
   }
   // These limits are per response, page or image. Keep the aggregate counters
   // visible in enclosing calls without turning them into per-call caps.
-  meter(unit: 'wireBytes' | 'decodedBytes' | 'browserRequests' | 'imageBytes', count: number) {
+  meter(
+    unit:
+      | 'resultBytes'
+      | 'resultTextBytes'
+      | 'resultTokens'
+      | 'evidenceTokens'
+      | 'envelopeBytes'
+      | 'wireBytes'
+      | 'decodedBytes'
+      | 'browserRequests'
+      | 'imageBytes',
+    count: number
+  ) {
     this.parent?.meter(unit, count);
     this.used[unit] += count;
   }

@@ -1,7 +1,8 @@
+import { runTool, failure } from '../../../../src/mcp/results/publish';
 import { Readable } from 'node:stream';
 import { describe, test, expect, beforeEach, jest } from '@jest/globals';
 import { fetchUrl } from '../../../../src/core/content/httpContentFetcher';
-import { toToolError, toolErrorResult } from '../../../../src/core/errors';
+import { toToolError } from '../../../../src/core/errors';
 import { clearEnvironmentCache } from '../../../../src/config/environment';
 
 // Simple mock that works around method chaining issues
@@ -115,7 +116,7 @@ describe('httpContentFetcher', () => {
     } catch (error) {
       cause = error;
     }
-    const result = toolErrorResult(cause);
+    const result = await runTool(async () => failure(cause));
     expect(result.isError).toBe(true);
     expect(result.structuredContent.error).toMatchObject({ code: 'not_found', status: 404 });
     expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);

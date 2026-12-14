@@ -9,6 +9,7 @@ import { deliverEvidence } from '../core/similarity/evidence';
 import { textBytes } from '../core/content/textBytes';
 import {
   Settlement,
+  withCall,
   type PageToken,
   withPage,
   scope,
@@ -29,9 +30,8 @@ import { findOnPage } from '../core/content/findOnPage';
 import {
   ReadFromPageInput,
   type FindInputType,
-  type FindPageOutputType,
+  ContinuationInput,
   type ReadFromPageInputType,
-  type ReadFromPageOutputType,
   type RelevantChunkType,
 } from '../mcp/schemas';
 import { fetchUrl } from '../core/content/httpContentFetcher';
@@ -42,7 +42,17 @@ import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId } from '../utils/logger';
 import { getEnvironment } from '../config/environment';
 import { DatabaseError, EmbeddingError } from '../mcp/errors';
-import { toolErrorResult, UrlInputError, type WarningCode, type ToolResult } from '../core/errors';
+import {
+  beginRead,
+  invalidateContinuations,
+  resume,
+  type PageState,
+} from '../core/security/continuations';
+import type { FindPayload, RetrievalInfo, QueryResult } from '../mcp/results/contract';
+import { readPage, findPage } from '../mcp/results/pages';
+import { runTool, failure } from '../mcp/results/publish';
+import { classification } from '../mcp/results/envelope';
+import { ControlError, toToolError, UrlInputError, type WarningCode } from '../core/errors';
 import { sha256Hex } from '../utils/contentHash';
 import { SimilaritySearchManager } from '../core/similarity/similaritySearchManager';
 import { RelevantChunkMapper } from '../core/similarity/mappers/relevantChunkMapper';
@@ -70,30 +80,25 @@ async function acquirePageRead(url: string, log: pino.Logger): Promise<() => voi
   return finish;
 }
 
+const rawNote = 'Content extraction severely degraded - raw text only, no HTML structure preserved';
+
 function findResponse(
   input: Pick<ReadFromPageInputType, 'url' | 'includeMetadata'>,
   find: FindInputType,
   page: PageText
 ) {
   const result = findOnPage(page, find);
-  const response: FindPageOutputType = {
+
+  const response: FindPayload = {
+    sourceId: 's1',
     url: input.url,
     title: page.metadata.title,
-    ...(input.includeMetadata && { metadata: page.metadata }),
-    ...(page.raw && { warnings: ['raw_fallback'], note: page.note }),
+    ...(page.raw && { warnings: ['raw_fallback'], note: rawNote }),
     ...result,
+    matches: result.matches.map(m => ({ ...m, sourceId: 's1' })),
   };
-  const costs = page.responseBytes;
-  const bytes = costs
-    ? Buffer.byteLength(input.url) +
-      costs.title +
-      (input.includeMetadata ? costs.metadata : 0) +
-      textBytes(response.matches) +
-      textBytes(response.note) +
-      textBytes(response.warnings)
-    : textBytes(response);
-  scope().budget.charge('textBytes', bytes);
-  return { content: [{ type: 'text' as const, text: JSON.stringify(response) }] };
+  scope().budget.charge('textBytes', textBytes(response));
+  return response;
 }
 
 export async function handleReadFromPage(
@@ -101,10 +106,49 @@ export async function handleReadFromPage(
   logger: pino.Logger,
   context?: HandlerContext,
   signal?: AbortSignal
-): Promise<{ content: { type: 'text'; text: string }[] } | ToolResult> {
-  const started = performance.now();
+) {
+  const session = context?.session ?? 'direct';
+  if (args && typeof args === 'object' && 'cursor' in args) {
+    const parsed = ContinuationInput.safeParse(args);
+    return runTool(async () => {
+      if (!parsed.success) return failure(null, { code: 'invalid_cursor' });
+      return withPage(async () => {
+        const { state, position } = resume(parsed.data.cursor, session);
+        assertPublicHttpUrl(normalizeUrl(state.input.url));
+        return readPage(state, session, position, parsed.data.cursor);
+      });
+    });
+  }
   const input = ReadFromPageInput.parse(args);
+
+  return readWith(
+    input,
+    logger,
+    page => ('matches' in page ? findPage(page) : readPage(page, session)),
+    context,
+    signal
+  ).catch(cause => withCall(async () => failure(cause)));
+}
+
+// Enrichment consumes typed, eligible evidence under the enclosing call's budget.
+export function loadPage(
+  input: ReadFromPageInputType,
+  logger: pino.Logger,
+  context?: HandlerContext
+) {
+  return readWith(input, logger, page => page, context);
+}
+
+function readWith<T>(
+  input: ReadFromPageInputType,
+  logger: pino.Logger,
+  project: (page: PageState | FindPayload) => T,
+  context?: HandlerContext,
+  signal?: AbortSignal
+) {
+  const started = performance.now();
   const validateUrl = () => {
+    if (classification() === 'confidential') throw new ControlError('disclosure_denied');
     let url: string;
     try {
       url = normalizeUrl(input.url);
@@ -129,7 +173,7 @@ export async function handleReadFromPage(
           const page = getPageText(checkedUrl);
           if (!page) return;
           scope().budget.charge('textBytes', page.bytes);
-          return findResponse(input, find, page);
+          return project(findResponse(input, find, page));
         }
       : undefined;
   return withPage(
@@ -139,20 +183,22 @@ export async function handleReadFromPage(
       const correlationId = generateCorrelationId();
       const log = logger.child({ correlationId });
       // No shared promise, URL key or cached extraction for transient reads.
+      const generation = flows().retain && !input.find ? beginRead(url) : undefined;
       const release = flows().retain ? await acquirePageRead(url, log) : undefined;
       try {
         checkDeadline();
-        return await retrieve(input, url, log, correlationId, token, admission, context);
+        return project(
+          await retrieve(input, url, log, correlationId, token, admission, generation, context)
+        );
       } finally {
         release?.();
       }
     },
     { cached, signal, started }
-  ).catch(error => toolErrorResult(error));
+  );
 }
 
-type Matches = ReadFromPageOutputType['queries'];
-
+type Matches = QueryResult[];
 function outputBytes(chunks: RelevantChunkType[]) {
   return chunks.reduce(
     (sum, chunk) => sum + textBytes(chunk.text) + textBytes(chunk.sectionPath),
@@ -205,6 +251,18 @@ async function rankTransient(chunks: RelevantChunkType[], settlement: Settlement
   }
 }
 
+// DuckDB returns TIMESTAMP as a microsecond value object, including over IPC.
+function crawlTime(value: unknown) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && 'micros' in value) {
+    const { micros } = value;
+    if (typeof micros === 'bigint' || (typeof micros === 'string' && /^-?\d+$/.test(micros)))
+      return new Date(Number(BigInt(micros) / 1000n)).toISOString();
+  }
+  if (value instanceof Date) return value.toISOString();
+  if (value == null) return new Date().toISOString();
+  throw new DatabaseError('invalid_timestamp');
+}
 async function retrieve(
   input: ReadFromPageInputType,
   url: string,
@@ -212,8 +270,9 @@ async function retrieve(
   correlationId: string,
   token: PageToken,
   settlement: Settlement,
+  generation: number | undefined,
   context?: HandlerContext
-) {
+): Promise<PageState | FindPayload> {
   const env = getEnvironment();
   const { budget } = scope();
   const policy = flows(env);
@@ -222,11 +281,11 @@ async function retrieve(
   // the response fields, including when JSON escapes limit the text prefix.
   const responseFields = (document: DocumentRow) => ({
     url: input.url,
-    title: document.metadata ? document.metadata.title : document.title ?? null,
-    ...(input.includeMetadata && { metadata: document.metadata ?? null }),
-    lastCrawled: document.last_crawled ?? new Date().toISOString(),
+    title: document.metadata?.title ?? document.title ?? null,
+    sourceId: 's1',
+    lastCrawled: crawlTime(document.last_crawled),
   });
-  const allocate = (payload: Pick<ReadFromPageOutputType, 'queries'>) => {
+  const allocate = (payload: { queries: Matches }) => {
     const results = payload.queries;
     deliverEvidence(
       results.map((entry, occurrence) => ({
@@ -307,6 +366,7 @@ async function retrieve(
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let eligible: RelevantChunkType[] | undefined;
   let semantic: SemanticAttempts = [];
+  let partial: RetrievalInfo | undefined;
   let unconfigured = false;
   let manager: SimilaritySearchManager | null = null;
   try {
@@ -337,8 +397,12 @@ async function retrieve(
       );
       if (extraction.extractionMethod === 'raw') {
         warnings.push('raw_fallback');
-        note = extraction.note;
+        note = rawNote;
       }
+      const hash = sha256Hex(
+        JSON.stringify([extraction.markdownContent ?? extraction.textContent, metadata.title])
+      );
+      generation = invalidateContinuations(url, hash, generation);
       const page = rememberPageText(url, extraction, metadata);
       if (input.find) {
         const result = findResponse(input, input.find, page);
@@ -350,7 +414,7 @@ async function retrieve(
         metadata,
         etag: response.etag,
         last_modified: response.lastModified,
-        content_hash: sha256Hex(extraction.textContent),
+        content_hash: hash,
       };
       document = { ...fields, url, last_crawled: new Date().toISOString() };
       const local = chunks.map(({ id, text, sectionPath }) => ({
@@ -380,10 +444,34 @@ async function retrieve(
         }
       } else {
         eligible = local;
-        if (canEmbed && queries.length) {
+        // Rank a bounded subset transiently. Lexical matching always sees the full page.
+        let candidates = local;
+        if (!canEmbed && policy.embed && queries.length && local.length) {
+          const capacity = Math.max(0, budget.remaining('embeddingInputs') - queries.length);
+          partial = {
+            method: 'lexical',
+            semanticCoverage: 'partial',
+            lexicalCoverage: 'complete',
+            totalChunks: local.length,
+            embeddedChunks: 0,
+          };
+          const hits = new Set(
+            queries.flatMap(q =>
+              resolveQuery(q, undefined, local, input.maxResults).results.map(c => c.id)
+            )
+          );
+          candidates = [...local]
+            .sort((a, b) => Number(hits.has(b.id)) - Number(hits.has(a.id)))
+            .slice(0, capacity);
+        }
+        if (policy.embed && candidates.length && queries.length) {
           try {
-            const ranked = await rankTransient(local, settlement, input.maxResults);
+            const ranked = await rankTransient(candidates, settlement, input.maxResults);
             semantic = ranked.attempts;
+            if (partial && semantic.some(Boolean)) {
+              partial.method = 'hybrid';
+              partial.embeddedChunks = candidates.length;
+            }
           } catch {
             checkDeadline();
           }
@@ -440,13 +528,21 @@ async function retrieve(
         )
       : [{ query: '', results: eligible }];
     if (results.some(entry => entry.warnings?.includes('embedding_unavailable'))) degraded();
-    if (allPathsMissed(results)) note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
-    const payload: ReadFromPageOutputType = {
+
+    if (!partial && allPathsMissed(results))
+      note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
+    const payload = {
       ...responseFields(document),
       queries: results,
       note,
       ...(warnings.length && { warnings }),
     };
+    // Settlement may shorten a ranked chunk before delivery. Retain the original
+    // order and text for a continuation without changing the first page's debit.
+    const originals =
+      policy.retain && requested.length && !budget.allowance
+        ? results.map(q => q.results.map(c => ({ ...c, sourceId: 's1' })))
+        : undefined;
     if (requested.length && !budget.allowance) allocate(payload);
     // Web enrichment is intermediate. Its final allocation and debit happen
     // together after the provider's other links have settled.
@@ -461,18 +557,56 @@ async function retrieve(
         } else owner.charge('textBytes', bytes);
       });
     }
+
+    const degradedSearch = warnings.includes('embedding_unavailable');
+    const retrieval: RetrievalInfo = !requested.length
+      ? { method: 'document', semanticCoverage: 'not_run', lexicalCoverage: 'not_run' }
+      : partial?.method === 'hybrid'
+        ? partial
+        : degradedSearch
+          ? {
+              ...partial,
+              method: semantic.some(Boolean) ? 'hybrid' : 'lexical',
+              lexicalCoverage: 'complete',
+              semanticCoverage: partial ? 'partial' : policy.embed ? 'failed' : 'not_run',
+              error: toToolError(null, { code: 'embedding_unavailable' }),
+            }
+          : { method: 'hybrid', semanticCoverage: 'complete', lexicalCoverage: 'complete' };
+    const state: PageState = {
+      generation: generation ?? 0,
+      ...(requested.length > 1 &&
+        !budget.allowance && {
+          ownerRanks: settlement.owners.map(owner => owner.allowance?.rank),
+        }),
+      input,
+      hash: document.content_hash!,
+      retrieval,
+      payload: {
+        ...payload,
+        queries: results.map(entry => ({
+          ...entry,
+          results: entry.results.map(
+            ({ id, text, score, sectionPath, scoreKind, sourceScores }) => ({
+              sourceId: 's1',
+              id,
+              text,
+              score,
+              sectionPath,
+              scoreKind,
+              sourceScores,
+            })
+          ),
+        })),
+      },
+    };
+    if (originals && results.some(q => q.note === 'truncated')) {
+      state.continuation = state.payload.queries.map((q, i) =>
+        q.note === 'truncated' ? { ...q, note: undefined, results: originals[i] } : q
+      );
+    }
     const notify = async () => context?.sendProgress(100, 100, 'completed');
     void notify().catch(() => {});
-    return {
-      content: [
-        {
-          type: 'text' as const,
-          text: JSON.stringify(payload, (_key, value) =>
-            typeof value === 'bigint' ? value.toString() : value
-          ),
-        },
-      ],
-    };
+    return state;
   } finally {
     await manager?.close();
   }

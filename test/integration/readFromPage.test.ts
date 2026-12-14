@@ -1,3 +1,4 @@
+import { scope } from '../../src/core/security/budget';
 import { admitRecord } from '../../src/core/security/policy';
 import '../fixtures/publicDeployment';
 import { Readable } from 'node:stream';
@@ -27,9 +28,9 @@ jest.mock('../../src/core/security/fetchGuard', () => ({
 
 // Helper to parse MCP content format
 function parseReadFromPageResult(result: {
-  content: { type: 'text'; text: string }[];
+  content: [{ type: 'text'; text: string }, ...unknown[]];
 }): ReadFromPageOutputType {
-  return JSON.parse(result.content[0].text) as ReadFromPageOutputType;
+  return JSON.parse(result.content[0].text).payload as ReadFromPageOutputType;
 }
 
 function htmlToArrayBuffer(html: string): ArrayBuffer {
@@ -110,10 +111,23 @@ function pause() {
   return { pending, resume };
 }
 
+// Keep native I/O running while the budget clock and its callbacks stand still.
+function holdDeadlines() {
+  jest.useFakeTimers({
+    doNotFake: ['Date', 'hrtime', 'nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate'],
+  });
+}
+
 function pausePageRetrieval(url: string, queries?: string[]) {
   const reached = pause();
   const proceed = pause();
   const firstQuery = pause();
+  let deadline: number;
+  function block() {
+    deadline = scope().end;
+    reached.resume();
+    return proceed.pending;
+  }
   const all = chunkStore.getAllChunksByUrl;
   const search = SimilaritySearchManager.prototype.searchSimilar;
   const gate = queries
@@ -127,21 +141,22 @@ function pausePageRetrieval(url: string, queries?: string[]) {
         ) {
           if (readUrl === url && query === queries[1]) {
             await firstQuery.pending;
-            reached.resume();
-            await proceed.pending;
+            await block();
           }
           const results = await search.call(this, readUrl, query, ...args);
           if (readUrl === url && query === queries[0]) firstQuery.resume();
           return results;
         })
     : jest.spyOn(chunkStore, 'getAllChunksByUrl').mockImplementation(async (readUrl, options) => {
-        if (readUrl === url) {
-          reached.resume();
-          await proceed.pending;
-        }
+        if (readUrl === url) await block();
         return all(readUrl, options);
       });
-  return { reached: reached.pending, resume: proceed.resume, restore: () => gate.mockRestore() };
+  return {
+    reached: reached.pending,
+    resume: proceed.resume,
+    expire: () => jest.advanceTimersByTimeAsync(deadline - performance.now()),
+    restore: () => gate.mockRestore(),
+  };
 }
 
 function requestTargetsEmbeddings(call: MockRequestCall): boolean {
@@ -281,7 +296,7 @@ describe('readFromPage Integration', () => {
         const input = { url: testUrl, includeMetadata: true };
         mockClientRequest.mockResolvedValueOnce(versionedPage('old'));
         const initial = parseReadFromPageResult(await handleReadFromPage(input, logger));
-        expect(initial).toMatchObject({ title: 'title-old', metadata: { title: 'title-old' } });
+        expect(initial).toMatchObject({ title: 'title-old' });
         expect(initial.queries[0].results[0]?.text).toContain('body-old');
         const before = await getDocument(normalizedTestUrl);
         expect(before?.etag).toBe('"old"');
@@ -309,12 +324,12 @@ describe('readFromPage Integration', () => {
           expect(requestEtag(mockClientRequest.mock.calls[2][0])).toBe('"old"');
           expect(cached).toMatchObject({
             title: initial.title,
-            metadata: initial.metadata,
+
             queries: initial.queries,
           });
           expect(cached.warnings).toBeUndefined();
           expect(await getDocument(normalizedTestUrl)).toEqual(before);
-          expect(degraded).toMatchObject({ title: 'title-new', metadata: { title: 'title-new' } });
+          expect(degraded).toMatchObject({ title: 'title-new' });
           expect(degraded.queries[0].results[0]?.text).toContain('body-new');
         } finally {
           fault.mockRestore();
@@ -345,6 +360,47 @@ describe('readFromPage Integration', () => {
         manager.mockRestore();
       }
     });
+
+    it.each(['full-page', 'multi-query'])(
+      'expires a paused %s retrieval before a write',
+      async shape => {
+        const query = shape === 'multi-query' ? ['first query', 'second query'] : undefined;
+        const input = { url: testUrl, query };
+        mockClientRequest.mockResolvedValueOnce(versionedPage('old'));
+        await handleReadFromPage(input, logger);
+        mockClientRequest.mockResolvedValueOnce(notModified('"old"'));
+        holdDeadlines();
+        const gate = pausePageRetrieval(normalizedTestUrl, query);
+        const reader = handleReadFromPage(input, logger);
+        try {
+          await expect(Promise.race([gate.reached.then(() => 'retrieval'), reader])).resolves.toBe(
+            'retrieval'
+          );
+          await gate.expire();
+          const reply = await reader;
+          if (query) {
+            expect(parseReadFromPageResult(reply).queries).toMatchObject([
+              {
+                outcome: 'semantic_match',
+                results: [{ text: expect.stringContaining('body-old') }],
+              },
+              { outcome: 'no_match', results: [], warnings: ['embedding_unavailable'] },
+            ]);
+          } else {
+            expect(reply).toMatchObject({
+              isError: true,
+              structuredContent: { error: { code: 'timeout' } },
+            });
+          }
+          expect((await getDocument(normalizedTestUrl))?.etag).toBe('"old"');
+        } finally {
+          gate.resume();
+          await reader;
+          gate.restore();
+          jest.useRealTimers();
+        }
+      }
+    );
 
     it.each(['full-page', 'multi-query'])(
       'returns one document version during a concurrent %s retrieval',
@@ -385,7 +441,6 @@ describe('readFromPage Integration', () => {
           );
           expect(readResult).toMatchObject({
             title: 'title-old',
-            metadata: { title: 'title-old' },
           });
           expect(readResult.queries).toHaveLength(query?.length ?? 1);
           for (const result of readResult.queries) {
@@ -394,7 +449,6 @@ describe('readFromPage Integration', () => {
           }
           expect(refreshedResult).toMatchObject({
             title: 'title-new',
-            metadata: { title: 'title-new' },
           });
           expect(refreshedResult.queries[0].results[0]?.text).toContain('body-new');
         } finally {
@@ -424,6 +478,7 @@ describe('readFromPage Integration', () => {
     });
 
     afterEach(async () => {
+      jest.useRealTimers();
       await closeGlobalPool();
       process.env = suiteEnvironment;
       clearEnvironmentCache();
@@ -433,6 +488,7 @@ describe('readFromPage Integration', () => {
     it.each(['full-page', 'multi-query'])('invalidates a paused %s response', async shape => {
       const query = shape === 'multi-query' ? ['first query', 'second query'] : undefined;
       const input = { url: testUrl, query };
+      holdDeadlines();
       let dimension = 3;
       mockUndiciRequest.mockImplementation(async () => ({
         statusCode: 200,
@@ -460,6 +516,7 @@ describe('readFromPage Integration', () => {
           await handleReadFromPage({ url: `${testUrl}-other` }, logger)
         );
         expect(other.queries[0].results[0]?.text).toContain('body-other');
+        expect(await getDocument(normalizedTestUrl)).toBeNull();
 
         gate.resume();
         expect(await reader).toMatchObject({

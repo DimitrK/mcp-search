@@ -1,3 +1,4 @@
+import { BatchedSearchProvider } from '../../src/core/search/searchProvider';
 import { DuckDBInstance } from '@duckdb/node-api';
 import { once } from 'node:events';
 import { Client as HttpClient } from 'undici';
@@ -127,8 +128,9 @@ function embedder(serverUrl: string) {
     modelName: original.EMBEDDING_MODEL_NAME,
   });
 }
-function body(result: { content: Array<{ text: string }> }) {
-  return JSON.parse(result.content[0].text);
+function body(result: { content: [{ text: string }, ...unknown[]] }) {
+  const data = JSON.parse(result.content[0].text);
+  return { ...data, ...data.payload };
 }
 beforeEach(() => {
   configure();
@@ -167,7 +169,7 @@ test.each([200, 503])('40 MiB streamed HTTP %i stops at the wire limit', async s
   }, true);
   const result = await handleReadFromPage({ url }, logger);
   expect(body(result).error.code).toBe('limit_exceeded');
-  expect(result.content[0].text.length).toBeLessThan(200);
+  expect(result.content[0].text.length).toBeLessThan(1000);
   expect(result.content[0].text).not.toContain('cursor');
 });
 test.each([200, 404])(
@@ -336,7 +338,8 @@ test('unknown search needs separate permission, shares page and work budgets acr
       JSON.stringify({ items: [1, 2, 3].map(i => ({ link: page + '/' + i, title: 'title' })) })
     );
   });
-  const args = { query: 'needle', classification: 'public', ALLOW_SEARCH_DISCLOSURE: true };
+  const args = { query: 'needle' };
+  await expect(handleWebSearch({ ...args, classification: 'public' }, logger)).rejects.toThrow();
   expect(body(await handleWebSearch(args, logger)).error.code).toBe('disclosure_denied');
   expect(calls).toBe(0);
   configure({
@@ -394,7 +397,10 @@ test('legacy directory and unknown classification never reuse or write records, 
       { find: { pattern: 'needle' }, forceRefresh: true },
       {},
     ]) {
-      const result = await handleReadFromPage({ url, ...args, classification: 'public' }, logger);
+      await expect(
+        handleReadFromPage({ url, ...args, classification: 'public' }, logger)
+      ).rejects.toThrow();
+      const result = await handleReadFromPage({ url, ...args }, logger);
       expect(result.content[0].text).toContain('needle');
       expect(result.content[0].text).not.toContain('old secret');
       expect(getPageText(url)).toBeUndefined();
@@ -1011,8 +1017,10 @@ test('cached find charges the separate title alongside returned metadata', async
   const read = () =>
     handleReadFromPage({ url, find: { pattern: 'absent' }, includeMetadata: true }, logger);
   const response = body(await read());
-  expect(response).toMatchObject({ title, metadata: { title }, matches: [] });
-  const total = getPageText(url)!.bytes + textBytes(response);
+  expect(response).toMatchObject({ title, matches: [] });
+  expect(getPageText(url)?.metadata.title).toBe(title);
+  expect(response.payload).not.toHaveProperty('metadata');
+  const total = getPageText(url)!.bytes + textBytes(response.payload);
   expect(body(await withCall(read, undefined, { textBytes: total }))).toEqual(response);
   expect(body(await withCall(read, undefined, { textBytes: total - 1 })).error?.code).toBe(
     'limit_exceeded'
@@ -1406,12 +1414,25 @@ test('round a title cannot enter or leave a snapshot outside the text budget', a
       true
     )) + '/';
   configure({ ...trusted, ALLOW_RETENTION: 'true' });
-  const read = () => handleReadFromPage({ url, find: { pattern: 'needle' } }, logger);
-  const limited = () => withCall(read, undefined, { textBytes: 350 });
+  const read = (contextChars?: number) =>
+    handleReadFromPage({ url, find: { pattern: 'needle', contextChars } }, logger);
+  const limited = () => withCall(() => read(), undefined, { textBytes: 350 });
   expect(body(await limited()).error?.code).toBe('limit_exceeded');
   expect(getPageText(url)).toBeUndefined();
-  expect(body(await read()).title).toHaveLength(500);
+  // All 16 default contexts compete with the optional title for delivery.
+  // Check acquisition and replay independently of that output ceiling.
+  const wide = body(await read());
+  expect(wide.totalMatches).toBe(16);
+  expect(wide.matches.length).toBeGreaterThan(0);
+  expect(wide.delivery.outcome).toBe('truncated');
+  expect(getPageText(url)?.metadata.title).toHaveLength(500);
   expect(body(await limited()).error?.code).toBe('limit_exceeded');
+  const narrow = body(await read(0));
+  expect(narrow.title).toHaveLength(500);
+  expect(narrow.matches).toHaveLength(16);
+  expect(body(await withCall(() => read(0), undefined, { textBytes: 350 })).error?.code).toBe(
+    'limit_exceeded'
+  );
 });
 test('round in-flight acquisition cannot be retained across a configuration reset', async () => {
   const url =
@@ -1721,7 +1742,7 @@ test('cached headings spend text allowance even for a literal miss', async () =>
   const response = body(await read());
   const page = getPageText(url)!;
   expect(page.headings.map(h => h.text)).toEqual(['Topic']);
-  const withoutHeading = textBytes([page.text, page.metadata, page.note, response]);
+  const withoutHeading = textBytes([page.text, page.metadata, page.note, response.payload]);
   expect(body(await withCall(read, undefined, { textBytes: withoutHeading + 5 }))).toEqual(
     response
   );
@@ -1747,12 +1768,16 @@ test.each([
     CONCURRENCY: '1',
   });
   await authorizeEndpoints();
+  const provider = jest.spyOn(BatchedSearchProvider.prototype, 'search');
   for (const query of [
     ['one', 'two'],
     ['two', 'one'],
   ] as const) {
     await withCall(async () => {
+      provider.mockClear();
       const result = body(await handleWebSearch({ query, enableSimilaritySearch: false }, logger));
+      const batches = await Promise.all(provider.mock.results.map(call => call.value));
+      const internal = batches.flatMap(batch => batch.queries);
       expect(result.error?.code).toBe(sizes.bytes ? undefined : 'all_queries_failed');
       expect(result.queries).toHaveLength(2);
       query.forEach((name, i) => {
@@ -1760,8 +1785,11 @@ test.each([
         expect(entry.query).toBe(name);
         if (sizes[name] === 500) expect(entry.error.code).toBe('limit_exceeded');
         else {
-          expect(entry.result.raw.message).toHaveLength(300);
-          expect(Buffer.byteLength(JSON.stringify(entry))).toBe(702);
+          const charged = internal.find(row => row.query === name)!;
+          expect(charged.result?.raw).toMatchObject({ message: 'x'.repeat(300) });
+          expect(Buffer.byteLength(JSON.stringify(charged))).toBe(702);
+          expect(entry.result).toEqual({ provider: charged.result!.provider, items: [] });
+          expect(entry.result).not.toHaveProperty('raw');
         }
       });
       expect(scope().budget.used.textBytes).toBe(sizes.bytes);
@@ -2158,8 +2186,9 @@ test.each([false, true])(
     const { extraction, metadata } = await withCall(() => preparePage(html, url, true, 512));
     const result = body(await read());
     expect(result).toMatchObject({ title: 'Seven77', matches: [] });
-    expect(!!result.metadata).toBe(includeMetadata);
-    const total = textBytes(extraction) + textBytes(metadata) + textBytes(result);
+    expect(metadata.title).toBe('Seven77');
+    expect(result.payload).not.toHaveProperty('metadata');
+    const total = textBytes(extraction) + textBytes(metadata) + textBytes(result.payload);
     expect(body(await withCall(read, undefined, { textBytes: total }))).toEqual(result);
     expect(body(await withCall(read, undefined, { textBytes: total - 1 })).error.code).toBe(
       'limit_exceeded'
@@ -3154,7 +3183,7 @@ test('synchronous literal hits allocate no timers or cancellation listeners and 
   const page = getPageText(url)!;
   expect(page.responseBytes).toEqual({
     title: textBytes(response.title),
-    metadata: textBytes(response.metadata),
+    metadata: textBytes(page.metadata),
   });
   const controller = new AbortController();
   const timers = jest.spyOn(global, 'setTimeout');
@@ -3175,7 +3204,7 @@ test('synchronous literal hits allocate no timers or cancellation listeners and 
         expect(hit.matches).toEqual(response.matches);
         expect(scope().budget.used).toMatchObject({
           pages: 1,
-          textBytes: page.bytes + textBytes(hit),
+          textBytes: page.bytes + textBytes(hit.payload),
         });
         expect(body(await read()).error.code).toBe('limit_exceeded');
       },
