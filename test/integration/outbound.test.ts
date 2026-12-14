@@ -9,7 +9,7 @@ import { guardDelivery } from '../../src/transport/deliveryGuard';
 import { handleReadFromPage } from '../../src/handlers/readFromPage';
 import { GoogleClient } from '../../src/core/search/googleClient';
 import { serviceRequest } from '../../src/core/security/fetchGuard';
-import { withCall } from '../../src/core/security/budget';
+import { scope, withCall } from '../../src/core/security/budget';
 import * as documents from '../../src/core/vector/store/documents';
 import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
@@ -21,7 +21,8 @@ import { chromium, type Browser, type Route, type WebSocketRoute } from 'playwri
 import { clearEnvironmentCache } from '../../src/config/environment';
 import { fetchUrl } from '../../src/core/content/httpContentFetcher';
 import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPersist';
-import { renderSpa } from '../../src/core/content/extractors/spaExtractor';
+import * as spa from '../../src/core/content/extractors/spaExtractor';
+import { extractContent } from '../../src/core/content/pageProcessor';
 import { CredentialDetectedError } from '../../src/core/errors';
 import * as addresses from '../../src/core/security/publicHttpUrl';
 import { authorizeEndpoints } from '../../src/core/security/policy';
@@ -29,6 +30,7 @@ import { probeBrowser } from '../../src/core/security/capabilities';
 import { handleScreenshot } from '../../src/handlers/screenshot';
 import { handleWebSearch } from '../../src/handlers/webSearch';
 import { createLogger } from '../../src/utils/logger';
+import * as logging from '../../src/utils/logger';
 
 jest.mock('playwright', () => ({ chromium: { launch: jest.fn() } }));
 const original = process.env;
@@ -36,7 +38,14 @@ const credential = 'AKIA' + '1BCD'.repeat(4);
 const marker = 'syntheticRequestMarker';
 const query = marker + ' ' + credential;
 const submissions: string[][] = [];
+const observations: string[] = [];
+const transportLog = createLogger({
+  write(line) {
+    observations.push(line);
+  },
+});
 const denial = { code: 'credential_detected', recovery: 'none' };
+const fullDenial = { ...denial, message: 'Disclosure prohibited.' };
 const paths: string[] = [];
 const servers: Server[] = [];
 let origin: string;
@@ -58,6 +67,9 @@ async function listen(handler: import('node:http').RequestListener) {
 
 beforeEach(async () => {
   logs = '';
+  observations.length = 0;
+  jest.replaceProperty(logging, 'logger', transportLog);
+  jest.spyOn(logging, 'createChildLogger').mockReturnValue(logger);
   paths.length = 0;
   submissions.length = 0;
   links = [];
@@ -136,6 +148,7 @@ afterEach(async () => {
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
   await rm(directory, { force: true, recursive: true });
+  logs += observations.join('');
   expect(logs).not.toContain(credential);
   expect(logs).not.toContain(marker);
   expect(logs).not.toContain('reflected');
@@ -144,8 +157,12 @@ afterEach(async () => {
 });
 
 function expectDenial(result: unknown) {
-  expect(result).toMatchObject({ isError: true, structuredContent: { error: denial } });
+  expect(result).toMatchObject({
+    isError: true,
+    structuredContent: { error: fullDenial, payload: null, delivery: { outcome: 'withheld' } },
+  });
   expect(JSON.stringify(result)).not.toContain(credential);
+  expect(JSON.stringify(result)).not.toContain(marker);
 }
 
 test('direct initial URL, persistence, redirect and both revalidation headers are inspected', async () => {
@@ -269,14 +286,24 @@ test.each(['screenshot', 'spa'])(
     const b = await browser(() => b.send('/redirect', {}, 'GET', true));
     const url = origin + '/redirect';
     if (tool === 'screenshot') expectDenial(await handleScreenshot({ url }, logger));
-    else await expect(renderSpa('', { url }, 0)).rejects.toThrow(CredentialDetectedError);
+    else await expect(spa.renderSpa('', { url }, 0)).rejects.toThrow(CredentialDetectedError);
     expect(paths).toEqual(['/redirect']);
   }
 );
 
+test('inline extraction cannot turn a browser credential denial into raw fallback', async () => {
+  jest.spyOn(spa, 'extractWithSpa').mockRejectedValue(new CredentialDetectedError());
+  await expect(extractContent('<p>raw fallback</p>', origin)).rejects.toThrow(
+    CredentialDetectedError
+  );
+  expect(paths).toEqual([]);
+});
+
 test('SPA setContent inspects subresources', async () => {
   const b = await browser(() => b.send('/asset?key=' + credential));
-  await expect(renderSpa('', { url: origin + '/' }, 1000)).rejects.toThrow(CredentialDetectedError);
+  await expect(spa.renderSpa('', { url: origin + '/' }, 1000)).rejects.toThrow(
+    CredentialDetectedError
+  );
   expect(paths).toEqual([]);
 });
 
@@ -284,19 +311,26 @@ test('SPA enrichment preserves the credential denial through the extraction work
   const b = await browser(() => b.ws(credential));
   links = [origin + '/shell'];
   const result = await handleWebSearch({ query: 'needle', minimal: true }, logger);
-  expect(JSON.parse(result.content[0].text).queries[0].result.items[0].error).toEqual(denial);
+  const body = JSON.parse(result.content[0].text);
+  expect(body).toEqual(result.structuredContent);
+  expect(body.delivery).toMatchObject({ outcome: 'withheld', withheldSources: 1 });
+  expect(body.security.sources).toMatchObject([{ decision: 'deny', error: fullDenial }]);
+  expect(body.payload.queries[0].result.items).toEqual([]);
   expect(b.close).toHaveBeenCalled();
   expect(b.connectToServer).not.toHaveBeenCalled();
   expect(paths).toEqual(['/search', '/shell']);
 });
 
 test('late search credential stops the whole batch and arguments cannot disable enforcement', async () => {
-  expectDenial(
-    await handleWebSearch(
+  await expect(
+    handleWebSearch(
       { query: ['safe', query], OUTBOUND_INSPECTION_MODE: 'observe', mode: 'observe' },
       logger
     )
-  );
+  ).rejects.toMatchObject({
+    issues: [{ code: 'unrecognized_keys', keys: ['OUTBOUND_INSPECTION_MODE', 'mode'] }],
+  });
+  expectDenial(await handleWebSearch({ query: ['safe', query] }, logger));
   const provider = new GoogleClient(
     original.SEARCH_ENGINE_API_KEY!,
     original.GOOGLE_SEARCH_ENGINE_ID!,
@@ -322,9 +356,9 @@ test('literal credentials can use an eligible snapshot but cannot initiate a fet
   expectDenial(await handleReadFromPage({ url, find }, logger));
   expect(paths).toEqual([]);
   const first = await handleReadFromPage({ url, find: { pattern: 'needle' } }, logger);
-  expect(JSON.parse(first.content[0].text).matches).toHaveLength(1);
+  expect(JSON.parse(first.content[0].text).payload.matches).toHaveLength(1);
   const local = await handleReadFromPage({ url, find }, logger);
-  expect(JSON.parse(local.content[0].text).matches).toHaveLength(1);
+  expect(JSON.parse(local.content[0].text).payload.matches).toHaveLength(1);
   expectDenial(await handleReadFromPage({ url, find, forceRefresh: true }, logger));
   expect(paths).toEqual(['/literal']);
 });
@@ -333,7 +367,11 @@ test('observation transmits the unchanged search query and sanitizes provider di
   delete process.env.OUTBOUND_INSPECTION_MODE;
   clearEnvironmentCache();
   await authorizeEndpoints();
-  await handleWebSearch({ query, mode: 'enforce' }, logger);
+  await expect(handleWebSearch({ query, mode: 'enforce' }, logger)).rejects.toMatchObject({
+    issues: [{ code: 'unrecognized_keys', keys: ['mode'] }],
+  });
+  expect(submissions).toEqual([]);
+  await handleWebSearch({ query }, logger);
   expect(submissions).toEqual([[query]]);
   expect(logs).toContain('"counts":{"aws_access_key":1}');
 });
@@ -419,6 +457,16 @@ test('retained chunks and direct queries stop before the provider, including a l
   expect(paths).toEqual([]);
 });
 
+test('a credential outside the selected prefix stays local without blocking the safe prefix', async () => {
+  const provider = embedder();
+  const embed = jest.spyOn(provider, 'embed').mockResolvedValue([[1, 0]]);
+  await new EmbeddingIntegrationService(provider).storeWithEmbeddings(origin, chunks, {
+    maxEmbeddedChunks: 1,
+  });
+  expect(embed.mock.calls).toEqual([[['safe']]]);
+  expect(paths).toEqual([]);
+});
+
 test('direct HTTP provider preflights every batch and the transport checks parsed inputs', async () => {
   await expect(embedder().embed(['safe', query])).rejects.toThrow(CredentialDetectedError);
   await expect(
@@ -469,16 +517,56 @@ test.each([
     clearEnvironmentCache();
     await authorizeEndpoints();
     const embed = jest.spyOn(HttpEmbeddingProvider.prototype, 'embed');
-    const result = await handleReadFromPage({ url: origin + '/article', query: input }, logger);
+    const result = await withCall(async () => {
+      const read = await handleReadFromPage({ url: origin + '/article', query: input }, logger);
+      expect(scope().budget.used).toMatchObject({
+        embeddingInputs: 0,
+        queries: Array.isArray(input) ? input.length : Number(!!input),
+        resultBytes: Buffer.byteLength(JSON.stringify(read)),
+      });
+      return read;
+    });
     const page = JSON.parse(result.content[0].text);
-    expect(page.embeddingError).toEqual(denial);
-    expect(page.note).toBeUndefined();
-    expect(page.retrieval.semanticCoverage).toBe('none');
-    expect(result.content[0].text).not.toContain('embedding_unavailable');
-    expect(page.queries[0].results).toContainEqual(
+    expect(page).toEqual(result.structuredContent);
+    expect(page.retrieval.error).toEqual(fullDenial);
+    expect(page).not.toHaveProperty('embeddingError');
+    expect(page.payload.note).toBeUndefined();
+    expect(page.retrieval).toMatchObject(
+      input
+        ? {
+            method: 'lexical',
+            semanticCoverage: 'failed',
+            lexicalCoverage: 'complete',
+            embeddedChunks: 0,
+          }
+        : { method: 'document', semanticCoverage: 'not_run', lexicalCoverage: 'not_run' }
+    );
+    expect(result.content[0].text).not.toContain('semantic_coverage_partial');
+    expect(result.content[0].text).not.toContain('"code":"embedding_unavailable"');
+    const { queries, warnings } = page.payload;
+    expect(queries[0].results).toContainEqual(
       expect.objectContaining({ text: expect.stringContaining(credential) })
     );
-    if (input) expect(page.queries[0].outcome).toBe('lexical_match');
+    if (input) {
+      expect(warnings).toEqual(['embedding_unavailable']);
+      expect(queries[0]).toMatchObject({
+        outcome: 'lexical_match',
+        method: 'lexical',
+        warnings,
+      });
+      if (Array.isArray(input)) {
+        expect(queries[1]).toEqual({
+          query: 'missing',
+          results: [],
+          outcome: 'not_attempted',
+          method: 'lexical',
+          note: 'embedding_unavailable',
+          warnings,
+        });
+      }
+    } else {
+      expect(result.content[0].text).not.toContain('embedding_unavailable');
+    }
     expect(embed).not.toHaveBeenCalled();
     expect(paths).toEqual(['/article']);
   }
@@ -487,11 +575,24 @@ test.each([
 test('enrichment reports the blocked link and preserves an independently permitted lexical result', async () => {
   links = [origin + '/unsafe?k=' + credential, origin + '/article'];
   const result = await handleWebSearch({ query: 'needle', minimal: true }, logger);
-  const items = JSON.parse(result.content[0].text).queries[0].result.items;
-  expect(items[0].error).toEqual(denial);
+  const body = JSON.parse(result.content[0].text);
+  expect(body).toEqual(result.structuredContent);
+  expect(body.delivery).toMatchObject({ withheldSources: 1, returnedSources: 1 });
+  expect(body.delivery.conditions).toEqual(['withheld']);
+  const blocked = body.security.sources.find(
+    (source: { decision: string }) => source.decision === 'deny'
+  );
+  expect(blocked.error).toEqual(fullDenial);
+  expect(blocked).not.toHaveProperty('embeddingError');
+  expect(result.content[0].text).not.toContain(links[0]);
+  const items = body.payload.queries[0].result.items;
+  expect(items).toHaveLength(1);
+  expect(items[0].link).toBe(links[1]);
   expect(items[0]).not.toHaveProperty('embeddingError');
-  expect(items[1].embeddingError).toEqual(denial);
-  expect(items[1].inPageMatchingReferences.relevantChunks[0].text).toContain('needle');
+  expect(items[0].error).toEqual(denial);
+  expect(items[0].retrieval).toEqual({ outcome: 'lexical_match', method: 'lexical' });
+  expect(items[0].warnings).toEqual(['embedding_unavailable']);
+  expect(items[0].inPageMatchingReferences.relevantChunks[0].text).toContain('needle');
   expect(paths).toEqual(['/search', '/article']);
 });
 
@@ -500,8 +601,13 @@ test('304 delivery claim cannot authorize embedding cached rows or a quarantined
   await seed(url);
   const result = await handleReadFromPage({ url }, logger);
   const page = JSON.parse(result.content[0].text);
-  expect(page.retrieval.semanticCoverage).toBe('full');
-  const rows = page.queries[0].results;
+  expect(page.retrieval).toEqual({
+    method: 'document',
+    semanticCoverage: 'not_run',
+    lexicalCoverage: 'not_run',
+  });
+  const rows = page.payload.queries[0].results;
+  expect(rows.map((row: { text: string }) => row.text)).toEqual(chunks.map(chunk => chunk.text));
   const integration = new EmbeddingIntegrationService(embedder());
   await expect(
     integration.storeWithEmbeddings(
@@ -525,10 +631,11 @@ test('observation sends the actual extracted chunk and standalone query unchange
   await authorizeEndpoints();
   const url = origin + '/article';
   const page = JSON.parse((await handleReadFromPage({ url }, logger)).content[0].text);
-  expect(page.warnings).toContain('embedding_unavailable');
+  expect(page.payload.warnings).toContain('embedding_unavailable');
+  expect(page.retrieval.error).toBeUndefined();
   expect(page.embeddingError).toBeUndefined();
   expect(submissions[0]).toEqual(
-    page.queries[0].results.map((chunk: { text: string }) => chunk.text)
+    page.payload.queries[0].results.map((chunk: { text: string }) => chunk.text)
   );
   expect(submissions[0][0]).toContain(credential);
   await seed(url);
@@ -536,5 +643,18 @@ test('observation sends the actual extracted chunk and standalone query unchange
   await manager.searchMultiple([query], url, 1);
   await manager.close();
   expect(submissions[1]).toEqual([query]);
-  expect(logs).toContain('outbound_inspection');
+  // Two submissions, each inspected before batching and at HTTP admission.
+  expect(observations.map(line => JSON.parse(line))).toEqual(
+    Array(4).fill({ level: 30, reason: 'outbound_inspection', counts: { aws_access_key: 1 } })
+  );
+  expect(logs.match(/outbound_inspection/g)).toHaveLength(2);
+});
+
+const browserTest = process.env.SCREENSHOT_BROWSER_TEST === '1' ? test : test.skip;
+browserTest('sandboxed Chromium blocks credential redirects before the second hop', async () => {
+  const real = jest.requireActual<typeof import('playwright')>('playwright').chromium;
+  jest.mocked(chromium.launch).mockImplementation(options => real.launch(options));
+  await probeBrowser();
+  expectDenial(await handleScreenshot({ url: origin + '/redirect' }, logger));
+  expect(paths).toEqual(['/redirect']);
 });
