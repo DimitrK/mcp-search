@@ -281,24 +281,29 @@ async function rankTransient(chunks: RelevantChunkType[], settlement: Settlement
     };
     const shared =
       queries.length > 1
-        ? prepare(await settlement.embedDocuments(() => provider.embed(texts)))
+        ? prepare(
+            await settlement.embedDocuments(onBatch => provider.embed(texts, 0, undefined, onBatch))
+          )
         : undefined;
-    return await settleQueries(settlement, async query => {
+    let embeddedChunks = shared?.docs.length ?? 0;
+    const ranked = await settleQueries(settlement, async query => {
       const [queryVector, ...mixed] = shared
         ? await provider.embed([query], 1, shared.dimension)
         : await provider.embed([query, ...texts], 1);
       const { docs, dimension, squaredNorms } = shared ?? prepare(mixed);
       const q = unitVector(queryVector, dimension);
       const squaredNorm = dot(q, q);
-      return chunks
-        .map((chunk, j) => ({
-          ...chunk,
-          score: boundedCosine(dot(q, docs[j]) / Math.sqrt(squaredNorm * squaredNorms[j])),
+      embeddedChunks = docs.length;
+      return docs
+        .map((doc, j) => ({
+          ...chunks[j],
+          score: boundedCosine(dot(q, doc) / Math.sqrt(squaredNorm * squaredNorms[j])),
         }))
         .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
         .sort((a, b) => b.score - a.score)
         .slice(0, max);
     });
+    return { ...ranked, embeddedChunks };
   } finally {
     await provider.close();
   }
@@ -435,7 +440,7 @@ async function retrieve(
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let eligible: RelevantChunkType[] | undefined;
   let semantic: SemanticAttempts = [];
-  let capacityLimited = false;
+  let mixedQuery = false;
   let unconfigured = false;
   let embeddedChunks = 0;
   let unembedded: Set<string> | undefined;
@@ -517,14 +522,12 @@ async function retrieve(
           checkDeadline();
           manager = await SimilaritySearchManager.create(log, { correlationId });
           if (!manager) throw new EmbeddingError('unavailable');
-          const store = () =>
-            manager!.storeWithEmbeddings(url, chunks, {
-              correlationId,
-              document: fields,
-              maxEmbeddedChunks,
-            });
-          if (queries.length) await settlement.embedDocuments(store);
-          else await store();
+          await manager.storeWithEmbeddings(url, chunks, {
+            correlationId,
+            document: fields,
+            maxEmbeddedChunks,
+            settlement: queries.length ? settlement : undefined,
+          });
           admitRecord(key, fields.content_hash);
           generation = indexGeneration(url);
         } catch (cause) {
@@ -534,8 +537,10 @@ async function retrieve(
         }
       } else {
         eligible = local;
-        capacityLimited = !!page.provenance?.embed && maxEmbeddedChunks < local.length;
         if (canEmbed && queries.length) {
+          // A failed single mixed POST is still a query failure. Preserve its
+          // lexical outcome when the entire document was admitted.
+          mixedQuery = queries.length === 1 && maxEmbeddedChunks === local.length;
           try {
             const selected = local.slice(0, maxEmbeddedChunks);
             const ranked = await withEmbeddingSource(
@@ -544,10 +549,9 @@ async function retrieve(
               () => rankTransient(selected, settlement, input.maxResults)
             );
             semantic = ranked.attempts;
-            if (semantic.some(Boolean)) {
-              embeddedChunks = maxEmbeddedChunks;
-              unembedded = new Set(local.slice(maxEmbeddedChunks).map(row => row.id));
-            }
+            embeddedChunks = ranked.embeddedChunks;
+            if (embeddedChunks)
+              unembedded = new Set(local.slice(embeddedChunks).map(row => row.id));
           } catch (cause) {
             embeddingFailed(cause);
           }
@@ -618,8 +622,7 @@ async function retrieve(
     const results: Matches = requested.length
       ? requested.map(({ query, index }) =>
           resolveQuery(query, semantic[index], index < 0 ? undefined : eligible, input.maxResults, {
-            isUnconfigured:
-              !!denial || (policy.embed && (indexed || capacityLimited) && embeddedChunks === 0),
+            isUnconfigured: !!denial || (policy.embed && !mixedQuery && embeddedChunks === 0),
             unembedded,
           })
         )
@@ -668,7 +671,7 @@ async function retrieve(
           lexicalCoverage: 'complete',
           semanticCoverage: denial
             ? 'failed'
-            : partial || (capacityLimited && results.some(q => q.results.length))
+            : partial
               ? 'partial'
               : !policy.embed
                 ? 'not_run'

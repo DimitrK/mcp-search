@@ -117,6 +117,7 @@ export const Retrieval = z
       r.semanticCoverage !== 'partial' ||
       (r.totalChunks !== undefined &&
         r.embeddedChunks !== undefined &&
+        r.embeddedChunks > 0 &&
         r.embeddedChunks < r.totalChunks)
   );
 export type RetrievalInfo = z.infer<typeof Retrieval>;
@@ -264,6 +265,7 @@ export const item = z
               ? r.lexicalCoverage === 'complete' &&
                 r.totalChunks !== undefined &&
                 r.embeddedChunks !== undefined &&
+                r.embeddedChunks > 0 &&
                 r.embeddedChunks < r.totalChunks
               : r.lexicalCoverage === undefined &&
                 r.totalChunks === undefined &&
@@ -329,6 +331,11 @@ export const Result = z
   })
   .refine(({ payload, retrieval, delivery }) => {
     if (!payload || !('lastCrawled' in payload)) return true;
+    if (
+      retrieval?.embeddedChunks === 0 &&
+      delivery.conditions?.includes('semantic_coverage_partial')
+    )
+      return false;
     const partial =
       retrieval?.semanticCoverage === 'partial' ||
       delivery.conditions?.includes('semantic_coverage_partial');

@@ -500,6 +500,7 @@ export class Settlement {
   private readonly ranks: number[] = [];
   private issued?: Slot[];
   private output: number[] = [];
+  private documentTimedOut = false;
 
   reserveLexical(bytes: number[]) {
     this.output = bytes;
@@ -513,7 +514,10 @@ export class Settlement {
 
   // Common document work belongs to the page. Keep its actual POST debits
   // there, but expire it before the time reserved for lexical publication.
-  async embedDocuments<T>(work: () => Promise<T>) {
+  async embedDocuments(
+    work: (onBatch: (batch: number[][]) => void) => Promise<number[][]>,
+    store?: (vectors: number[][]) => Promise<void>
+  ) {
     const { end, budget, signal, page } = this.parent;
     const ms = Math.floor(end - performance.now()) - lexicalReserveMs();
     if (ms <= 0) throw new TimeoutError('timeout', 0);
@@ -525,17 +529,38 @@ export class Settlement {
       0
     );
     budget.reserveOutput(required);
+    // The timer can reject before the pending POST unwinds. Keep references
+    // to paid vectors here so storage can still use their original debits.
+    const completed: number[][] = [];
+    let storing = false;
     try {
       return await timed(
         budget,
         ms,
-        () => {
+        async () => {
           scope().documentEmbedding = true;
-          return work();
+          const vectors = await work(batch => completed.push(...batch));
+          checkDeadline();
+          storing = true;
+          await store?.(vectors);
+          return vectors;
         },
         signal,
         page
       );
+    } catch (error) {
+      // Never replay a write that started before the document clock expired.
+      const expired = error instanceof TimeoutError;
+      if (
+        storing ||
+        !completed.length ||
+        (!expired && !(error instanceof ControlError && error.reason === 'limit_exceeded'))
+      )
+        throw error;
+      checkDeadline();
+      this.documentTimedOut = expired;
+      await store?.(completed);
+      return completed;
     } finally {
       budget.reserveOutput(0);
     }
@@ -638,8 +663,12 @@ export class Settlement {
     // Concurrent batches can all expire together. Leave room for their
     // releases without taking time away from short rate windows.
     const publish = Math.min(500, Math.ceil(remaining / 10));
+    // After document expiry the original reserve is all that remains.
+    // Apply the same lexical fraction to the time left for this page.
     const reserve = page
-      ? lexicalReserveMs()
+      ? this.documentTimedOut
+        ? Math.min(lexicalReserveMs(), Math.ceil(remaining / 4))
+        : lexicalReserveMs()
       : concurrency === 1
         ? publish
         : Math.max(publish, Math.min(700, remaining - 2000));

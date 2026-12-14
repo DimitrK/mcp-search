@@ -2,7 +2,7 @@ import { inspectOutbound } from '../../security/outbound/inspector';
 import { validateVector } from '../validateVector';
 import { chargeEmbeddingBatch } from '../../content/chunkBudget';
 import { EmbeddingProvider, EmbeddingProviderConfig } from '../embeddingProvider';
-import { EmbeddingError } from '../../../mcp/errors';
+import { EmbeddingError, TimeoutError } from '../../../mcp/errors';
 import { withTiming, createChildLogger, generateCorrelationId } from '../../../utils/logger';
 import { serviceRequest } from '../../security/fetchGuard';
 import { embeddingUrl } from '../../security/policy';
@@ -77,7 +77,12 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   /**
    * Generate embeddings for an array of texts using batching
    */
-  async embed(texts: string[], queryCount = 0, indexDimension?: number): Promise<number[][]> {
+  async embed(
+    texts: string[],
+    queryCount = 0,
+    indexDimension?: number,
+    onBatch?: (batch: number[][]) => void
+  ): Promise<number[][]> {
     requireLimit(Number.isSafeInteger(queryCount) && queryCount >= 0 && queryCount <= texts.length);
     if (texts.length === 0) {
       return [];
@@ -92,15 +97,28 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
       if (texts.length > this.batchSize) inspectOutbound(texts, log);
       const results: number[][] = [];
       for (const batch of this.createBatches(texts)) {
-        const batchResult = await withTiming(log, 'embedding.batch', () =>
-          this.embedBatch(
-            batch,
-            Math.min(batch.length, Math.max(0, queryCount - results.length)),
-            indexDimension
+        let batchResult: number[][];
+        try {
+          batchResult = await withTiming(log, 'embedding.batch', () =>
+            this.embedBatch(
+              batch,
+              Math.min(batch.length, Math.max(0, queryCount - results.length)),
+              indexDimension
+            )
+          );
+        } catch (error) {
+          // A query alone cannot rank anything. Never mask a policy denial.
+          if (
+            results.length <= queryCount ||
+            error instanceof TimeoutError ||
+            (error instanceof ControlError && error.reason !== 'limit_exceeded')
           )
-        );
+            throw error;
+          break;
+        }
         chargeEmbeddingBatch(batchResult, results.length === 0);
         results.push(...batchResult);
+        onBatch?.(batchResult);
       }
       return results;
     });
@@ -178,7 +196,12 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
         throw new EmbeddingError('HTTP ' + response.statusCode, 'http');
       return (await response.body.json()) as EmbeddingResponse;
     } catch (error) {
-      if (error instanceof ControlError || error instanceof EmbeddingError) throw error;
+      if (
+        error instanceof ControlError ||
+        error instanceof EmbeddingError ||
+        (error instanceof TimeoutError && scope().documentEmbedding)
+      )
+        throw error;
       throw new EmbeddingError('Request failed', 'http');
     }
   }

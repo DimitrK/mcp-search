@@ -6,12 +6,14 @@ export abstract class EmbeddingProvider {
    * Generate embeddings for an array of texts
    * @param texts Array of text strings to embed
    * @param queryCount Leading query inputs to debit on each submission
-   * @returns Promise resolving to array of embedding vectors (numbers[][])
+   * @param onBatch Receives each validated, paid batch before the next submission
+   * @returns Vectors in input order, possibly a prefix if a later document batch fails
    */
   abstract embed(
     texts: string[],
     queryCount?: number,
-    indexDimension?: number
+    indexDimension?: number,
+    onBatch?: (batch: number[][]) => void
   ): Promise<number[][]>;
 
   /**

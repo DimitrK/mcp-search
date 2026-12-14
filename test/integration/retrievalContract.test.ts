@@ -9,7 +9,13 @@ import { GoogleClient } from '../../src/core/search/googleClient';
 import { scope, withCall } from '../../src/core/security/budget';
 import { authorizeEndpoints, invalidateRecord } from '../../src/core/security/policy';
 import * as addresses from '../../src/core/security/publicHttpUrl';
-import { replaceChunksForUrl, similaritySearch } from '../../src/core/vector/store/chunks';
+import {
+  getAllChunksByUrl,
+  replaceChunksForUrl,
+  similaritySearch,
+} from '../../src/core/vector/store/chunks';
+import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
+import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
 import { promisifyAll, promisifyRun } from '../../src/core/vector/store/connection';
 import { unitVector } from '../../src/core/vector/validateVector';
 import { getDocument } from '../../src/core/vector/store/documents';
@@ -55,7 +61,12 @@ afterEach(async () => {
   await rm(data, { recursive: true, force: true });
 });
 
-async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}, vector = [1, 0]) {
+async function fixture(
+  route: Route,
+  settings: NodeJS.ProcessEnv = {},
+  vector = [1, 0],
+  article = 'needle sibling '.repeat(14)
+) {
   const posts: string[] = [];
   const searches: string[] = [];
   const responses: number[] = [];
@@ -65,9 +76,7 @@ async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}, vector = 
       return res.writeHead(304).end();
     }
     responses.push(200);
-    res
-      .writeHead(200, { etag: '"contract"' })
-      .end('<article>' + 'needle sibling '.repeat(14) + '</article>');
+    res.writeHead(200, { etag: '"contract"' }).end('<article>' + article + '</article>');
   });
   const url = page + '/article';
   const validate = addresses.assertPublicHttpUrl;
@@ -150,6 +159,151 @@ async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}, vector = 
   }
   return { read, replies, posts, searches, url, index, responses };
 }
+
+describe('document batch recovery', () => {
+  async function article(count: number, size: number, route: Route = 'fresh') {
+    const rows = Array.from(
+      { length: count },
+      (_, i) => `Row ${i + 1} contains the ${i === count - 1 ? 'saffron' : 'ordinary'} sample text.`
+    );
+    const { url, posts, replies } = await fixture(
+      route,
+      { EMBEDDING_BATCH_SIZE: String(size), EMBEDDING_TOKENS_SIZE: '16', CONCURRENCY: '2' },
+      [0, 1, 0],
+      rows.map(row => '<p>' + row + '</p>').join('')
+    );
+    replies.set('absent', [[0, 0, 1]]);
+    replies.set('cobalt', [[1, 0, 0]]);
+    replies.set(rows[3], [[1, 0, 0]]);
+    replies.set('saffron', [[0, 0, 1]]);
+    async function read(first = 'absent') {
+      const reply = await handleReadFromPage(
+        { url, query: [first, 'saffron'], maxResults: 1 },
+        logger
+      );
+      const body = JSON.parse(reply.content[0].text);
+      expect(body).toEqual(reply.structuredContent);
+      expect(body.error).toBeUndefined();
+      return body;
+    }
+    return { rows, url, posts, replies, read };
+  }
+
+  test.each(['fresh', 'transient'] as const)(
+    '%s keeps 16/24 after a third batch failure',
+    async route => {
+      const { rows, url, replies, read } = await article(24, 8, route);
+      replies.set(rows[16], [400]);
+      const body = await read();
+      expect(body.retrieval).toMatchObject({
+        semanticCoverage: 'partial',
+        totalChunks: 24,
+        embeddedChunks: 16,
+      });
+      expect(body.delivery.conditions).toContain('semantic_coverage_partial');
+      expect(body.payload.note).toContain('semantic_coverage_partial');
+      expect(body.payload.queries).toMatchObject([
+        { outcome: 'not_attempted', note: 'semantic_coverage_partial', results: [] },
+        { outcome: 'lexical_match', results: [{ text: rows[23], score: 0.5 }] },
+      ]);
+      if (route === 'fresh') {
+        expect(await getAllChunksByUrl(url)).toMatchObject(
+          rows.map((text, i) => ({ text, embedded: i < 16 }))
+        );
+      }
+    }
+  );
+
+  test('a first batch failure reports 0/24 without claiming absence or partial coverage', async () => {
+    const { rows, replies, read, posts } = await article(24, 8);
+    replies.set(rows[0], [400]);
+    const body = await read();
+    expect(posts).toEqual(rows.slice(0, 8));
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'failed',
+      totalChunks: 24,
+      embeddedChunks: 0,
+      error: { code: 'embedding_unavailable' },
+    });
+    expect(body.payload.queries).toMatchObject([
+      { outcome: 'not_attempted', note: 'embedding_unavailable', results: [] },
+      { outcome: 'lexical_match', results: [{ text: rows[23], score: 0.5 }] },
+    ]);
+    expect(JSON.stringify(body)).not.toContain('semantic_coverage_partial');
+    expect(body.delivery.conditions ?? []).not.toContain('no_relevant_content');
+  });
+
+  test('zero document capacity with a lexical hit is failed, never partial', async () => {
+    const { read, posts } = await article(24, 8);
+    const body = await withCall(() => read(), undefined, { embeddingInputs: 2 });
+    expect(posts).toEqual([]);
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'failed',
+      embeddedChunks: 0,
+      error: { code: 'embedding_unavailable' },
+    });
+    expect(JSON.stringify(body)).not.toContain('semantic_coverage_partial');
+  });
+
+  test('a stalled second of five batches still ranks row 4 and finds row 30 lexically', async () => {
+    const { rows, replies, read, posts } = await article(30, 6);
+    replies.set(rows[6], ['stall']);
+    await withCall(
+      async () => {
+        const body = await read('cobalt');
+        expect(body.payload.queries).toMatchObject([
+          { query: 'cobalt', outcome: 'semantic_match', results: [{ text: rows[3], score: 1 }] },
+          { query: 'saffron', outcome: 'lexical_match', results: [{ text: rows[29], score: 0.5 }] },
+        ]);
+        expect(body.retrieval).toMatchObject({
+          semanticCoverage: 'partial',
+          totalChunks: 30,
+          embeddedChunks: 6,
+        });
+        expect(posts.slice(0, 12)).toEqual(rows.slice(0, 12));
+        expect(posts.slice(12).sort()).toEqual(['cobalt', 'saffron']);
+        expect(scope().budget.used).toMatchObject({ queries: 2, embeddingInputs: 14 });
+      },
+      undefined,
+      { pageMs: 4000 }
+    );
+  });
+
+  test('a retry leaves the last batch unsent and stored vectors are paid once', async () => {
+    const { url, posts, replies } = await fixture('fresh');
+    const provider = new HttpEmbeddingProvider({
+      type: 'http',
+      serverUrl: process.env.EMBEDDING_SERVER_URL,
+      apiKey: process.env.EMBEDDING_SERVER_API_KEY,
+      modelName: process.env.EMBEDDING_MODEL_NAME,
+      batchSize: 2,
+    });
+    const chunks = ['a', 'b', 'c', 'd', 'e', 'f'].map(text => ({
+      id: text,
+      text,
+      tokens: 1,
+      sectionPath: [],
+      overlapTokens: 0,
+    }));
+    replies.set('c', [503, [1, 0]]);
+    await withCall(
+      async () => {
+        await new EmbeddingIntegrationService(provider).storeWithEmbeddings(url, chunks);
+        expect(posts).toEqual(['a', 'b', 'c', 'd', 'c', 'd']);
+        expect(scope().budget.used).toMatchObject({
+          embeddingInputs: 6,
+          chunks: 6,
+          textBytes: 6 + Buffer.byteLength('[[1,0],[1,0],[1,0],[1,0]]'),
+        });
+        expect(await getAllChunksByUrl(url)).toMatchObject(
+          chunks.map(({ text }, i) => ({ text, embedded: i < 4 }))
+        );
+      },
+      undefined,
+      { embeddingInputs: 6 }
+    );
+  });
+});
 
 const fallback = {
   outcome: 'lexical_match',

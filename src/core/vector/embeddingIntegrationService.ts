@@ -9,7 +9,7 @@ import {
   eligibleRecord,
   indexGeneration,
 } from '../security/policy';
-import { checkDeadline, withCall, scope } from '../security/budget';
+import { checkDeadline, withCall, scope, type Settlement } from '../security/budget';
 import { ControlError, CredentialDetectedError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
 import {
@@ -52,6 +52,7 @@ export async function unconfiguredChunks(url: string, opts?: { correlationId?: s
 
 export interface StoreWithEmbeddingsOptions {
   maxEmbeddedChunks?: number;
+  settlement?: Settlement;
   correlationId?: string;
   document?: Omit<DocumentRow, 'url' | 'last_crawled'>;
 }
@@ -107,52 +108,59 @@ export class EmbeddingIntegrationService {
         const chunkRows = prepareEmbeddingRows(chunks);
         const selected = chunkRows.slice(0, opts?.maxEmbeddedChunks);
         const chunkTexts = selected.map(chunk => chunk.text);
-        let embeddings: number[][];
+        const { settlement, ...storage } = opts ?? {};
+        const embed = async (onBatch?: (batch: number[][]) => void) => {
+          try {
+            return await withTiming(
+              log,
+              'embedding-integration.embed',
+              () =>
+                withEmbeddingSource(url, chunkTexts, () =>
+                  onBatch
+                    ? this.embeddingProvider.embed(chunkTexts, 0, undefined, onBatch)
+                    : this.embeddingProvider.embed(chunkTexts)
+                ),
+              { chunkCount: chunkTexts.length, provider: this.embeddingProvider.getModelName() }
+            );
+          } catch (error) {
+            if (error instanceof CredentialDetectedError) throw error;
+            log.error({ reason: 'embedding_unavailable' }, 'Failed to generate embeddings');
+            throw error;
+          }
+        };
+        const store = async (embeddings: number[][]) => {
+          if (selected.length && !embeddings.length)
+            throw new EmbeddingError('embedding_unavailable');
+          const modelName = this.embeddingProvider.getModelName();
+          const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
 
-        try {
-          embeddings = await withTiming(
-            log,
-            'embedding-integration.embed',
-            () =>
-              withEmbeddingSource(url, chunkTexts, () => this.embeddingProvider.embed(chunkTexts)),
-            {
-              chunkCount: chunkTexts.length,
-              provider: this.embeddingProvider.getModelName(),
-            }
-          );
-        } catch (error) {
-          if (error instanceof CredentialDetectedError) throw error;
-          log.error({ reason: 'embedding_unavailable' }, 'Failed to generate embeddings');
-          throw error;
-        }
-
-        const modelName = this.embeddingProvider.getModelName();
-        const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
-
-        selected.forEach((row, index) => {
-          validateVector(embeddings[index], dimension);
-          row.embedding = embeddings[index];
-        });
-
-        try {
-          requireIndex();
-          await replaceChunksForUrl(url, chunkRows, {
-            ...opts,
-            correlationId,
-            embeddingConfig: { modelName, dimension },
+          embeddings.forEach((vector, index) => {
+            validateVector(vector, dimension);
+            selected[index].embedding = vector;
           });
-          log.info(
-            {
-              storedChunks: chunkRows.length,
-              dimension,
-              modelName,
-            },
-            'Successfully stored chunks with embeddings'
-          );
-        } catch (error) {
-          log.error({ reason: 'failed' }, 'Failed to store chunks in database');
-          throw error;
-        }
+
+          try {
+            requireIndex();
+            await replaceChunksForUrl(url, chunkRows, {
+              ...storage,
+              correlationId,
+              embeddingConfig: { modelName, dimension },
+            });
+            log.info(
+              {
+                storedChunks: chunkRows.length,
+                dimension,
+                modelName,
+              },
+              'Successfully stored chunks with embeddings'
+            );
+          } catch (error) {
+            log.error({ reason: 'failed' }, 'Failed to store chunks in database');
+            throw error;
+          }
+        };
+        if (settlement) await settlement.embedDocuments(embed, store);
+        else await store(await embed());
       });
     });
   }
