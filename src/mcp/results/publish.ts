@@ -248,15 +248,22 @@ export function remainingWire(frame: Plan): number {
   );
 }
 
-function share(total: number, count: number, rank: number): number {
+export function share(total: number, count: number, rank: number): number {
   return Math.floor(total / count) + Number(rank < total % count);
 }
 
 // On a tight read, the frame already contains every query outcome. Hold
 // each affordable first scalar (including its chunk) before dividing the
 // remaining wire. Source and evidence grants still use the original ranks.
-export function openingCapacities(frame: Plan, ranks: (number | undefined)[], prices: number[]) {
-  let wire = remainingWire(frame);
+export function openingCapacities(
+  frame: Plan,
+  ranks: (number | undefined)[],
+  prices: number[],
+  omissions: number[]
+) {
+  // Opening a row replaces its omission note. Reserve all explanations
+  // before spending the balance on scalars and optional score fields.
+  let wire = remainingWire(frame) - omissions.reduce((sum, n) => sum + n, 0);
   const admitted = new Map<number, number>();
   // A scalar needs one token on each ledger, even when wire is plentiful.
   const probe = grants(ranks, () => wire);
@@ -264,8 +271,9 @@ export function openingCapacities(frame: Plan, ranks: (number | undefined)[], pr
     .flatMap((rank, i) => (rank === undefined || !prices[i] ? [] : [{ rank, i }]))
     .sort((a, b) => a.rank - b.rank);
   for (const { i } of ordered) {
-    if (prices[i] > wire || !probe[i]('s1', 1, prices[i])) continue;
-    wire -= prices[i];
+    const extra = prices[i] - omissions[i];
+    if (extra > wire || !probe[i]('s1', 1, extra)) continue;
+    wire -= extra;
     admitted.set(i, admitted.size);
   }
   const owners = grants(ranks, (_, i) => {

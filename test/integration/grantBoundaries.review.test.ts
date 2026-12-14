@@ -18,7 +18,7 @@ const cases = [
   { length: 100, suffix: 8 },
   { length: 15, suffix: 61 },
   { length: 15, suffix: 62 },
-];
+].map((fixture, index) => ({ ...fixture, index }));
 const settings = [768, 2000].flatMap(resultTokens =>
   [false, true].map(isReversed => ({ resultTokens, isReversed }))
 );
@@ -35,14 +35,16 @@ describe.each(settings)(
       withCall(async () => fn(), undefined, { resultTokens });
     test.each(cases)(
       'unchanged rows with $length bytes and URL suffix $suffix',
-      async ({ length, suffix }) => {
+      async ({ length, suffix, index }) => {
         process.env = { ...original, ALLOW_RETENTION: 'true' };
         clearEnvironmentCache();
         // Add 4 × 616 bytes to each JSON copy at the higher limit. No chunk ID changes.
         const extra = resultTokens === 768 ? '' : ' ' + 'q'.repeat(615);
         const names = ['JASMINE', 'bay', 'elm', 'oak'].map(key => key + extra);
         const query = isReversed ? [...names].reverse() : [...names];
-        const url = 'https://example.net/garden' + String(length % 10) + 'u'.repeat(suffix);
+        const label = index * 4 + Number(resultTokens === 2000) * 2 + Number(isReversed);
+        const url =
+          'https://example.net/grant' + String(label).padStart(2, '0') + 'u'.repeat(suffix);
         const text = 'bay elm jasmine'.padEnd(length, 'x');
         const ownerRanks = await run(() =>
           new Settlement(query).owners.map(o => o!.allowance!.rank)
@@ -144,7 +146,7 @@ describe.each(settings)(
             )
           );
         }
-        const expected = length <= 32 ? [length, length, length] : seen.healthy;
+        const expected = length === 100 ? [4, 15, 4] : [length, length, length];
         expect(expected).toHaveLength(3);
         for (const n of expected) expect(n).toBeGreaterThan(0);
         expect(seen).toEqual({
