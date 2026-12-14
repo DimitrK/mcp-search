@@ -374,8 +374,7 @@ export class SimilaritySearchManager {
                 ranked && RelevantChunkMapper.mapChunksToRelevant(ranked),
                 shared?.eligible,
                 maxResults,
-                !shared?.embeddedChunks,
-                shared?.unembedded
+                { isUnconfigured: !shared?.embeddedChunks, unembedded: shared?.unembedded }
               );
               return deliverLexical(entry, owner);
             },

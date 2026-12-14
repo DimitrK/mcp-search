@@ -95,7 +95,7 @@ const validationCases = [
 ] as const;
 
 describe('MCP error boundary', () => {
-  async function checkPublishedClaim(invalidate: boolean) {
+  async function checkPublishedClaim({ shouldInvalidate }: { shouldInvalidate: boolean }) {
     const url = 'https://example.test/article';
     const query = 'missing';
     let checkedAfterCleanup = false;
@@ -129,7 +129,7 @@ describe('MCP error boundary', () => {
       holdClaim(result, () => {
         if (!cleanedUp) return;
         checkedAfterCleanup = true;
-        if (invalidate) throw new Error('index_invalidated');
+        if (shouldInvalidate) throw new Error('index_invalidated');
       });
       onCancel(async () => {
         cleanedUp = true;
@@ -142,7 +142,7 @@ describe('MCP error boundary', () => {
       isError?: boolean;
       structuredContent?: unknown;
     };
-    if (invalidate) {
+    if (shouldInvalidate) {
       expect(response.isError).toBe(true);
       expect(response.structuredContent).toMatchObject({
         error: { code: 'internal_error' },
@@ -158,9 +158,9 @@ describe('MCP error boundary', () => {
   }
 
   test('direct tools/call rejects a claim invalidated during cleanup before serialization', () =>
-    checkPublishedClaim(true));
+    checkPublishedClaim({ shouldInvalidate: true }));
   test('direct tools/call retains a stable published empty result before serialization', () =>
-    checkPublishedClaim(false));
+    checkPublishedClaim({ shouldInvalidate: false }));
 
   test.each(validationCases)(
     '$tool rejects with InvalidParams for $message',

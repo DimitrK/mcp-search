@@ -115,9 +115,11 @@ export function invalidateIndexes() {
 export function admitRecord(
   key: string,
   identity: string,
-  dimension?: number,
-  incomplete = false,
-  cursorHash?: string
+  {
+    dimension,
+    isIncomplete = false,
+    cursorHash,
+  }: { dimension?: number; isIncomplete?: boolean; cursorHash?: string } = {}
 ) {
   checkDeadline();
   const env = getEnvironment();
@@ -128,7 +130,7 @@ export function admitRecord(
   // Legacy admissions use the original fixed-width schema. Replacements
   // supply the committed width, including zero for an empty, untyped index.
   if (dimension === undefined && key.startsWith('index:')) dimension = 1536;
-  records.set(key, Object.freeze({ identity, dimension, incomplete, cursorHash }));
+  records.set(key, Object.freeze({ identity, dimension, incomplete: isIncomplete, cursorHash }));
   if (records.size > 1024) invalidateRecord(records.keys().next().value!);
   decisions.set(env, records);
 }

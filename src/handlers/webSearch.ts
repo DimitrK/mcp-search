@@ -68,15 +68,15 @@ export async function handleWebSearch(
 
     const confidential = classification() === 'confidential';
     const enrich = input.enableSimilaritySearch !== false;
-    const pricing =
+    const reservation =
       enrich && !confidential && queries.length > 1
-        ? reserveSearch({
+        ? {
             queries,
             provider: provider.name,
             resultsPerQuery: input.resultsPerQuery,
             count: Math.min(queries.length, budget.remaining('queries')),
             unfunded: safeError(toToolError(null, { code: 'limit_exceeded' }), input),
-          })
+          }
         : undefined;
     const conditionsByQuery = queries.map(() => [] as Condition[]);
     const serial = flows().retain && enrich;
@@ -188,9 +188,11 @@ export async function handleWebSearch(
       ...new Set([...accepted.values()].flatMap(state => state.items.map(c => c.url))),
     ].sort();
     const records = new Map(urls.map((url, i) => [url, makeRecord('s' + (i + 1))]));
-    const owners: (SearchOwner | undefined)[] | undefined =
-      pricing &&
-      queries.map((_, i) => {
+    // Each selection spends its own grants, based on the pre-settlement query count.
+    const createOwners = (): (SearchOwner | undefined)[] | undefined => {
+      if (!reservation) return;
+      const pricing = reserveSearch(reservation);
+      return queries.map((_, i) => {
         const rank = budgets[i]?.allowance?.rank;
         if (rank === undefined) return;
         const state = accepted.get(i);
@@ -201,6 +203,8 @@ export async function handleWebSearch(
           width: ('s' + (pricing[rank].otherDestinations + (state?.items.length ?? 0))).length,
         };
       });
+    };
+    const owners = createOwners();
     const projected: SearchLink[] = [];
     for (const [group, attempt] of settled.entries()) {
       const conditions = conditionsByQuery[group];
@@ -408,14 +412,14 @@ export async function handleWebSearch(
       if (first && item.retrieval?.semanticCoverage === 'partial')
         priority.set(item.retrieval, first.id);
     }
-    const select = () =>
+    const select = (trialOwners: typeof owners) =>
       selectSearch(plan, candidates, {
         omitted,
         minimal: input.minimal,
         withheld,
-        owners: standalonePages ? undefined : owners,
+        owners: standalonePages ? undefined : trialOwners,
       });
-    let selected = select();
+    let selected = select(owners);
     if (priority.size) {
       let retry = false;
       for (const { result } of selected.payload.queries) {
@@ -433,7 +437,7 @@ export async function handleWebSearch(
           original.truncated = omitted = retry = true;
         }
       }
-      if (retry) selected = select();
+      if (retry) selected = select(createOwners());
       for (const { result } of selected.payload.queries) {
         for (const item of result?.items ?? []) {
           const chunks = item.inPageMatchingReferences?.relevantChunks;

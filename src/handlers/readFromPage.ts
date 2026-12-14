@@ -576,21 +576,19 @@ async function retrieve(
     settlement.chargeLexical();
     const results: Matches = requested.length
       ? requested.map(({ query, index }) =>
-          resolveQuery(
-            query,
-            semantic[index],
-            index < 0 ? undefined : eligible,
-            input.maxResults,
-            policy.embed && (indexed || capacityLimited) && embeddedChunks === 0,
-            unembedded
-          )
+          resolveQuery(query, semantic[index], index < 0 ? undefined : eligible, input.maxResults, {
+            isUnconfigured: policy.embed && (indexed || capacityLimited) && embeddedChunks === 0,
+            unembedded,
+          })
         )
       : [{ query: '', results: eligible }];
     if (results.some(entry => entry.warnings?.includes('embedding_unavailable'))) degraded();
-    const coverage = retrievalCoverage(retrievalMethod(results), eligible.length, embeddedChunks);
-    if (coverage.semanticCoverage === 'partial')
+    const coverage = requested.length
+      ? retrievalCoverage(retrievalMethod(results), eligible.length, embeddedChunks)
+      : undefined;
+    if (coverage?.semanticCoverage === 'partial')
       note = [note, 'semantic_coverage_partial'].filter(Boolean).join('. ');
-    else if (coverage.semanticCoverage === 'full' && allPathsMissed(results))
+    else if (coverage?.semanticCoverage === 'full' && allPathsMissed(results))
       note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
     const payload = {
       ...responseFields(document),
@@ -606,7 +604,7 @@ async function retrieve(
         : undefined;
     if (requested.length && !budget.allowance)
       allocate(
-        coverage.semanticCoverage === 'partial' ? { ...payload, retrieval: coverage } : payload
+        coverage?.semanticCoverage === 'partial' ? { ...payload, retrieval: coverage } : payload
       );
     // Web enrichment is intermediate. Its final allocation and debit happen
     // together after the provider's other links have settled.
@@ -623,7 +621,7 @@ async function retrieve(
     }
 
     const degradedSearch = warnings.includes('embedding_unavailable');
-    const retrieval: RetrievalInfo = !requested.length
+    const retrieval: RetrievalInfo = !coverage
       ? { method: 'document', semanticCoverage: 'not_run', lexicalCoverage: 'not_run' }
       : {
           method: semantic.some(Boolean) ? 'hybrid' : 'lexical',

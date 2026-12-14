@@ -3,9 +3,6 @@ import type { RelevantChunkType } from '../../mcp/schemas';
 import { checkDeadline, Settlement, settleQueryBatch } from '../security/budget';
 export { settleEvidence } from './evidence';
 
-type Entry = Omit<QueryResult, 'note'> & {
-  note?: QueryResult['note'] | 'semantic_coverage_partial';
-};
 export type SemanticChunk = RelevantChunkType & { sourceChunkIds?: string[] };
 export type SemanticAttempts = (SemanticChunk[] | undefined)[];
 
@@ -52,9 +49,11 @@ export function resolveQuery(
   semantic: SemanticChunk[] | undefined,
   eligible: RelevantChunkType[] | undefined,
   max: number,
-  unconfigured = false,
-  unembedded?: ReadonlySet<string>
-): Entry {
+  {
+    isUnconfigured = false,
+    unembedded,
+  }: { isUnconfigured?: boolean; unembedded?: ReadonlySet<string> } = {}
+): QueryResult {
   if (!eligible) return { query, ...outcomes.stopped, results: [] };
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   const lexical = eligible.filter(chunk => {
@@ -67,9 +66,9 @@ export function resolveQuery(
   if (
     !semantic?.length &&
     !lexical.length &&
-    (unconfigured || !eligible.length || unembedded?.size)
+    (isUnconfigured || !eligible.length || unembedded?.size)
   ) {
-    const partial = !unconfigured && !!unembedded?.size && unembedded.size < eligible.length;
+    const partial = !isUnconfigured && !!unembedded?.size && unembedded.size < eligible.length;
     return {
       query,
       outcome: 'not_attempted',
@@ -115,13 +114,13 @@ export function resolveQuery(
   };
 }
 
-export function retrievalMethod(entries: Entry[]): Entry['method'] {
+export function retrievalMethod(entries: QueryResult[]): QueryResult['method'] {
   const methods = new Set(entries.flatMap(entry => (entry.method ? [entry.method] : [])));
   return methods.size > 1 ? 'hybrid' : methods.values().next().value;
 }
 
 export function retrievalCoverage(
-  method: Entry['method'],
+  method: QueryResult['method'],
   totalChunks: number,
   embeddedChunks: number
 ) {
@@ -130,7 +129,7 @@ export function retrievalCoverage(
   return { method, semanticCoverage, totalChunks, embeddedChunks };
 }
 
-export function allPathsMissed(entries: Entry[]) {
+export function allPathsMissed(entries: QueryResult[]) {
   return (
     entries.length > 0 && entries.every(e => e.outcome === 'no_match' && e.method === 'hybrid')
   );

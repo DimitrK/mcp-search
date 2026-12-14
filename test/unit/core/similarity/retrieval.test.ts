@@ -10,7 +10,7 @@ const fallback = { warnings: ['embedding_unavailable'] };
 describe('§8.7.1 outcomes', () => {
   test('round 2 #7 repeated unembedded IDs take one priority slot', () => {
     const rows = [eligible[1], eligible[1], eligible[1]];
-    const entry = resolveQuery('needle', [other], rows, 2, false, new Set(['l']));
+    const entry = resolveQuery('needle', [other], rows, 2, { unembedded: new Set(['l']) });
     expect(entry.results).toEqual([lexical[1], other]);
   });
 
