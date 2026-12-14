@@ -8,7 +8,11 @@ import { clearEnvironmentCache } from '../../src/config/environment';
 import { TavilySearchProvider } from '../../src/core/search/providers/tavilySearchProvider';
 import { GoogleClient } from '../../src/core/search/googleClient';
 import { scope, withCall } from '../../src/core/security/budget';
-import { authorizeEndpoints, invalidateRecord } from '../../src/core/security/policy';
+import {
+  authorizeEndpoints,
+  indexCommitPending,
+  invalidateRecord,
+} from '../../src/core/security/policy';
 import * as addresses from '../../src/core/security/publicHttpUrl';
 import {
   getAllChunksByUrl,
@@ -23,7 +27,7 @@ import { getDocument } from '../../src/core/vector/store/documents';
 import { ensureEmbeddingConfigOnConnection } from '../../src/core/vector/store/meta';
 import { closeGlobalPool, getPool } from '../../src/core/vector/store/pool';
 import { handleReadFromPage, handleWebSearch } from '../../src/handlers';
-import { EmbeddingError } from '../../src/mcp/errors';
+import { EmbeddingError, TimeoutError } from '../../src/mcp/errors';
 import type { ReadFromPageOutputType } from '../../src/mcp/schemas';
 import { createLogger } from '../../src/utils/logger';
 
@@ -172,7 +176,7 @@ describe('document batch recovery', () => {
       { length: count },
       (_, i) => `Row ${i + 1} contains the ${i === count - 1 ? 'saffron' : 'ordinary'} sample text.`
     );
-    const { url, posts, replies } = await fixture(
+    const { url, posts, replies, responses } = await fixture(
       route,
       { EMBEDDING_BATCH_SIZE: String(size), EMBEDDING_TOKENS_SIZE: '16', CONCURRENCY: '2' },
       [0, 1, 0],
@@ -182,9 +186,9 @@ describe('document batch recovery', () => {
     replies.set('cobalt', [[1, 0, 0]]);
     replies.set(rows[3], [[1, 0, 0]]);
     replies.set('saffron', [[0, 0, 1]]);
-    async function read(first = 'absent') {
+    async function read(first = 'absent', forceRefresh = false) {
       const reply = await handleReadFromPage(
-        { url, query: [first, 'saffron'], maxResults: 1 },
+        { url, query: [first, 'saffron'], maxResults: 1, forceRefresh },
         logger
       );
       const body = JSON.parse(reply.content[0].text);
@@ -192,7 +196,7 @@ describe('document batch recovery', () => {
       expect(body.error).toBeUndefined();
       return body;
     }
-    return { rows, url, posts, replies, read };
+    return { rows, url, posts, replies, read, responses };
   }
 
   test.each(['fresh', 'transient'] as const)(
@@ -313,8 +317,9 @@ describe('document batch recovery', () => {
     expect((await getAllChunksByUrl(url)).filter(row => row.embedded)).toHaveLength(4);
   });
 
-  test('document expiry during a later transaction waits for rollback before ranking', async () => {
-    const { rows, url, read } = await article(6, 4);
+  test('a hidden rollback defers the verified count and rank to revalidation', async () => {
+    const { rows, url, read, responses } = await article(6, 4, '304');
+    const store = jest.spyOn(EmbeddingIntegrationService.prototype, 'storeWithEmbeddings');
     const pool = await getPool();
     const run = pool.runInTransaction.bind(pool);
     jest
@@ -328,7 +333,17 @@ describe('document batch recovery', () => {
           throw signal.reason;
         })
       );
-    const body = await withCall(() => read('cobalt'), undefined, { pageMs: 4000 });
+    const fresh = await withCall(() => read('cobalt', true), undefined, { pageMs: 4000 });
+    expect(fresh.retrieval).toMatchObject({ semanticCoverage: 'failed' });
+    expect(fresh.retrieval).not.toHaveProperty('embeddedChunks');
+    expect(fresh.retrieval).not.toHaveProperty('totalChunks');
+    expect(fresh.payload.queries).toMatchObject([
+      { outcome: 'not_attempted', results: [] },
+      { outcome: 'lexical_match', results: [{ text: rows[5], score: 0.5 }] },
+    ]);
+    await expect(store.mock.results[0].value).rejects.toThrow();
+    const body = await read('cobalt');
+    expect(responses.slice(-2)).toEqual([200, 304]);
     expect(body.retrieval).toMatchObject({
       semanticCoverage: 'partial',
       embeddedChunks: 4,
@@ -367,14 +382,19 @@ describe('document batch recovery', () => {
     expect(body.payload.queries[0].results).toMatchObject([{ text: rows[3], score: 1 }]);
   });
 
-  test('a stalled second of five batches still ranks row 4 and finds row 30 lexically', async () => {
-    const { rows, replies, read, posts } = await article(30, 6);
+  test('a stalled second batch preserves 6/30 and the literal until ranking on 304', async () => {
+    const { rows, replies, read, posts, responses } = await article(30, 6, '304');
     replies.set(rows[6], ['stall']);
     await withCall(
       async () => {
-        const body = await read('cobalt');
+        const body = await read('cobalt', true);
         expect(body.payload.queries).toMatchObject([
-          { query: 'cobalt', outcome: 'semantic_match', results: [{ text: rows[3], score: 1 }] },
+          {
+            query: 'cobalt',
+            outcome: 'not_attempted',
+            note: 'semantic_coverage_partial',
+            results: [],
+          },
           { query: 'saffron', outcome: 'lexical_match', results: [{ text: rows[29], score: 0.5 }] },
         ]);
         expect(body.retrieval).toMatchObject({
@@ -383,13 +403,137 @@ describe('document batch recovery', () => {
           embeddedChunks: 6,
         });
         expect(posts.slice(0, 12)).toEqual(rows.slice(0, 12));
-        expect(posts.slice(12).sort()).toEqual(['cobalt', 'saffron']);
-        expect(scope().budget.used).toMatchObject({ queries: 2, embeddingInputs: 14 });
+        expect(posts.slice(12)).toEqual([]);
+        expect(scope().budget.used).toMatchObject({ queries: 2, embeddingInputs: 12 });
       },
       undefined,
       { pageMs: 4000 }
     );
+    const replay = await read('cobalt');
+    expect(responses.slice(-2)).toEqual([200, 304]);
+    expect(posts.slice(12).sort()).toEqual(['cobalt', 'saffron']);
+    expect(replay.payload.queries).toMatchObject([
+      { query: 'cobalt', outcome: 'semantic_match', results: [{ text: rows[3], score: 1 }] },
+      { query: 'saffron', outcome: 'lexical_match', results: [{ text: rows[29], score: 0.5 }] },
+    ]);
   });
+
+  test.each([
+    { query: ['saffron'], maxResults: 2 },
+    { query: ['cobalt', 'saffron'], maxResults: 1 },
+  ])('document expiry preserves publication for $query with $maxResults slots', async options => {
+    const { rows, url, posts, replies } = await article(3, 2);
+    replies.set(rows[2], ['stall']);
+    for (const query of options.query) replies.set(query, ['stall']);
+    const reply = await withCall(() => handleReadFromPage({ url, ...options }, logger), undefined, {
+      pageMs: 4000,
+    });
+    expect(reply.structuredContent).toMatchObject({
+      retrieval: { semanticCoverage: 'partial', embeddedChunks: 2, totalChunks: 3 },
+      payload: {
+        queries: expect.arrayContaining([
+          expect.objectContaining({ query: 'saffron', outcome: 'lexical_match' }),
+        ]),
+      },
+    });
+    const body = JSON.parse(reply.content[0].text);
+    expect(body.payload.queries.at(-1).results).toMatchObject([{ text: rows[2], score: 0.5 }]);
+    expect(posts).toEqual(rows);
+  });
+
+  test('a hidden commit drains separately from the local literal reply', async () => {
+    const { rows, url } = await article(3, 2);
+    const store = jest.spyOn(EmbeddingIntegrationService.prototype, 'storeWithEmbeddings');
+    const pool = await getPool();
+    const run = pool.runInTransaction.bind(pool);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    jest
+      .spyOn(pool, 'runInTransaction')
+      .mockImplementationOnce(run)
+      .mockImplementationOnce(async fn => {
+        const result = await run(fn);
+        await held;
+        return result;
+      });
+    try {
+      const reply = await withCall(
+        () => handleReadFromPage({ url, query: 'saffron', maxResults: 1 }, logger),
+        undefined,
+        { pageMs: 4000 }
+      );
+      expect(indexCommitPending(url)).toBe(true);
+      expect(reply.structuredContent).toMatchObject({
+        retrieval: { method: 'lexical', semanticCoverage: 'failed' },
+        payload: { queries: [{ results: [{ text: rows[2], score: 0.5 }] }] },
+      });
+      const { retrieval } = JSON.parse(reply.content[0].text);
+      expect(retrieval).not.toHaveProperty('embeddedChunks');
+      expect(retrieval).not.toHaveProperty('totalChunks');
+    } finally {
+      release();
+      await Promise.allSettled([store.mock.results[0].value]);
+    }
+    expect(indexCommitPending(url)).toBe(false);
+    const stored = await pool.withConnection(conn =>
+      promisifyAll(conn, 'SELECT id FROM chunks WHERE embedding IS NOT NULL')
+    );
+    expect(stored).toHaveLength(3);
+  });
+
+  test.each([
+    { query: 'sample', maxResults: 1, hits: [[1, 0.5]] },
+    { query: 'saffron', maxResults: 1, hits: [[2, 0.5]] },
+    {
+      query: 'saffron',
+      maxResults: 2,
+      hits: [
+        [2, 0.5],
+        [0, 1],
+      ],
+    },
+  ])(
+    'ranks $query with $maxResults slots when time remains after rollback',
+    async ({ query, maxResults, hits }) => {
+      const { rows, url, replies, posts, responses } = await article(3, 1, '304');
+      replies.set(rows[0], [[1, 0, 0]]);
+      replies.set(query, [
+        [1, 0, 0],
+        [1, 0, 0],
+      ]);
+      const pool = await getPool();
+      const run = pool.runInTransaction.bind(pool);
+      jest
+        .spyOn(pool, 'runInTransaction')
+        .mockImplementationOnce(run)
+        .mockImplementationOnce(fn =>
+          run(async conn => {
+            await fn(conn);
+            throw new TimeoutError('timeout', 0);
+          })
+        );
+      for (const forceRefresh of [true, false]) {
+        const reply = await handleReadFromPage({ url, query, maxResults, forceRefresh }, logger);
+        expect(reply.structuredContent).toMatchObject({
+          retrieval: {
+            method: 'hybrid',
+            semanticCoverage: 'partial',
+            embeddedChunks: 1,
+            totalChunks: 3,
+          },
+          payload: {
+            queries: [
+              { method: 'hybrid', results: hits.map(([i, score]) => ({ text: rows[i], score })) },
+            ],
+          },
+        });
+      }
+      expect(responses.slice(-2)).toEqual([200, 304]);
+      expect(posts.filter(text => text === query)).toHaveLength(2);
+    }
+  );
 
   test('a delayed prefix write expires before lexical publication and before POST two', async () => {
     const { rows, url, posts, replies } = await article(3, 2);
