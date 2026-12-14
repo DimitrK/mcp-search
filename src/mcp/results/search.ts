@@ -1,4 +1,4 @@
-import { inspectSearch, type Fields } from '../../core/security/inbound/coverage';
+import { bindProjection, inspectSearch, type Fields } from '../../core/security/inbound/coverage';
 import { rankSearch, compare, type SearchKey } from './searchOrder';
 import { effectiveLimits } from '../../core/security/budget';
 import { boundedText, boundedPath } from './fields';
@@ -518,7 +518,9 @@ export function selectSearch(
     withheld?: Source[];
     owners?: (SearchOwner | undefined)[];
   }
-) {
+): SearchPlan {
+  const supplied = base.inspection;
+  const finish = (plan: SearchPlan): SearchPlan => (supplied ? plan : bindProjection(plan));
   if (!base.inspection)
     base = { ...base, inspection: inspectSearch(candidates.filter(l => eligible(l.source))) };
   const links = candidates.filter(l => {
@@ -547,16 +549,16 @@ export function selectSearch(
     // must not compete with any owner's evidence or display allowance.
     if (withheld.length) {
       const all = { ...plan, sources: [...withheld, ...plan.sources] };
-      if (fits(all)) return all;
+      if (fits(all)) return finish(all);
       plan.truncated = true;
       plan.withheldSources = withheld.length;
       appendWithheld(plan, withheld);
     }
-    return plan;
+    return finish(plan);
   }
   if (!omitted) {
     const result = project({ ...base, sources: [...base.sources, ...withheld] }, full);
-    if (fits(result.plan)) return display(result, full, links, { minimal });
+    if (fits(result.plan)) return finish(display(result, full, links, { minimal }));
   }
 
   // With truncation now mandatory, pay for every successful source before
@@ -569,7 +571,7 @@ export function selectSearch(
   }
   const result = project(truncated, selected);
   appendWithheld(result.plan, withheld);
-  return display(result, selected, links, { minimal });
+  return finish(display(result, selected, links, { minimal }));
 }
 
 function appendWithheld(plan: Plan, withheld: Source[]) {

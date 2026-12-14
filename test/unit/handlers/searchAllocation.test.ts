@@ -1,5 +1,5 @@
 import { test, expect, jest } from '@jest/globals';
-import { Script } from 'node:vm';
+import * as watchdog from '../../../src/core/security/inbound/watchdog';
 import * as inbound from '../../../src/core/security/inbound/coverage';
 import * as detector from '../../../src/core/security/inbound/scanner';
 import { ControlError, HttpStatusError } from '../../../src/core/errors';
@@ -11,7 +11,7 @@ import { handleWebSearch } from '../../../src/handlers/webSearch';
 import { loadPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
 import { createSearchProviderFromEnvironment } from '../../../src/core/search/searchProviderFactory';
-import type { Item, SearchPayload } from '../../../src/mcp/results/contract';
+import type { Item, SearchPayload, Source } from '../../../src/mcp/results/contract';
 import type { SearchProvider, SearchProviderName } from '../../../src/core/search/searchProvider';
 
 jest.mock('../../../src/core/search/searchProviderFactory');
@@ -195,7 +195,7 @@ function generate(seed: number, index: number) {
   return { groups, shuffled, queryOrder: permute([...groups.keys()]), limits, enrich };
 }
 
-function difference(a: SearchPayload, b: SearchPayload) {
+function difference(a: SearchPayload, b: SearchPayload): string {
   const values = (payload: SearchPayload, field: (item: Item) => unknown) =>
     JSON.stringify(
       payload.queries.map(q =>
@@ -212,10 +212,14 @@ function difference(a: SearchPayload, b: SearchPayload) {
   return 'ordering';
 }
 
-function diagnostic(
-  reply: Awaited<ReturnType<typeof searchFixture>>,
-  inspection?: inbound.Inspection
-) {
+type Diagnostic = {
+  scannerMicros: number | null;
+  coverage: [string, Source['coverage']][] | null;
+  envelopeTokens: number;
+  referenceLengths?: number[];
+};
+
+function diagnostic(reply: Reply, inspection?: inbound.Inspection): Diagnostic {
   const { delivery, payload } = reply.structuredContent;
   return {
     scannerMicros: inspection?.scannerMicros ?? null,
@@ -230,33 +234,37 @@ function diagnostic(
   };
 }
 
-// Compare provider orders with the same inspection conditions. Allow scheduling
-// pauses in these fixtures only. inboundObservation tests the real 100 ms watchdog.
-async function withInspectionTrace(check: (scans: () => inbound.Inspection[]) => Promise<void>) {
+// Allow scheduling pauses only for full inspection batches in the permutation
+// fixtures. Keep shorter remaining budgets and every other VM script intact.
+async function withInspectionTrace(
+  check: (scans: () => inbound.Inspection[]) => Promise<void>
+): Promise<void> {
+  const run = watchdog.runInspection;
   const trace = jest.spyOn(inbound, 'inspectSearch');
-  const run = Script.prototype.runInContext;
-  const watchdog = jest.spyOn(Script.prototype, 'runInContext').mockImplementation(function (
-    this: Script,
-    context,
-    options
-  ) {
-    return run.call(
-      this,
-      context,
-      typeof context.run === 'function' && typeof options === 'object' && options.timeout
-        ? { ...options, timeout: 1000 }
-        : options
-    );
-  });
+  const batch = jest.spyOn(watchdog, 'runInspection');
   try {
+    batch.mockImplementation((work, timeout) => run(work, timeout === 100 ? 1000 : timeout));
     await check(() => trace.mock.results.map(r => r.value as inbound.Inspection));
   } finally {
-    watchdog.mockRestore();
+    batch.mockRestore();
     trace.mockRestore();
   }
 }
 
-function incomplete(scan: inbound.Inspection) {
+async function compareOrders({
+  groups,
+  shuffled,
+  queryOrder,
+  limits,
+  enrich,
+}: ReturnType<typeof generate>): Promise<{ baseline: Reply; actual: Reply }> {
+  const opts = { display: true, enrich };
+  const baseline = await searchFixture(groups, limits, opts);
+  const actual = await searchFixture(shuffled, limits, { ...opts, queryOrder });
+  return { baseline, actual };
+}
+
+function isIncomplete(scan: inbound.Inspection | undefined): boolean {
   return (
     !scan ||
     Array.from(scan.reports.values()).some(
@@ -267,9 +275,9 @@ function incomplete(scan: inbound.Inspection) {
 
 test('seed 5408/23 prices the same incomplete inspection in both provider orders', () =>
   withInspectionTrace(async scans => {
-    const { groups, shuffled, queryOrder, limits, enrich } = generate(5408, 23);
-    const opts = { display: true, enrich };
-    const clean = await searchFixture(groups, limits, opts);
+    const fixture = generate(5408, 23);
+    const { groups, limits, enrich } = fixture;
+    const clean = await searchFixture(groups, limits, { display: true, enrich });
     const scan = detector.scan;
     // Fail one field by value so the same source is affected in either order.
     const spy = jest.spyOn(detector, 'scan').mockImplementation(text => {
@@ -277,11 +285,10 @@ test('seed 5408/23 prices the same incomplete inspection in both provider orders
       return scan(text);
     });
     try {
-      const baseline = await searchFixture(groups, limits, opts);
-      const actual = await searchFixture(shuffled, limits, { ...opts, queryOrder });
+      const { baseline, actual } = await compareOrders(fixture);
       const [control, left, right] = scans();
       try {
-        expect(incomplete(control)).toBe(false);
+        expect(isIncomplete(control)).toBe(false);
         expect(JSON.stringify(actual)).toBe(JSON.stringify(baseline));
         expect(baseline.structuredContent.security.sources).toContainEqual(
           expect.objectContaining({
@@ -320,22 +327,19 @@ test.each([24, 26, 27, 28, 29, 5408])(
       const failures: Record<string, unknown[]> = {};
       for (let index = 0; index < 512; index++) {
         jest.clearAllMocks();
-        const { groups, shuffled, queryOrder, limits, enrich } = generate(seed, index);
-        const opts = { display: true, enrich };
-        const baseline = await searchFixture(groups, limits, opts);
-        const actual = await searchFixture(shuffled, limits, { ...opts, queryOrder });
+        const { baseline, actual } = await compareOrders(generate(seed, index));
         const [left, right] = scans();
-        const interrupted = incomplete(left) || incomplete(right);
+        const isInterrupted = isIncomplete(left) || isIncomplete(right);
         if (
           baseline.isError ||
           actual.isError ||
           JSON.stringify(baseline) !== JSON.stringify(actual) ||
-          interrupted
+          isInterrupted
         ) {
           const category =
             baseline.isError || actual.isError
               ? 'unexpected error'
-              : interrupted
+              : isInterrupted
                 ? 'inspection'
                 : difference(
                     baseline.structuredContent.payload as SearchPayload,

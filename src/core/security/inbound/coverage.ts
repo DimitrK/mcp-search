@@ -1,4 +1,4 @@
-import { Script, createContext } from 'node:vm';
+import { runInspection } from './watchdog';
 import { currentSignal, scope } from '../budget';
 import { logInbound } from '../../../utils/logger';
 import { createHmac, randomBytes } from 'node:crypto';
@@ -21,7 +21,7 @@ type Link = {
 // Each representation has its own UTF-16 coordinate space, with one LF
 // between adjacent nonempty fields.
 // Inspect each independently so a field can't quote a subsequent field.
-function fields(payload: Payload | null, links?: Link[]) {
+function fields(payload: Payload | null, links?: Link[]): Map<string, Fields> {
   const sources = new Map<string, Fields>();
   function add(id: string, kind: keyof Fields, ...parts: (string | null | undefined)[]) {
     const entry = sources.get(id) ?? { text: [], metadata: [] };
@@ -76,7 +76,7 @@ function fields(payload: Payload | null, links?: Link[]) {
   return sources;
 }
 
-export function inspectSearch(links: Link[]) {
+export function inspectSearch(links: Link[]): Inspection {
   const sources = [...new Set(links.map(link => link.source))];
   return inspect({ sources, payload: null }, links);
 }
@@ -107,7 +107,7 @@ let total = 0,
   flagged = 0,
   unknown = 0;
 const times: number[] = [];
-export function flushObservations(log?: Parameters<typeof logInbound>[1]) {
+export function flushObservations(log?: Parameters<typeof logInbound>[1]): void {
   if (!total) return;
   times.sort((a, b) => a - b);
   const percentile = (p: number) => times[Math.ceil(p * times.length) - 1];
@@ -132,10 +132,10 @@ export function flushObservations(log?: Parameters<typeof logInbound>[1]) {
 // Private, process-local comparison window. Neither the keyed index nor
 // source identities or content are logged. Replay never reruns a detector.
 const key = randomBytes(32);
-const recent = new Map<string, Observation>();
+const recent = new Map<string, { original: string; admitted: string; observation: Observation }>();
 const published = new WeakMap<Input, string>();
-function fingerprint(parts?: Fields) {
-  const digest = createHmac('sha256', key);
+function fingerprint(sourceId: string, parts?: Fields): string {
+  const digest = createHmac('sha256', key).update(JSON.stringify(sourceId));
   if (parts) {
     for (const kind of ['text', 'metadata'] as const) {
       digest.update(kind);
@@ -147,56 +147,103 @@ function fingerprint(parts?: Fields) {
   return digest.digest('base64url');
 }
 
-function inputKey({ sources, payload, inspection }: Input, version: string) {
+// Canonicalize record keys recursively. Arrays retain their evidence order.
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_key, part: unknown) =>
+    part && typeof part === 'object' && !Array.isArray(part)
+      ? Object.fromEntries(Object.entries(part).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : part
+  );
+}
+
+function inputKey({ sources, payload, inspection }: Input, version: string): string {
   const input = inspection ? undefined : fields(payload);
   const digest = createHmac('sha256', key).update(version);
   for (const s of sources) {
-    const hash = inspection?.reports.get(s.sourceId)?.digest ?? fingerprint(input?.get(s.sourceId));
-    digest.update(JSON.stringify([s, hash]));
+    const hash =
+      inspection?.reports.get(s.sourceId)?.digest ??
+      fingerprint(s.sourceId, input?.get(s.sourceId));
+    digest.update(canonical([s, hash]));
   }
   return digest.digest('base64url');
 }
 
+// Only selectors that inspected the original extraction can attest a clipped
+// view. Keep both fingerprints off the wire and recheck the view at publication.
+type Projection = { original: string; projected: string };
+const projections = new WeakMap<Payload, Map<string, Projection>>();
+
+export function bindProjection<T extends Input>(plan: T): T {
+  const { payload, sources, inspection } = plan;
+  if (!payload || !inspection) return plan;
+  const input = fields(payload);
+  const bindings = new Map<string, Projection>();
+  for (const { sourceId } of sources) {
+    const report = inspection.reports.get(sourceId);
+    if (!report) continue;
+    bindings.set(sourceId, {
+      original: report.digest,
+      projected: fingerprint(sourceId, input.get(sourceId)),
+    });
+  }
+  projections.set(payload, bindings);
+  return plan;
+}
+
+export function matchesInspection({ payload, sources, inspection }: Input): boolean {
+  if (!inspection) return false;
+  const input = fields(payload);
+  const bindings = payload && projections.get(payload);
+  return sources.every(({ sourceId }) => {
+    const report = inspection.reports.get(sourceId);
+    const parts = input.get(sourceId);
+    if (!report) return !parts;
+    if (report.sourceId !== sourceId) return false;
+    const digest = fingerprint(sourceId, parts);
+    const binding = bindings?.get(sourceId);
+    return binding
+      ? binding.original === report.digest && binding.projected === digest
+      : report.digest === digest;
+  });
+}
+
 // Equal inputs can produce different observations. Timing is telemetry, not
 // a decision input. Republishing the same facts refreshes the same entry.
-function identity(prefix: string, sources: Source[], inspection: Inspection) {
+function identity(prefix: string, sources: Source[], inspection: Inspection): string {
   const digest = createHmac('sha256', key);
   for (const source of sources) {
     const report = inspection.reports.get(source.sourceId);
     if (!report) digest.update('absent');
     else {
       const { coverage, findings, findingsOmitted } = report;
-      digest.update(JSON.stringify([coverage, findings, findingsOmitted]));
+      digest.update(canonical([coverage, findings, findingsOmitted]));
     }
   }
   return prefix + digest.digest('base64url');
 }
 
-export function recorded(input: Input, version: string) {
+export function recorded(input: Input, version: string): Observation | undefined {
+  if (input.inspection && !matchesInspection(input)) return;
   const prefix = inputKey(input, version);
-  if (input.inspection) return recent.get(identity(prefix, input.sources, input.inspection));
-  const id = published.get(input);
-  if (id) return id.startsWith(prefix) ? recent.get(id) : undefined;
-  // A reconstructed plan has no inspection handle. Only a unique match
-  // in the bounded window can answer this legacy lookup.
+  const lookup = input.inspection ? identity(prefix, input.sources, input.inspection) : prefix;
+  const id = input.inspection ? undefined : published.get(input);
+  if (id) return id.startsWith(lookup) ? recent.get(id)?.observation : undefined;
+  // Both identities live in one slot, so refresh and eviction are atomic.
+  // A reconstruction without a unique match cannot choose an admission.
   let match: Observation | undefined;
-  for (const [candidate, observation] of recent) {
-    if (!candidate.startsWith(prefix)) continue;
+  for (const { original, admitted, observation } of recent.values()) {
+    if (!original.startsWith(lookup) && !admitted.startsWith(lookup)) continue;
     if (match) return;
     match = observation;
   }
   return match;
 }
 
-// A synchronous regexp cannot be interrupted by a Promise timeout. Only
-// this fixed trampoline is compiled. Evidence is always data, never code.
-const watchdog = new Script('run()');
-const context = createContext();
 const maxUnits = 65536;
 function initial(source: Source, parts?: Fields): Report {
   return {
     sourceId: source.sourceId,
-    digest: fingerprint(parts),
+    digest: fingerprint(source.sourceId, parts),
     coverage: { ...source.coverage },
     findings: [],
     findingsOmitted: source.findingsOmitted,
@@ -204,7 +251,7 @@ function initial(source: Source, parts?: Fields): Report {
   };
 }
 
-function analyze(report: Report, kind: keyof Fields, values: string[]) {
+function analyze(report: Report, kind: keyof Fields, values: string[]): void {
   const { findings, coverage } = report;
   let completed = 0,
     offset = 0;
@@ -267,12 +314,9 @@ export function inspect({ sources, payload }: Input, links?: Link[]): Inspection
     if (timeout < 1) break;
     const before = next;
     try {
-      context.run = run;
-      watchdog.runInContext(context, { timeout });
+      runInspection(run, timeout);
     } catch {
       if (next === before) break;
-    } finally {
-      delete context.run;
     }
   }
   for (const source of sources) {
@@ -317,8 +361,8 @@ export function reported(source: Source, inspection: Inspection, coordinates = f
   };
 }
 
-export function recordObservation(sources: Source[], inspection: Inspection, plan?: Input) {
-  if (!sources.length) return;
+export function recordObservation(sources: Source[], inspection: Inspection, plan?: Input): void {
+  if (!sources.length && !plan?.sources.length) return;
   const observation = Object.freeze({
     policyVersion,
     scannerMicros: inspection.scannerMicros,
@@ -339,10 +383,15 @@ export function recordObservation(sources: Source[], inspection: Inspection, pla
   unknown += observation.sources.filter(s => s.wouldWithhold === null).length;
   times.push(observation.scannerMicros);
   if (times.length >= 256) flushObservations();
-  const prefix = inputKey({ sources, payload: null, inspection }, policyVersion);
-  const id = identity(prefix, sources, inspection);
+  const binding = (list: Source[]): string => {
+    const prefix = inputKey({ sources: list, payload: null, inspection }, policyVersion);
+    return identity(prefix, list, inspection);
+  };
+  const admitted = binding(sources);
+  const original = plan && plan.sources !== sources ? binding(plan.sources) : admitted;
+  const id = original === admitted ? original : original + admitted;
   if (plan) published.set(plan, id);
   recent.delete(id);
-  recent.set(id, observation);
+  recent.set(id, { original, admitted, observation });
   if (recent.size > 1024) recent.delete(recent.keys().next().value!);
 }

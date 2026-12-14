@@ -795,7 +795,9 @@ Findings in `security.sources[].findings` use `instruction_like_text` or `unicod
 
 The optional scanner considers up to 65,536 UTF-16 units per source and modality, subject to a time budget. Any finding, including a pre-existing omission, records a positive would-withhold decision. A complete clean text and metadata scan records a negative. Otherwise the decision is unknown.
 
-The server retains the latest 1,024 distinct observations in memory. Replay matches the policy version, original sources and extracted fields, inspection coverage, retained findings and omission counts. A skipped inspection cannot replace a completed inspection of the same content. If a caller reconstructs the input without its inspection, replay returns a record only when exactly one retained observation matches. Restart clears these records. Only aggregate counts, rates and timing measurements enter logs. See the [I3 fixture report](test/integration/security-i3.md) and [replay checks](test/integration/security-i3-r4.md).
+The server retains the latest 1,024 distinct observations in memory. Replay matches the policy version, ordered source records and extracted fields, inspection coverage, ordered findings and omission counts. Object property order and elapsed time do not affect identity. A skipped inspection cannot replace a completed inspection of the same content. If direct admission removes sources, the original and admitted source lists identify the same observation. A reconstruction without an inspection must match exactly one retained observation.
+
+A supplied inspection must match the source and its original extraction. The selectors also bind a clipped result to that inspection so that findings outside the delivered text retain their original coordinates. Restart clears these records. Only aggregate counts, rates and timing measurements enter logs. See the [I3 fixture report](test/integration/security-i3.md) and [round-five replay checks](test/integration/security-i3-r5.md).
 
 #### Evidence field limits
 

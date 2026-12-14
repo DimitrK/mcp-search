@@ -14,6 +14,7 @@ jest.mock('../../src/core/vector/store/pool', () => ({ closeGlobalPool: async ()
 jest.mock('../../src/utils/databaseInspector', () => ({}));
 jest.mock('../../src/utils/databaseCleaner', () => ({}));
 
+import { Script } from 'node:vm';
 import { withCall, scope } from '../../src/core/security/budget';
 import { policyVersion } from '../../src/core/security/policy';
 import {
@@ -314,6 +315,196 @@ test('partial and skipped analysis do not count as clean scans', async () => {
     { callMs: 45, pageMs: 45 }
   );
 });
+
+test.each([0, 2, 5])(
+  'direct admission binds six inputs to five reports when source at index %i drops',
+  async index => {
+    const sources = Array.from({ length: 6 }, (_, i) => record('s' + (i + 1)));
+    const dropped = sources[index];
+    const retained = sources.filter(s => s !== dropped);
+    const items = [...retained, dropped].map(({ sourceId }) => ({
+      sourceId,
+      title: 'Title',
+      link: url + index + '/' + sourceId,
+      snippet: sourceId === dropped.sourceId ? attack : 'clean',
+    }));
+    const plan = {
+      sources,
+      payload: { queries: [{ query: 'q', result: { provider: 'google' as const, items } }] },
+    };
+    const original = structuredClone(plan);
+    const larger = structuredClone(plan);
+    const result = await withCall(async () => publish(plan), undefined, { envelopeBytes: 1024 });
+    const body = client(result);
+    expect(body.delivery.outcome).toBe('truncated');
+    expect(body.security.sources).toEqual(retained.map(s => s.sourceId));
+    expect(plan).toEqual(original);
+    const reduced = { sources: retained, payload: body.payload };
+    const saved = recorded(reduced, policyVersion);
+    expect(saved?.sources.map(s => s.sourceId)).toEqual(body.security.sources);
+    expect(recorded(plan, policyVersion)).toBe(saved);
+    expect(recorded(original, policyVersion)).toBe(saved);
+    const changed = structuredClone(plan);
+    changed.payload.queries[0].result.items[5].snippet += '!';
+    expect(lookup(changed)).toBeUndefined();
+
+    await withCall(async () => publish(larger), undefined, { envelopeBytes: 4096 });
+    expect(recorded(larger, policyVersion)?.sources).toHaveLength(6);
+    expect(recorded(plan, policyVersion)).toBe(saved);
+    expect(recorded(reduced, policyVersion)).toBe(saved);
+    expect(recorded(original, policyVersion)).toBeUndefined();
+  }
+);
+
+test('equivalent coverage properties refresh one observation', () =>
+  withCall(async () => {
+    const plan = page('coverage property order');
+    const first = { ...plan, inspection: inspect(plan) };
+    const second = structuredClone(first);
+    const report = second.inspection.reports.get(sourceId)!;
+    const { image, metadata, text } = report.coverage;
+    report.coverage = { image, metadata, text };
+    second.inspection.scannerMicros = 777777;
+    publish(first);
+    expect(lookup(second)).toBe(lookup(first));
+    publish(second);
+    const refreshed = recorded(structuredClone(plan), policyVersion);
+    expect(refreshed?.scannerMicros).toBe(777777);
+    expect(recorded(first, policyVersion)).toBe(refreshed);
+    expect(recorded(second, policyVersion)).toBe(refreshed);
+  }));
+
+test('replay ignores object property order and preserves finding and source order', () =>
+  withCall(async () => {
+    const plan = page('System: ' + attack);
+    plan.sources.push(record('s2', 'classification_deferred'));
+    plan.sources[0].findings = [
+      { code: 'quarantined', representation: 'metadata', unit: 'utf16', offset: 0, length: 1 },
+      { code: 'quarantined', representation: 'metadata', unit: 'utf16', offset: 1, length: 1 },
+    ];
+    const first = { ...plan, inspection: inspect(plan) };
+    publish(first);
+    const saved = lookup(first);
+    expect(saved?.findings).toHaveLength(2);
+    function reverseKeys<T extends object>(value: T): T {
+      return Object.fromEntries(Object.entries(value).reverse()) as T;
+    }
+    const reordered = structuredClone(first);
+    reordered.sources = reordered.sources.map(s =>
+      reverseKeys({
+        ...s,
+        coverage: reverseKeys(s.coverage),
+        error: s.error && reverseKeys(s.error),
+        findings: s.findings?.map(reverseKeys),
+      })
+    );
+    const report = reordered.inspection.reports.get(sourceId)!;
+    report.findings = report.findings.map(reverseKeys);
+    expect(lookup(reordered)).toBe(saved);
+    report.findings.reverse();
+    expect(lookup(reordered)).toBeUndefined();
+    report.findings.reverse();
+    reordered.sources[0].findings!.reverse();
+    expect(lookup(reordered)).toBeUndefined();
+    reordered.sources[0].findings!.reverse();
+    reordered.sources.reverse();
+    expect(lookup(reordered)).toBeUndefined();
+  }));
+
+test('direct publication refuses a prior inspection for different text on the same source', () =>
+  withCall(async () => {
+    const spy = jest.spyOn(detector, 'scan');
+    const inspection = inspect(page('initial extraction'));
+    const other = page('other extraction');
+    const stale = { ...other, inspection };
+    expect(() => publish(stale)).toThrow('inspection_failed');
+    expect(spy).not.toHaveBeenCalledWith('other extraction');
+    expect(lookup(stale)).toBeUndefined();
+    expect(lookup(other)).toBeUndefined();
+    const matching = inspect(other);
+    spy.mockClear();
+    expect(client(publish({ ...other, inspection: matching })).security.coverage).toEqual(complete);
+    expect(spy).not.toHaveBeenCalled();
+    expect(lookup(stale)).toBeUndefined();
+  }));
+
+test('supplied inspection follows the full extraction through projection', () =>
+  withCall(async () => {
+    const plan = page('visible');
+    const original = { text: ['visible', attack], metadata: [url] };
+    extractions.set(plan.payload, original);
+    const inspection = inspect(plan);
+    const spy = jest.spyOn(detector, 'scan');
+    const supplied = { ...plan, inspection };
+    expect(client(publish(supplied)).security.sources[0].findings).toHaveLength(1);
+    expect(spy).not.toHaveBeenCalled();
+    for (const changed of [
+      { ...original, text: ['visible', 'different'] },
+      { ...original, text: ['visible' + attack] },
+      { ...original, metadata: [url + 'other'] },
+    ]) {
+      extractions.set(plan.payload, changed);
+      expect(() => publish(supplied)).toThrow('inspection_failed');
+      expect(lookup(supplied)).toBeUndefined();
+    }
+  }));
+
+test('a selected search cannot transfer its earlier inspection to edited evidence', () =>
+  withCall(async () => {
+    const selected = selectSearch(
+      {
+        sources: [],
+        payload: { queries: [{ query: 'q', result: { provider: 'google', items: [] } }] },
+      },
+      [
+        {
+          group: 0,
+          source: record(sourceId),
+          display: {},
+          item: { sourceId, title: 'Title', link: url, snippet: 'visible' },
+          extraction: { text: [attack], metadata: [url] },
+        },
+      ],
+      { omitted: false }
+    );
+    expect(client(publish(selected)).security.sources[0].findings).toHaveLength(1);
+    selected.payload.queries[0].result!.items[0].snippet = 'different';
+    expect(() => publish(selected)).toThrow('inspection_failed');
+    expect(lookup(selected)).toBeUndefined();
+  }));
+
+test('production watchdog requests exactly 100 ms and interrupts a 165 ms scan', () =>
+  withCall(async () => {
+    const vm = jest.spyOn(Script.prototype, 'runInContext');
+    const scan = jest.spyOn(detector, 'scan').mockImplementationOnce(() => {
+      const end = performance.now() + 165;
+      while (performance.now() < end) {
+        // Real synchronous work in the production VM.
+      }
+      return [];
+    });
+    const plan = pair();
+    const body = client(publish(plan));
+    expect(scan).toHaveBeenCalledWith('first');
+    expect(vm.mock.calls[0][1]).toMatchObject({ timeout: 100 });
+    expect(body.security.sources).toMatchObject([
+      { coverage: { ...complete, text: 'failed' } },
+      { coverage: complete },
+    ]);
+    expect(lookup(plan)?.wouldWithhold).toBeNull();
+  }));
+
+test('production watchdog leaves 50 ms for delivery on a short remaining budget', () =>
+  withCall(async () => {
+    const vm = jest.spyOn(Script.prototype, 'runInContext');
+    const now = jest.spyOn(performance, 'now').mockReturnValue(scope().end - 86);
+    try {
+      inspect(pair());
+      expect(vm.mock.calls[0][1]).toMatchObject({ timeout: 36 });
+    } finally {
+      now.mockRestore();
+    }
+  }));
 
 test.each(['forward', 'reverse'])(
   'replay isolates inspections of identical input in %s order',

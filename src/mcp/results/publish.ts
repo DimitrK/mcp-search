@@ -1,7 +1,17 @@
-import { inspect, reported, recordObservation } from '../../core/security/inbound/coverage';
+import {
+  inspect,
+  matchesInspection,
+  reported,
+  recordObservation,
+} from '../../core/security/inbound/coverage';
 import { issuedForRead } from '../../core/security/continuations';
 import { z } from 'zod';
-import { toToolError, type ToolErrorContext, type ToolErrorCode } from '../../core/errors';
+import {
+  ControlError,
+  toToolError,
+  type ToolErrorContext,
+  type ToolErrorCode,
+} from '../../core/errors';
 import { effectiveLimits, requireLimit, scope, withCall } from '../../core/security/budget';
 import { capabilityState } from '../../core/security/capabilities';
 import { Result, Meta, find, literalRetrieval, type Body, type Payload } from './contract';
@@ -328,7 +338,7 @@ function allowance(
   };
 }
 
-function admitDirect(plan: Plan, image?: Image) {
+function admitDirect(plan: Plan, image?: Image): Plan {
   const payload = structuredClone(plan.payload);
   const frame = { ...plan, payload, truncated: true };
   const affordable = () => assemble(frame, false, image).ok;
@@ -389,7 +399,7 @@ export function publish(plan: Plan, jpeg?: string): Published {
   requireLimit(!!output);
   return output;
 }
-export function tryPublish(plan: Plan, jpeg?: string) {
+export function tryPublish(plan: Plan, jpeg?: string): Published | undefined {
   let image: Image | undefined;
   if (jpeg !== undefined) {
     image = imageBlock.parse({ type: 'image', mimeType: 'image/jpeg', data: jpeg });
@@ -399,6 +409,7 @@ export function tryPublish(plan: Plan, jpeg?: string) {
         Buffer.byteLength(jpeg, 'base64') === plan.payload.bytes
     );
   }
+  if (plan.inspection && !matchesInspection(plan)) throw new ControlError('inspection_failed');
   const original = plan;
   const inspection = plan.inspection ?? inspect(plan);
   let sources = plan.sources.map(s => reported(s, inspection, true));

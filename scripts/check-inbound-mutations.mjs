@@ -240,6 +240,48 @@ const runs = [
   ...coordinates('literal', 2, screenshot),
   ...coordinates('partial', 5, partial),
   ...coordinates('alias-metadata', 0, aliases),
+  [
+    'original-admission',
+    cov,
+    'plan && plan.sources !== sources ? binding(plan.sources) : admitted',
+    'admitted',
+    'direct admission binds six inputs to five reports when source at index 5 drops',
+  ],
+  [
+    'reduced-admission',
+    cov,
+    ' && !admitted.startsWith(lookup)',
+    '',
+    'direct admission binds six inputs to five reports when source at index 0 drops',
+  ],
+  [
+    'property-order',
+    cov,
+    'canonical([coverage, findings, findingsOmitted])',
+    'JSON.stringify([coverage, findings, findingsOmitted])',
+    'equivalent coverage properties refresh one observation',
+  ],
+  [
+    'inspection-binding',
+    pub,
+    'plan.inspection && !matchesInspection(plan)',
+    'false',
+    'direct publication refuses a prior inspection for different text on the same source',
+  ],
+  [
+    'projection-binding',
+    cov,
+    ' && binding.projected === digest',
+    '',
+    'a selected search cannot transfer its earlier inspection to edited evidence',
+  ],
+  ...[50, 150].map(ms => [
+    'deadline-' + ms,
+    cov,
+    'Math.min(100, Math.floor(deadline',
+    'Math.min(' + ms + ', Math.floor(deadline',
+    'production watchdog requests exactly 100 ms and interrupts a 165 ms scan',
+  ]),
 ];
 // One edit per Jest process. Count only failed expectations, never syntax,
 // import or setup errors. The control must be green with all tests present.
@@ -305,6 +347,8 @@ for (const [id, path, from, to, target] of runs) {
       target,
       targetFailed: target && assertions.some(a => a.fullName === target),
       first: assertions[0]?.fullName,
+      failedCases: assertions.map(a => a.fullName),
+      otherFailures: fails.filter(a => !assertions.includes(a)).map(a => a.fullName),
     })
   );
 }

@@ -1,5 +1,5 @@
 import { inspectOutbound } from '../core/security/outbound/inspector';
-import { extractions, inspectSearch } from '../core/security/inbound/coverage';
+import { bindProjection, extractions, inspectSearch } from '../core/security/inbound/coverage';
 import { textBytes } from '../core/content/textBytes';
 import { deliverEvidence } from '../core/similarity/evidence';
 
@@ -461,6 +461,6 @@ export async function handleWebSearch(
         }
       }
     }
-    return publish(selected);
+    return publish(bindProjection(selected));
   });
 }
