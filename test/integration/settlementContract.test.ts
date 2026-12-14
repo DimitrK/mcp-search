@@ -132,7 +132,7 @@ async function settledRead(query: string[]) {
         expect(sent).toEqual({ ...c, text: c.text.slice(0, sent.text.length) });
       }
     }
-    return settled;
+    return { ...settled, published: wire.queries };
   } finally {
     deliver.mockRestore();
   }
@@ -732,9 +732,87 @@ test.each(['needle', 'sibling'])(
       const before = control.queries[order.indexOf(other)];
       expect(before.results[0].text).toHaveLength(other === 'needle' ? 2800 : 400);
       expect(degraded.queries[order.indexOf(other)]).toEqual(before);
+      expect(degraded.published[order.indexOf(other)]).toEqual(
+        control.published[order.indexOf(other)]
+      );
     }
   }
 );
+
+describe.each(['read', 'search', 'minimal'])('published %s evidence', mode => {
+  test.each([
+    { lexical: false, resultTokens: 2000 },
+    { lexical: true, resultTokens: 2000 },
+    { lexical: false, resultTokens: 768 },
+    { lexical: true, resultTokens: 768 },
+  ])(
+    'survives sibling failure and quarantine, lexical=$lexical, tokens=$resultTokens',
+    async ({ lexical, resultTokens }) => {
+      const read = mode === 'read';
+      const part = lexical ? 'needle sibling ' : read ? 'x' : '"';
+      const text = part.repeat((read || resultTokens === 768 ? 4500 : 6000) / part.length);
+      if (read) await cached(text);
+      else jest.mocked(fetchUrl).mockResolvedValue({ statusCode: 200, bodyText: text });
+      let expected: string[] | undefined;
+      for (const order of [pair, [...pair].reverse()]) {
+        const row = async (failure?: 'failed' | 'quarantined') => {
+          if (!read)
+            jest
+              .mocked(createSearchProviderFromEnvironment)
+              .mockReturnValue(new FixtureProvider([url]));
+          embeddings(q => {
+            if (q !== 'sibling' || !failure) return [1, 0];
+            if (failure === 'failed') throw new Error('embedding unavailable');
+            // A successful HTTP response with a zero vector is rejected by validateVector.
+            return [0, 0];
+          });
+          const response = await withCall(
+            () =>
+              read
+                ? handleReadFromPage({ url, query: order }, log)
+                : handleWebSearch({ query: order, minimal: mode === 'minimal' }, log),
+            undefined,
+            { resultTokens }
+          );
+          const body = JSON.parse(response.content[0].text);
+          expect(body).toEqual(response.structuredContent);
+          expect(Buffer.byteLength(JSON.stringify(response))).toBeLessThanOrEqual(4 * resultTokens);
+          const item = (query: string) => {
+            const entry = body.payload.queries[order.indexOf(query)];
+            return read ? entry : entry.result.items[0];
+          };
+          const other = item('sibling');
+          expect((read ? other : other.retrieval).outcome).toBe(
+            failure
+              ? lexical
+                ? 'lexical_match'
+                : 'no_match'
+              : lexical
+                ? 'hybrid_match'
+                : 'semantic_match'
+          );
+          if (failure) expect(other.warnings).toContain('embedding_unavailable');
+          else expect(other.warnings).toBeUndefined();
+          const owner = item('needle');
+          expect((read ? owner : owner.retrieval).outcome).toBe(
+            lexical ? 'hybrid_match' : 'semantic_match'
+          );
+          const chunks = read ? owner.results : owner.inPageMatchingReferences.relevantChunks;
+          return chunks.map((chunk: { text: string }) => chunk.text);
+        };
+        const control = await row();
+        const failed = await row('failed');
+        const quarantined = await row('quarantined');
+        expected ??= control;
+        expect(control).toEqual(expected);
+        expect(control[0].length).toBeGreaterThan(0);
+        if (lexical && resultTokens === 768) expect(control[0]).toHaveLength(read ? 144 : 46);
+        expect(failed).toEqual(control);
+        expect(quarantined).toEqual(control);
+      }
+    }
+  );
+});
 
 test('C1 web delivered escaped text is independent of sibling failure (#82)', async () => {
   for (const order of [pair, [...pair].reverse()]) {

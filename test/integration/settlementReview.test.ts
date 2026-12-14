@@ -125,6 +125,7 @@ test('#84 preserve the affordable lexical result on a 304', async () => {
   });
   const deliver = jest.spyOn(pages, 'readPage');
   const sizes: number[][] = [];
+  const published: number[][] = [];
   for (const query of [
     ['needle', 'sibling'],
     ['sibling', 'needle'],
@@ -142,11 +143,17 @@ test('#84 preserve the affordable lexical result on a 304', async () => {
         expect(sent?.length).toBeGreaterThan(0);
         expect(sent).toBe(entry.results[0].text.slice(0, sent.length));
       }
+      published.push(
+        ['needle', 'sibling'].map(q =>
+          Buffer.byteLength(wire.queries[query.indexOf(q)].results[0].text)
+        )
+      );
       sizes.push(
         ['needle', 'sibling'].map(q => page.queries[query.indexOf(q)].results[0]?.text.length ?? 0)
       );
     }
   }
+  expect([published[1], published[3]]).toEqual([published[0], published[2]]);
   expect(sizes[0][0]).toBeGreaterThan(0);
   expect([sizes[1], sizes[3]]).toEqual([sizes[0], sizes[2]]);
 });

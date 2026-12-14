@@ -343,7 +343,12 @@ export async function handleWebSearch(
     };
     // A later denial also removes earlier occurrences of the same source.
     const withheld = [...records.values()].filter(source => !eligible(source));
-    const selected = selectSearch(plan, candidates, { omitted, minimal: input.minimal, withheld });
+    const selected = selectSearch(plan, candidates, {
+      omitted,
+      minimal: input.minimal,
+      withheld,
+      ownerRanks: budgets.map(owner => owner?.allowance?.rank),
+    });
     return publish(selected);
   });
 }

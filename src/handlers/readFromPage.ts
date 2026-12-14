@@ -574,6 +574,10 @@ async function retrieve(
           : { method: 'hybrid', semanticCoverage: 'complete', lexicalCoverage: 'complete' };
     const state: PageState = {
       generation: generation ?? 0,
+      ...(requested.length > 1 &&
+        !budget.allowance && {
+          ownerRanks: settlement.owners.map(owner => owner.allowance?.rank),
+        }),
       input,
       hash: document.content_hash!,
       retrieval,

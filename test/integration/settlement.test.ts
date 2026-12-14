@@ -167,6 +167,9 @@ async function run(order: string[], scenario: Scenario) {
           scores: item.inPageMatchingReferences?.relevantChunks.map(
             (chunk: { score: number }) => chunk.score
           ),
+          chunkBytes: item.inPageMatchingReferences?.relevantChunks.map((chunk: { text: string }) =>
+            Buffer.byteLength(chunk.text)
+          ),
           warnings: item.warnings,
         })),
         tokens: tokens.get(query)?.shift(),
@@ -252,6 +255,7 @@ test('later crawl timeout keeps provider fields, earlier lexical match and warni
       method: 'lexical',
       score: 0.5,
       scores: [0.5],
+      chunkBytes: [100],
       warnings: ['embedding_unavailable'],
     },
     { title: 'a', outcome: 'timeout' },

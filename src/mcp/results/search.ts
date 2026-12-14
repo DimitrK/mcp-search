@@ -4,7 +4,7 @@ import { boundedText, boundedPath } from './fields';
 import { partition, type Field as Evidence } from './allocation';
 import type { Item, SearchPayload, Source } from './contract';
 import { eligible, envelope, type Plan } from './envelope';
-import { bothCopies, capacity, fits } from './publish';
+import { bothCopies, capacity, fits, ownerCapacities } from './publish';
 
 export interface SearchLink {
   source: Source;
@@ -208,7 +208,7 @@ function itemCost({ item }: SearchLink) {
   return { wire, bytes, key };
 }
 
-function admit(base: SearchPlan, ranked: Candidate[]) {
+function admit(base: SearchPlan, ranked: Candidate[], owner?: ReturnType<typeof capacity>) {
   const groups = base.payload.queries.map(() => [] as Candidate[]);
   for (const candidate of ranked) if (candidate.text) groups[candidate.link.group].push(candidate);
   const slots: { link: SearchLink; fields: Map<Field, string> }[] = [];
@@ -256,7 +256,7 @@ function admit(base: SearchPlan, ranked: Candidate[]) {
       }
     }
   }
-  const take = capacity(base, reservedWire);
+  const take = owner ?? capacity(base, reservedWire);
 
   function open(link: SearchLink, bytes: number, wire: number) {
     const { item, group } = link;
@@ -344,10 +344,58 @@ function admit(base: SearchPlan, ranked: Candidate[]) {
   return new Map(slots.map(({ link, fields }) => [link, fields]));
 }
 
+// Reserve the source records from the provider destinations, independent
+// of which lookups returned references. Only the owner that needs a warning
+// pays for it. Aliases within that owner still share the same source debit.
+function admitSettled(base: SearchPlan, ranked: Candidate[], ranks: (number | undefined)[]) {
+  const groups = base.payload.queries.map(() => [] as Candidate[]);
+  const links: Selection = new Map();
+  for (const candidate of ranked) {
+    groups[candidate.link.group].push(candidate);
+    links.set(candidate.link, new Map());
+  }
+  const queries = base.payload.queries.map(q =>
+    q.result?.truncated ? { ...q, result: { ...q.result, truncated: undefined } } : q
+  );
+  const frame = {
+    ...project(base, links).plan,
+    payload: { queries },
+  };
+  const costs = groups.map((group, i) => {
+    const warnings = new Set(group.flatMap(({ link }) => link.item.warnings ?? []));
+    const marker = base.payload.queries[i].result?.truncated ? bothCopies(',"truncated":true') : 0;
+    return (
+      marker + (warnings.size ? bothCopies(',"warnings":' + JSON.stringify([...warnings])) : 0)
+    );
+  });
+  const owners = ownerCapacities(
+    frame,
+    ranks,
+    costs,
+    groups.map(group => new Set(group.map(c => c.sourceId)))
+  );
+  const selected: Selection = new Map();
+  for (const [i, group] of groups.entries()) {
+    if (!group.length) continue;
+    for (const [link, fields] of admit({ ...frame }, group, owners[i])) selected.set(link, fields);
+  }
+  return selected;
+}
+
 export function selectSearch(
   base: SearchPlan,
   candidates: SearchLink[],
-  { omitted, minimal, withheld = [] }: { omitted: boolean; minimal?: boolean; withheld?: Source[] }
+  {
+    omitted,
+    minimal,
+    withheld = [],
+    ownerRanks,
+  }: {
+    omitted: boolean;
+    minimal?: boolean;
+    withheld?: Source[];
+    ownerRanks?: (number | undefined)[];
+  }
 ) {
   const links = candidates.filter(l => {
     if (!eligible(l.source)) return false;
@@ -361,15 +409,25 @@ export function selectSearch(
     if (!full.has(link)) full.set(link, new Map());
     if (text) full.get(link)!.set(field, text);
   }
-  if (!omitted) {
+  const truncated = { ...base, truncated: true, withheldSources: withheld.length };
+  const settled =
+    ownerRanks &&
+    queries.length > 1 &&
+    links.some(({ item }) => item.retrieval && 'outcome' in item.retrieval)
+      ? admitSettled(truncated, ranked, ownerRanks)
+      : undefined;
+  if (
+    !omitted &&
+    (!settled ||
+      ranked.every(({ link, field, text }) => !text || settled.get(link)?.get(field) === text))
+  ) {
     const result = project({ ...base, sources: [...base.sources, ...withheld] }, full);
     if (fits(result.plan)) return display(result, full, links, minimal);
   }
 
   // With truncation now mandatory, pay for every successful source before
   // adding any denied records. The withheld condition survives omissions.
-  const truncated = { ...base, truncated: true, withheldSources: withheld.length };
-  const selected = admit({ ...truncated }, ranked);
+  const selected = settled ?? admit({ ...truncated }, ranked);
   for (const { link, field } of ranked) {
     if (field !== 'title' || selected.has(link)) continue;
     selected.set(link, new Map());

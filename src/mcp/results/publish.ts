@@ -219,14 +219,61 @@ export function fits(plan: Plan) {
 export function capacity(plan: Plan, reservedWire = 0) {
   const { textBytes, cost, bySource } = assemble(plan, false);
   const limits = effectiveLimits();
-  let wire = Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - textBytes - reservedWire;
-  let pool = limits.evidenceTokens - cost.tokens;
+  return allowance(
+    Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - textBytes - reservedWire,
+    limits.evidenceTokens - cost.tokens,
+    () => limits.sourceTokens,
+    bySource
+  );
+}
+
+// Price settled occurrences against a fixed frame. Missing hits, cheaper
+// encodings and unused source grants never increase another owner's balance.
+export function ownerCapacities(
+  frame: Plan,
+  ranks: (number | undefined)[],
+  overhead: number[],
+  sources: Set<string>[]
+) {
+  const limits = effectiveLimits();
+  const count = ranks.filter(rank => rank !== undefined).length;
+  const wire =
+    Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - assemble(frame, false).textBytes;
+  const shared = new Set<string>();
+  const seen = new Set<string>();
+  for (const group of sources)
+    for (const id of group) {
+      if (seen.has(id)) shared.add(id);
+      seen.add(id);
+    }
+  return ranks.map((rank, i) => {
+    if (rank === undefined) return () => false;
+    const share = (total: number) => Math.floor(total / count) + Number(rank < total % count);
+    // Settlement grants the first owner the surplus above the 100-token
+    // preference. A lower operator ceiling can reduce that preference.
+    const preference = Math.min(100, Math.floor(limits.sourceTokens / count));
+    const grant = rank ? preference : limits.sourceTokens - preference * (count - 1);
+    return allowance(
+      share(wire) - overhead[i],
+      share(limits.evidenceTokens),
+      id => (shared.has(id) ? grant : limits.sourceTokens),
+      new Map()
+    );
+  });
+}
+
+function allowance(
+  wire: number,
+  pool: number,
+  sourceTokens: (id: string) => number,
+  bySource: Map<string, number>
+) {
   return (id: string, bytes: number, encoded: number, equivalent = id) => {
     if (equivalent !== id && bySource.has(id)) return false;
     const previous = bySource.get(equivalent) ?? 0;
     const total = previous + bytes;
     const charge = tokens(total) - tokens(previous);
-    if (total > limits.sourceTokens * 4 || charge > pool || encoded > wire) return false;
+    if (total > sourceTokens(id) * 4 || charge > pool || encoded > wire) return false;
     wire -= encoded;
     pool -= charge;
     if (equivalent !== id) bySource.delete(equivalent);
