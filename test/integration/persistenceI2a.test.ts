@@ -65,7 +65,13 @@ afterEach(async () => {
 
 async function read(options: object = { query: 'marigold' }) {
   const result = await handleReadFromPage({ url, ...options }, logger);
-  return JSON.parse(result.content[0].text);
+  const body = JSON.parse(result.content[0].text);
+  expect(body).toEqual(result.structuredContent);
+  expect(body).not.toHaveProperty('provenance');
+  expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(
+    4 * Number(process.env.MAX_RESPONSE_TOKENS ?? 2000)
+  );
+  return body.payload ? { ...body.payload, retrieval: body.retrieval } : body;
 }
 function service() {
   return new EmbeddingIntegrationService(
@@ -291,8 +297,8 @@ test.each(['release', 'send', 'stable'])(
       const page = JSON.parse(result.content[0].text);
       expect(vectors).toEqual([{ n: phase === 'stable' ? 1 : 0 }]);
       if (phase === 'stable') {
-        expect(page.retrieval.semanticCoverage).toBe('full');
-        expect(page.note).toContain('no_relevant_content');
+        expect(page.retrieval.semanticCoverage).toBe('complete');
+        expect(page.payload.note).toContain('no_relevant_content');
       } else {
         expect(page).toHaveProperty('error');
         expect(page.error.code).toBe('internal_error');
@@ -529,7 +535,7 @@ test('round 2 #2 sole unembedded hit survives source allocation', async () => {
     if (query === 'missing')
       jest.mocked(HttpEmbeddingProvider.prototype.embed).mockResolvedValue([[0, 1]]);
     const response = await handleWebSearch({ query }, logger);
-    const item = JSON.parse(response.content[0].text).queries[0].result.items[0];
+    const item = JSON.parse(response.content[0].text).payload.queries[0].result.items[0];
     expect(item.retrieval.semanticCoverage).toBe('partial');
     if (query === 'missing') expect(item.retrieval.outcome).toBe('not_attempted');
     else
@@ -634,7 +640,7 @@ test.each([0, 1])('round 2 #6 qualifies misses with %i of two vectors', async co
   jest.mocked(http.fetchUrl).mockResolvedValue(unchanged);
   jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockResolvedValue([[0, 1]]);
   const page = await read({ query: 'missing' });
-  expect(page.retrieval.semanticCoverage).toBe(count ? 'partial' : 'none');
+  expect(page.retrieval.semanticCoverage).toBe(count ? 'partial' : 'failed');
   expect(page.note ?? '').not.toContain('no_relevant_content');
   expect(page.queries[0]).toMatchObject({
     outcome: 'not_attempted',
@@ -708,7 +714,17 @@ function expectMissCoverage(
   expect(result.retrieval).toMatchObject({
     totalChunks: total,
     embeddedChunks: embedded,
-    semanticCoverage: full ? 'full' : embedded ? 'partial' : 'none',
+    semanticCoverage: result.queries
+      ? full
+        ? 'complete'
+        : embedded
+          ? 'partial'
+          : 'failed'
+      : full
+        ? 'full'
+        : embedded
+          ? 'partial'
+          : 'none',
   });
   const entries = result.queries ?? result.outcomes;
   expect(entries).toHaveLength(1);

@@ -59,7 +59,7 @@ import {
   resume,
   type PageState,
 } from '../core/security/continuations';
-import type { FindPayload, RetrievalInfo, QueryResult } from '../mcp/results/contract';
+import { read, type FindPayload, type RetrievalInfo } from '../mcp/results/contract';
 import { readPage, findPage } from '../mcp/results/pages';
 import { runTool, failure } from '../mcp/results/publish';
 import { classification } from '../mcp/results/envelope';
@@ -233,7 +233,7 @@ function readWith<T extends object>(
   });
 }
 
-type Matches = QueryResult[];
+type Matches = ReturnType<typeof resolveQuery>[];
 function outputBytes(chunks: RelevantChunkType[]) {
   return chunks.reduce(
     (sum, chunk) => sum + textBytes(chunk.text) + textBytes(chunk.sectionPath),
@@ -321,7 +321,10 @@ async function retrieve(
     sourceId: 's1',
     lastCrawled: crawlTime(document.last_crawled),
   });
-  const allocate = (payload: { queries: Matches }) => {
+  const allocate = (payload: {
+    queries: Matches;
+    retrieval?: ReturnType<typeof retrievalCoverage>;
+  }) => {
     const results = payload.queries;
     deliverEvidence(
       results.map((entry, occurrence) => ({
@@ -446,11 +449,11 @@ async function retrieve(
       }
       checkDocument(url);
       const { page, publish } = preparePageText(url, extraction, metadata);
-      cursorGeneration = invalidateContinuations(
-        url,
-        page.provenance.contentHash,
-        cursorGeneration
+      // A link or title change can supersede a cursor without changing the indexed text.
+      const cursorHash = sha256Hex(
+        JSON.stringify([extraction.markdownContent ?? extraction.textContent, metadata.title])
       );
+      cursorGeneration = invalidateContinuations(url, cursorHash, cursorGeneration);
       if (input.find) {
         publish();
         const result = findResponse(input, input.find, page);
@@ -462,6 +465,7 @@ async function retrieve(
         metadata,
         etag: response.etag,
         last_modified: response.lastModified,
+        cursorHash,
         content_hash: page.provenance?.contentHash ?? sha256Hex(extraction.textContent),
         provenance: page.provenance,
       };
@@ -577,7 +581,7 @@ async function retrieve(
             semantic[index],
             index < 0 ? undefined : eligible,
             input.maxResults,
-            embeddedChunks === 0,
+            policy.embed && (indexed || capacityLimited) && embeddedChunks === 0,
             unembedded
           )
         )
@@ -600,7 +604,10 @@ async function retrieve(
       policy.retain && requested.length && !budget.allowance
         ? results.map(q => q.results.map(c => ({ ...c, sourceId: 's1' })))
         : undefined;
-    if (requested.length && !budget.allowance) allocate(payload);
+    if (requested.length && !budget.allowance)
+      allocate(
+        coverage.semanticCoverage === 'partial' ? { ...payload, retrieval: coverage } : payload
+      );
     // Web enrichment is intermediate. Its final allocation and debit happen
     // together after the provider's other links have settled.
     if (!budget.allowance) {
@@ -622,14 +629,19 @@ async function retrieve(
           method: semantic.some(Boolean) ? 'hybrid' : 'lexical',
           lexicalCoverage: 'complete',
           semanticCoverage:
-            coverage.semanticCoverage === 'partial' || capacityLimited
+            coverage.semanticCoverage === 'partial' ||
+            (capacityLimited && results.some(q => q.results.length))
               ? 'partial'
               : !policy.embed
                 ? 'not_run'
                 : !embeddedChunks
                   ? 'failed'
                   : 'complete',
-          ...(policy.embed && { totalChunks: eligible.length, embeddedChunks }),
+          ...(policy.embed &&
+            (coverage.semanticCoverage !== 'full' || allPathsMissed(results)) && {
+              totalChunks: eligible.length,
+              embeddedChunks,
+            }),
           ...(degradedSearch && { error: toToolError(null, { code: 'embedding_unavailable' }) }),
         };
     const state: PageState = {
@@ -639,12 +651,13 @@ async function retrieve(
           ownerRanks: settlement.owners.map(owner => owner.allowance?.rank),
         }),
       input,
-      hash: document.content_hash!,
+      hash: document.cursorHash ?? generation?.cursorHash ?? document.content_hash!,
       retrieval,
       payload: {
         ...payload,
         queries: results.map(entry => ({
           ...entry,
+          note: read.shape.queries.element.shape.note.parse(entry.note),
           results: entry.results.map(
             ({ id, text, score, sectionPath, scoreKind, sourceScores }) => ({
               sourceId: 's1',

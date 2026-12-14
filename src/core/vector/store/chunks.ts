@@ -161,7 +161,13 @@ export async function replaceChunksForUrl(
     // A standalone schema installation does not attest to the model that
     // produced these rows. Keep document access separate from ranking.
     const incomplete = !rows.size || [...rows.values()].some(row => row.embedding === null);
-    admitRecord('index:' + url, identity, opts?.embeddingConfig ? dimension : 0, incomplete);
+    admitRecord(
+      'index:' + url,
+      identity,
+      opts?.embeddingConfig ? dimension : 0,
+      incomplete,
+      opts?.document?.cursorHash
+    );
   }
 }
 

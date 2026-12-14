@@ -39,6 +39,7 @@ interface Admission {
   identity: string;
   dimension?: number;
   incomplete?: boolean;
+  cursorHash?: string;
 }
 const decisions = new WeakMap<Environment, Map<string, Admission>>();
 // DuckDB can expose a COMMIT to other connections before the writer gets
@@ -111,7 +112,13 @@ export function invalidateIndexes() {
   if (records)
     for (const key of records.keys()) if (key.startsWith('index:')) invalidateRecord(key);
 }
-export function admitRecord(key: string, identity: string, dimension?: number, incomplete = false) {
+export function admitRecord(
+  key: string,
+  identity: string,
+  dimension?: number,
+  incomplete = false,
+  cursorHash?: string
+) {
   checkDeadline();
   const env = getEnvironment();
   if (!flows(env).retain) throw new ControlError('disclosure_denied');
@@ -121,7 +128,7 @@ export function admitRecord(key: string, identity: string, dimension?: number, i
   // Legacy admissions use the original fixed-width schema. Replacements
   // supply the committed width, including zero for an empty, untyped index.
   if (dimension === undefined && key.startsWith('index:')) dimension = 1536;
-  records.set(key, Object.freeze({ identity, dimension, incomplete }));
+  records.set(key, Object.freeze({ identity, dimension, incomplete, cursorHash }));
   if (records.size > 1024) invalidateRecord(records.keys().next().value!);
   decisions.set(env, records);
 }

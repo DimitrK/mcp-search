@@ -1,8 +1,11 @@
-import type { QueryResult as Entry } from '../../mcp/results/contract';
+import type { QueryResult } from '../../mcp/results/contract';
 import type { RelevantChunkType } from '../../mcp/schemas';
 import { checkDeadline, Settlement, settleQueryBatch } from '../security/budget';
 export { settleEvidence } from './evidence';
 
+type Entry = Omit<QueryResult, 'note'> & {
+  note?: QueryResult['note'] | 'semantic_coverage_partial';
+};
 export type SemanticChunk = RelevantChunkType & { sourceChunkIds?: string[] };
 export type SemanticAttempts = (SemanticChunk[] | undefined)[];
 

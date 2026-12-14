@@ -21,6 +21,8 @@ import { runIndexWrite } from './indexWrite';
 import type { PageMetadata } from '../../content/metadata';
 
 export interface DocumentRow {
+  // Only live continuations use the Markdown and title identity.
+  cursorHash?: string;
   provenance?: Provenance;
   embeddingDimension?: number;
   url: string;
@@ -83,7 +85,7 @@ export async function writeDocument(conn: DuckDbConnectionLike, doc: DocumentRow
   checkDocument(doc.url);
   const hash = doc.content_hash ?? randomUUID();
   const provenance = requireDecision(hash, doc.provenance);
-  invalidateContinuations(doc.url, hash);
+  invalidateContinuations(doc.url, doc.cursorHash ?? hash);
   await promisifyRunParams(
     conn,
     `INSERT OR REPLACE INTO documents(url, title, etag, last_modified, last_crawled, content_hash, metadata, provenance)

@@ -1,4 +1,5 @@
 import { Settlement, checkDeadline, requireLimit, scope, type Budget } from '../security/budget';
+import { ceilings } from '../security/limits';
 import type { RelevantChunkType } from '../../mcp/schemas';
 
 interface Evidence {
@@ -167,23 +168,25 @@ export function deliverEvidence<T>(
       truncate,
     }))
   );
+  const priority = groups.some(group => group.preferFirst);
   // Decide priority before measuring any frames. Only delivery capacity
   // is shared here. Each occurrence keeps its original work and source caps.
   const ranked = owners.flatMap((owner, occurrence) => {
     if (!owner) return [];
     const selected = rows.filter(row => row.occurrence === occurrence);
-    selected.sort((a, b) => b.score - a.score);
+    if (priority) selected.sort((a, b) => b.score - a.score);
     return [{ owner, occurrence, selected }];
   });
-  ranked.sort((a, b) => {
-    const left = a.selected[0];
-    const right = b.selected[0];
-    if (!left || !right) return Number(!!right) - Number(!!left);
-    return (
-      right.score - left.score ||
-      (left.query < right.query ? -1 : left.query > right.query ? 1 : a.occurrence - b.occurrence)
-    );
-  });
+  if (priority)
+    ranked.sort((a, b) => {
+      const left = a.selected[0];
+      const right = b.selected[0];
+      if (!left || !right) return Number(!!right) - Number(!!left);
+      return (
+        right.score - left.score ||
+        (left.query < right.query ? -1 : left.query > right.query ? 1 : a.occurrence - b.occurrence)
+      );
+    });
   // Measure the exact response skeleton. Reserve the larger of the two
   // truncation markers for each group before admitting any evidence.
   const chunks = new Set(rows.map(row => row.chunk));
@@ -204,8 +207,9 @@ export function deliverEvidence<T>(
     Math.max(0, payload.queries.length - 1) +
     Math.max(160, Buffer.byteLength(frame(payload.note ?? '')) + 8);
   let bytes = responseBytes - Buffer.byteLength(header) - common;
-  const responseTokens = scope().budget.limits.resultTokens;
-  let units = responseTokens * charsPerToken - header.length - common;
+  // Settlement prices one copy of the ranked state. The publisher applies
+  // the configured wire limit to both copies after choosing a page.
+  let units = ceilings.resultTokens * charsPerToken - header.length - common;
   const minimum = payload.queries.map((_, i) => frame(compact(i, !!owners[i])));
   minimum.forEach((entry, i) => {
     if (owners[i]) return;
@@ -228,37 +232,43 @@ export function deliverEvidence<T>(
       groups.filter(group => group.occurrence === occurrence).length * ',"note":"truncated"'.length;
     let frameBytes = Buffer.byteLength(entry) + markers;
     let frameUnits = entry.length + markers;
-    // A lower-ranked candidate's frame must not displace the leading text.
-    // Price the escaped prefix that could actually use this source's grant.
-    const sourceLimit = owner.allowance?.rank
-      ? preference
-      : sourceTokens - preference * (count - 1);
-    const first = JSON.stringify(selected[0]?.text.slice(0, preference * charsPerToken) ?? '');
-    const neededBytes = Buffer.byteLength(first) - 2;
-    const neededUnits = Math.ceil((first.length - 2) / charsPerToken) * charsPerToken;
-    while (
-      selected.length > 1 &&
-      (frameBytes + neededBytes > Math.min(bytes, byteTarget) ||
-        frameUnits + neededUnits > Math.min(units, unitTarget))
-    ) {
-      const row = selected.pop()!;
-      const removed = frame(row.chunk);
-      const comma = Number(row.group.length > 1);
-      row.group.splice(row.group.indexOf(row.chunk), 1);
-      row.truncate();
-      frameBytes -= Buffer.byteLength(removed) + comma;
-      frameUnits -= removed.length + comma;
+    let byteShare = byteTarget;
+    let unitShare = unitTarget;
+    if (priority) {
+      // A lower-ranked candidate's frame must not displace the leading text.
+      // Price the escaped prefix that could actually use this source's grant.
+      const first = JSON.stringify(selected[0]?.text.slice(0, preference * charsPerToken) ?? '');
+      const neededBytes = Buffer.byteLength(first) - 2;
+      const neededUnits = Math.ceil((first.length - 2) / charsPerToken) * charsPerToken;
+      while (
+        selected.length > 1 &&
+        (frameBytes + neededBytes > Math.min(bytes, byteTarget) ||
+          frameUnits + neededUnits > Math.min(units, unitTarget))
+      ) {
+        const row = selected.pop()!;
+        const removed = frame(row.chunk);
+        const comma = Number(row.group.length > 1);
+        row.group.splice(row.group.indexOf(row.chunk), 1);
+        row.truncate();
+        frameBytes -= Buffer.byteLength(removed) + comma;
+        frameUnits -= removed.length + comma;
+      }
+      // A leading hit can exceed an equal share. Fund it in the already
+      // determined order, before a cheaper sibling can consume its space.
+      byteShare = Math.min(bytes, Math.max(byteTarget, frameBytes + neededBytes));
+      unitShare = Math.min(units, Math.max(unitTarget, frameUnits + neededUnits));
     }
-    // A leading hit can exceed an equal share. Fund it in the already
-    // determined order, before a cheaper sibling can consume its space.
-    const byteShare = Math.min(bytes, Math.max(byteTarget, frameBytes + neededBytes));
-    const unitShare = Math.min(units, Math.max(unitTarget, frameUnits + neededUnits));
     const freeBytes = byteShare - frameBytes;
     const freeUnits = unitShare - frameUnits;
     const capacity = { bytes: freeBytes, tokens: Math.floor(freeUnits / charsPerToken) };
     if (capacity.bytes < 0 || capacity.tokens < 0) {
       // Oversized mandatory fields must not revoke a sibling's success.
       const minimal = compact(occurrence, true);
+      if (!priority)
+        requireLimit(
+          minimum[occurrence].length <= unitShare &&
+            Buffer.byteLength(minimum[occurrence]) <= byteShare
+        );
       bytes -= Buffer.byteLength(minimum[occurrence]);
       units -= minimum[occurrence].length;
       payload.queries[occurrence] = minimal;
@@ -266,6 +276,9 @@ export function deliverEvidence<T>(
     }
     bytes -= byteShare;
     units -= unitShare;
+    const sourceLimit = owner.allowance?.rank
+      ? preference
+      : sourceTokens - preference * (count - 1);
     const portions = allocate(selected, capacity, sourceLimit);
     portions.forEach(({ text, truncated }, i) => {
       if (!truncated) return;

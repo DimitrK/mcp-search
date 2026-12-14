@@ -400,12 +400,50 @@ export async function handleWebSearch(
             return page && !('matches' in page) && !page.payload.queries[0].outcome;
           })
       );
-    const selected = selectSearch(plan, candidates, {
-      omitted,
-      minimal: input.minimal,
-      withheld,
-      owners: standalonePages ? undefined : owners,
-    });
+    // A lower score must not displace the leading literal hit from the
+    // unembedded part of a page. Keep the original scores for every trial.
+    const priority = new Map<NonNullable<Item['retrieval']>, string>();
+    for (const { item } of candidates) {
+      const first = item.inPageMatchingReferences?.relevantChunks[0];
+      if (first && item.retrieval?.semanticCoverage === 'partial')
+        priority.set(item.retrieval, first.id);
+    }
+    const select = () =>
+      selectSearch(plan, candidates, {
+        omitted,
+        minimal: input.minimal,
+        withheld,
+        owners: standalonePages ? undefined : owners,
+      });
+    let selected = select();
+    if (priority.size) {
+      let retry = false;
+      for (const { result } of selected.payload.queries) {
+        for (const item of result?.items ?? []) {
+          const chunks = item.inPageMatchingReferences?.relevantChunks;
+          if (!chunks || !item.retrieval) continue;
+          const id = priority.get(item.retrieval);
+          if (!id || chunks.some(c => c.id === id)) continue;
+          // Reoffer the leading hit in the last paid slot. The selector
+          // owns the wire price and any necessary truncation on this pass too.
+          const original = candidates.find(c => c.item.retrieval === item.retrieval)!.item;
+          const refs = original.inPageMatchingReferences!;
+          const first = refs.relevantChunks.find(c => c.id === id)!;
+          refs.relevantChunks = [first, ...refs.relevantChunks.slice(0, chunks.length - 1)];
+          original.truncated = omitted = retry = true;
+        }
+      }
+      if (retry) selected = select();
+      for (const { result } of selected.payload.queries) {
+        for (const item of result?.items ?? []) {
+          const chunks = item.inPageMatchingReferences?.relevantChunks;
+          if (!chunks || !item.retrieval) continue;
+          const id = priority.get(item.retrieval);
+          const index = chunks.findIndex(chunk => chunk.id === id);
+          if (index > 0) chunks.unshift(...chunks.splice(index, 1));
+        }
+      }
+    }
     return publish(selected);
   });
 }
