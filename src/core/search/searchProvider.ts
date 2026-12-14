@@ -1,3 +1,4 @@
+import { inspectOutbound } from '../security/outbound/inspector';
 import {
   withCall,
   withRequest,
@@ -9,7 +10,7 @@ import {
 } from '../security/budget';
 import type pino from 'pino';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
-import { withTiming } from '../../utils/logger';
+import { withTiming, logger } from '../../utils/logger';
 import { toToolError, type ToolError } from '../errors';
 
 export type SearchProviderName = 'google' | 'brave' | 'duckduckgo' | 'tavily';
@@ -94,7 +95,8 @@ export abstract class BatchedSearchProvider implements SearchProvider {
       if (Array.isArray(query) && query.length > 1) budget.validateQueryShape(query);
       else budget.validateQueries(query);
       const concurrency = Math.min(this.concurrency, budget.limits.concurrency);
-      const queries = Array.isArray(query) ? query : [query];
+      const queries = Array.isArray(query) ? [...query] : [query];
+      if (queries.length > 1) inspectOutbound(queries, this.logger ?? logger);
       this.logger?.debug(
         { provider: this.name, queriesCount: queries.length },
         'Starting batched search provider requests'

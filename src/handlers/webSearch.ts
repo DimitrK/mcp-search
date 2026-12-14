@@ -1,3 +1,4 @@
+import { inspectOutbound } from '../core/security/outbound/inspector';
 import { textBytes } from '../core/content/textBytes';
 import { deliverEvidence } from '../core/similarity/evidence';
 
@@ -63,6 +64,7 @@ export async function handleWebSearch(
     if (!flows().search) return failure(null, { code: 'disclosure_denied' });
     const queries = Array.isArray(input.query) ? input.query : [input.query];
     const log = logger.child({ correlationId: generateCorrelationId() });
+    inspectOutbound(queries, log);
     const provider = createSearchProviderFromEnvironment(getEnvironment(), log);
     await context?.sendProgress(0, 100, 'search_started');
 

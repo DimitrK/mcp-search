@@ -1,3 +1,4 @@
+import { inspectOutbound } from '../core/security/outbound/inspector';
 import { holdClaim } from '../transport/deliveryGuard';
 import { withProvenance, type Provenance } from '../core/security/provenance';
 import { checkDocument, withEmbeddingSource } from '../core/security/persistence';
@@ -198,6 +199,8 @@ function readWith<T extends object>(
     async token => {
       const admission = Settlement.forPage(input.query);
       const url = checkedUrl ?? validateUrl();
+      const queries = Array.isArray(input.query) ? input.query : input.query ? [input.query] : [];
+      inspectOutbound([input.url, ...(input.url === url ? [] : [url]), ...queries], logger);
       checkDocument(url);
       const correlationId = generateCorrelationId();
       const log = logger.child({ correlationId });
@@ -393,6 +396,8 @@ async function retrieve(
       return { result, url, generation: undefined };
     }
   }
+  // Only an eligible snapshot can satisfy a literal search without a fetch.
+  if (input.find) inspectOutbound([input.find.pattern], log);
   const key = 'index:' + url;
   let generation = policy.retain && policy.embed ? indexGeneration(url) : undefined;
   const stored =

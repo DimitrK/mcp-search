@@ -1,3 +1,8 @@
+import { handleReadFromPage } from '../../src/handlers/readFromPage';
+import { GoogleClient } from '../../src/core/search/googleClient';
+import { serviceRequest } from '../../src/core/security/fetchGuard';
+import { withCall } from '../../src/core/security/budget';
+import * as documents from '../../src/core/vector/store/documents';
 import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -20,6 +25,9 @@ import { createLogger } from '../../src/utils/logger';
 jest.mock('playwright', () => ({ chromium: { launch: jest.fn() } }));
 const original = process.env;
 const credential = 'AKIA' + '1BCD'.repeat(4);
+const marker = 'syntheticRequestMarker';
+const query = marker + ' ' + credential;
+const submissions: string[][] = [];
 const denial = { code: 'credential_detected', recovery: 'none' };
 const paths: string[] = [];
 const servers: Server[] = [];
@@ -43,16 +51,28 @@ async function listen(handler: import('node:http').RequestListener) {
 beforeEach(async () => {
   logs = '';
   paths.length = 0;
+  submissions.length = 0;
   links = [];
   directory = await mkdtemp(join(tmpdir(), 'i2b-'));
   origin = await listen((req, res) => {
     paths.push(req.url!);
     if (req.url === '/redirect')
       return res.writeHead(302, { location: '/blocked?k=' + credential }).end();
-    res.end('<div id="root"></div>');
+    if (req.url === '/shell') return res.end('<div id="root"></div>');
+    res.end(
+      '<article><p>' +
+        'Local research remains available when indexing is disabled. '.repeat(req.url === '/literal' ? 12 : 2) +
+        'needle ' +
+        credential +
+        '</p></article>'
+    );
   });
   service = await listen((req, res) => {
     paths.push(req.url!.split('?')[0]);
+    const q = new URL(req.url!, service).searchParams.get('q');
+    if (q) submissions.push([q]);
+    if (!links.length)
+      return res.writeHead(400).end(JSON.stringify({ error: { message: 'reflected ' + q } }));
     res.end(
       JSON.stringify({
         items: links.map(link => ({
@@ -98,6 +118,8 @@ afterEach(async () => {
   }
   await rm(directory, { force: true, recursive: true });
   expect(logs).not.toContain(credential);
+  expect(logs).not.toContain(marker);
+  expect(logs).not.toContain('reflected');
   expect(logs).not.toContain(origin);
   expect(logs).not.toContain(original.SEARCH_ENGINE_API_KEY);
 });
@@ -248,3 +270,90 @@ test('SPA enrichment preserves the credential denial through the extraction work
   expect(b.connectToServer).not.toHaveBeenCalled();
   expect(paths).toEqual(['/search', '/shell']);
 });
+
+test('late search credential stops the whole batch and arguments cannot disable enforcement', async () => {
+  expectDenial(
+    await handleWebSearch(
+      { query: ['safe', query], OUTBOUND_INSPECTION_MODE: 'observe', mode: 'observe' },
+      logger
+    )
+  );
+  const provider = new GoogleClient(
+    original.SEARCH_ENGINE_API_KEY!,
+    original.GOOGLE_SEARCH_ENGINE_ID!,
+    logger
+  );
+  await expect(provider.search(['safe', query])).rejects.toThrow(CredentialDetectedError);
+  expect(paths).toEqual([]);
+});
+
+test.each(['url', 'query'])('read %s is inspected before lookup or fetch', async field => {
+  const lookup = jest.spyOn(documents, 'getDocument');
+  const url = origin + (field === 'url' ? '/?utm_source=%41' + credential.slice(1) : '/');
+  expectDenial(
+    await handleReadFromPage({ url, query: field === 'query' ? ['safe', query] : 'safe' }, logger)
+  );
+  expect(lookup).not.toHaveBeenCalled();
+  expect(paths).toEqual([]);
+});
+
+test('literal credentials can use an eligible snapshot but cannot initiate a fetch or refresh', async () => {
+  const url = origin + '/literal';
+  const find = { pattern: credential };
+  expectDenial(await handleReadFromPage({ url, find }, logger));
+  expect(paths).toEqual([]);
+  const first = await handleReadFromPage({ url, find: { pattern: 'needle' } }, logger);
+  expect(JSON.parse(first.content[0].text).matches).toHaveLength(1);
+  const local = await handleReadFromPage({ url, find }, logger);
+  expect(JSON.parse(local.content[0].text).matches).toHaveLength(1);
+  expectDenial(await handleReadFromPage({ url, find, forceRefresh: true }, logger));
+  expect(paths).toEqual(['/literal']);
+});
+
+test('observation transmits the unchanged search query and sanitizes provider diagnostics', async () => {
+  delete process.env.OUTBOUND_INSPECTION_MODE;
+  clearEnvironmentCache();
+  await authorizeEndpoints();
+  await handleWebSearch({ query, mode: 'enforce' }, logger);
+  expect(submissions).toEqual([[query]]);
+  expect(logs).toContain('"counts":{"aws_access_key":1}');
+});
+
+test.each(['google', 'tavily'] as const)(
+  'direct %s transport inspects the parsed query',
+  async provider => {
+    process.env.SEARCH_PROVIDER = provider;
+    clearEnvironmentCache();
+    await authorizeEndpoints();
+    const params = new URLSearchParams({
+      q: query,
+      key: original.SEARCH_ENGINE_API_KEY!,
+      cx: original.GOOGLE_SEARCH_ENGINE_ID!,
+      num: '1',
+    });
+    await expect(
+      withCall(() =>
+        provider === 'google'
+          ? serviceRequest(
+              'https://www.googleapis.com/customsearch/v1?' + params,
+              { method: 'GET' },
+              provider
+            )
+          : serviceRequest(
+              'https://api.tavily.com/search',
+              {
+                method: 'POST',
+                body: JSON.stringify({
+                  query,
+                  topic: 'general',
+                  search_depth: 'basic',
+                  max_results: 1,
+                }),
+              },
+              provider
+            )
+      )
+    ).rejects.toThrow(CredentialDetectedError);
+    expect(paths).toEqual([]);
+  }
+);
