@@ -53,6 +53,8 @@ export default {
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/src/$1',
   },
+  globalSetup: '<rootDir>/test/databaseSetup.mjs',
+  globalTeardown: '<rootDir>/test/databaseTeardown.mjs',
   setupFilesAfterEnv: ['<rootDir>/test/setup.ts'],
   testTimeout: 30000,
   verbose: true,

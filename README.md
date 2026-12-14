@@ -778,6 +778,29 @@ Cursors require public classifications and explicit retention permission. If the
 
 The logical envelope including the notice has a 4 KiB ceiling. `delivery.envelopeTokens` estimates its cost at one token per four UTF-8 bytes, rounded up. Both copies, JSON escaping, capability metadata and image descriptions count toward the earlier of 24 KiB and 2,000 estimated tokens. JPEG data counts toward the 9 MB serialized ceiling. `MAX_EVIDENCE_TOKENS` defaults to 2,400 and accepts 1 through 2,400. Remaining response space can reduce it further. Each source shares 800 estimated tokens across queries, including duplicates. Allocation prefers up to 100 tokens per successful query before ranking the remainder. Provider links, display labels, titles and snippets all consume evidence space.
 
+#### Inbound observations
+
+The server inspects an analysis copy of each source before choosing evidence for delivery. The scanner never changes the source decision. Coverage and omission counts consume response space, so fewer sources or a shorter passage may fit. The original characters of each delivered passage are preserved.
+
+Coverage describes inspection of the extracted source, independently of delivery. `complete` means the whole modality was inspected. `partial` means only a prefix or some fields were inspected. `failed` means inspection was attempted without success. `not_scanned` means no inspection ran for that modality. A truncated page can have complete inspection coverage. The scanner leaves pixels and caller queries unexamined.
+
+| Source | Text input | Metadata input |
+| --- | --- | --- |
+| Read or literal search | Full extracted text, including text outside selected hits and windows | Title, URL and headings |
+| Revalidated index | All retained chunks before ranking | Title, URL and chunk heading paths |
+| Search | Provider snippets and available page extractions, or reference chunks when only those are available | Titles, links, display links, formatted URLs and available page metadata or reference headings |
+| Screenshot | None | Final and requested URLs |
+
+Findings in `security.sources[].findings` use `instruction_like_text` or `unicode_direction_control`. The zero-based `offset` and `length` count UTF-16 units in the original `extracted_text` or `metadata` representation. Each representation joins its nonempty fields in source order with one LF. Offsets can lie beyond the delivered text. The server counts findings without a matching wire code and coordinates dropped for space in `findingsOmitted`. Empty findings never establish safety.
+
+The optional scanner considers up to 65,536 UTF-16 units per source and modality, subject to a time budget. Any finding, including a pre-existing omission, records a positive would-withhold decision. A complete clean text and metadata scan records a negative. Otherwise the decision is unknown.
+
+The server retains the latest 1,024 distinct observations in memory. Replay matches the policy version, ordered source records and extracted fields, inspection coverage, ordered findings and omission counts. Object property order and elapsed time do not affect identity. A skipped inspection cannot replace a completed inspection of the same content.
+
+Direct admission can remove one source and shorten another. The original plan, the retained source records with their original fields, and those same records with the delivered fields all point to one observation. They refresh and expire together. If two originals produce the same visible prefix, replay of that prefix alone returns no match. Each original still identifies its own observation.
+
+A supplied inspection must match the source and its original extraction. The selectors also bind a clipped result to that inspection so that findings outside the delivered text retain their original coordinates. Restart clears these records. Only aggregate counts, rates and timing measurements enter logs. See the [I3 fixture report](test/integration/security-i3.md), [round-five replay checks](test/integration/security-i3-r5.md) and [direct admission checks](test/integration/security-i3-r7.md).
+
 #### Evidence field limits
 
 The [field caps](src/mcp/results/fields.ts) use the §9 source ceiling of 800 tokens × 4 UTF-8 bytes per token. Titles and short labels get a quarter of that maximum. Snippets and provider URLs get half. A reference or an entire section path can use up to the source maximum. These limits apply independently before the aggregate budgets.

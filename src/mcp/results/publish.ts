@@ -1,10 +1,30 @@
+import {
+  inspect,
+  matchesInspection,
+  reported,
+  recordObservation,
+} from '../../core/security/inbound/coverage';
 import { issuedForRead } from '../../core/security/continuations';
 import { z } from 'zod';
-import { toToolError, type ToolErrorContext, type ToolErrorCode } from '../../core/errors';
+import {
+  ControlError,
+  toToolError,
+  type ToolErrorContext,
+  type ToolErrorCode,
+} from '../../core/errors';
 import { effectiveLimits, requireLimit, scope, withCall } from '../../core/security/budget';
 import { capabilityState } from '../../core/security/capabilities';
 import { Result, Meta, find, literalRetrieval, type Body, type Payload } from './contract';
-import { eligible, envelope, jsonBytes, record, tokens, trimFindings, type Plan } from './envelope';
+import {
+  eligible,
+  envelope,
+  jsonBytes,
+  record,
+  pageRecord,
+  tokens,
+  trimFindings,
+  type Plan,
+} from './envelope';
 
 const imageBlock = z.strictObject({
   type: z.literal('image'),
@@ -151,8 +171,8 @@ function literalHeader(result: ReturnType<typeof envelope>['result']) {
   return header;
 }
 
-function assemble(plan: Plan, final: boolean, image?: Image) {
-  const { result, bytes } = envelope(plan);
+function assemble(plan: Plan, final: boolean, image?: Image, reports?: Plan['sources']) {
+  const { result, bytes } = envelope(plan, true, reports);
   const meta = capabilityState();
   const frame = frameBytes(meta);
   let body: Body;
@@ -318,12 +338,68 @@ function allowance(
   };
 }
 
+function admitDirect(plan: Plan, image?: Image): Plan {
+  const payload = structuredClone(plan.payload);
+  const frame = { ...plan, payload, truncated: true };
+  const affordable = () => assemble(frame, false, image).ok;
+  if (payload && 'queries' in payload) {
+    for (const q of [...payload.queries].reverse()) {
+      if ('results' in q) {
+        for (const chunk of [...q.results].reverse()) {
+          if (prefix(chunk.text, value => (chunk.text = value))) return frame;
+          q.results.pop();
+          if (affordable()) return frame;
+        }
+      } else if (q.result) {
+        for (const item of [...q.result.items].reverse()) {
+          if (
+            prefix(item.snippet, value => (item.snippet = value)) ||
+            prefix(item.title, value => (item.title = value))
+          )
+            return frame;
+          q.result.items.pop();
+          if (
+            !payload.queries.some(
+              other =>
+                'result' in other && other.result?.items.some(i => i.sourceId === item.sourceId)
+            )
+          )
+            frame.sources = frame.sources.filter(s => s.sourceId !== item.sourceId);
+          if (affordable()) return frame;
+        }
+      }
+    }
+    if ('title' in payload) payload.title = null;
+  } else if (payload && 'matches' in payload) {
+    payload.truncated = true;
+    payload.title = null;
+    while (payload.matches.length && !affordable()) payload.matches.pop();
+  } else if (payload && 'requestedUrl' in payload) delete payload.requestedUrl;
+  return frame;
+
+  function prefix(text: string, set: (value: string) => void) {
+    set('');
+    if (!affordable()) return false;
+    const scalars = Array.from(text);
+    let lo = 0,
+      hi = scalars.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      set(scalars.slice(0, mid).join(''));
+      if (affordable()) lo = mid;
+      else hi = mid - 1;
+    }
+    set(scalars.slice(0, lo).join(''));
+    return true;
+  }
+}
+
 export function publish(plan: Plan, jpeg?: string): Published {
   const output = tryPublish(plan, jpeg);
   requireLimit(!!output);
   return output;
 }
-export function tryPublish(plan: Plan, jpeg?: string) {
+export function tryPublish(plan: Plan, jpeg?: string): Published | undefined {
   let image: Image | undefined;
   if (jpeg !== undefined) {
     image = imageBlock.parse({ type: 'image', mimeType: 'image/jpeg', data: jpeg });
@@ -333,16 +409,40 @@ export function tryPublish(plan: Plan, jpeg?: string) {
         Buffer.byteLength(jpeg, 'base64') === plan.payload.bytes
     );
   }
-  if (plan.sources.some(s => s.findings?.length))
-    trimFindings(plan, () => assemble(plan, false, image).ok);
-  const { output, bytes, total, textBytes, cost, ok } = assemble(plan, true, image);
-  if (!ok) return;
+  if (plan.inspection && !matchesInspection(plan)) throw new ControlError('inspection_failed');
+  const original = plan;
+  const inspection = plan.inspection ?? inspect(plan);
+  let sources = plan.sources.map(s => reported(s, inspection, { shouldIncludeCoordinates: true }));
+  if (
+    plan.retrieval === literalRetrieval &&
+    sources.length === 1 &&
+    sources[0].sourceId === 's1' &&
+    !sources[0].findings?.length &&
+    !sources[0].findingsOmitted &&
+    eligible(sources[0])
+  )
+    sources[0] = pageRecord(sources[0].coverage);
+  const observed = { ...plan, sources };
+  if (sources.some(s => s.findings?.length))
+    trimFindings(observed, () => assemble(plan, false, image, sources).ok);
+  let candidate = assemble(plan, true, image, sources);
+  if (!candidate.ok && !plan.inspection && assemble(plan, false, image).ok) {
+    // Direct publication can receive an already filled I1b frame. Price
+    // prefixes against the actual mandatory reports just as the selectors do.
+    plan = admitDirect({ ...plan, inspection }, image);
+    sources = plan.sources.map(s => reported(s, inspection));
+    candidate = assemble(plan, true, image, sources);
+  }
+  if (!candidate.ok) return;
+  const { output, bytes, total, textBytes, cost } = candidate;
   const { budget } = scope();
   budget.meter('resultBytes', total);
   budget.meter('resultTextBytes', textBytes);
   budget.meter('resultTokens', tokens(textBytes));
   budget.meter('envelopeBytes', bytes);
   budget.meter('evidenceTokens', cost.tokens);
+  const delivered = plan === original ? undefined : output.structuredContent.payload;
+  recordObservation(plan.sources, inspection, original, delivered);
   issued.add(output);
   return output;
 }

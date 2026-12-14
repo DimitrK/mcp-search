@@ -1,3 +1,11 @@
+import {
+  bindProjection,
+  extractions,
+  inspect,
+  matchesInspection,
+  type Inspection,
+} from '../../core/security/inbound/coverage';
+import { ControlError } from '../../core/errors';
 import { textBytes } from '../../core/content/textBytes';
 import { allPathsMissed } from '../../core/similarity/retrieval';
 import { effectiveLimits } from '../../core/security/budget';
@@ -18,10 +26,17 @@ import {
   remainingWire,
   share,
   tryPublish,
+  type Published,
   type Take,
 } from './publish';
 
-export function findPage(payload: FindPayload) {
+// Every terminal or paginated view must carry the original page inspection.
+function pagePublisher(inspection: Inspection): (page: Plan) => Published {
+  return page => publish(bindProjection({ ...page, inspection }));
+}
+
+export function findPage(payload: FindPayload): Published {
+  const inspection = inspect({ sources: [pageRecord()], payload });
   const titleField = payload.title && boundedText(payload.title, 'title');
   let clipped = titleField !== payload.title;
   const windows = payload.matches.map(m => {
@@ -37,6 +52,7 @@ export function findPage(payload: FindPayload) {
   };
   const plan: Plan = {
     sources: [pageRecord()],
+    inspection,
     payload,
     retrieval: literalRetrieval,
     truncated: payload.truncated,
@@ -49,7 +65,7 @@ export function findPage(payload: FindPayload) {
   const oversized = (m: FindPayload['matches'][number]) =>
     large(m.text) || large(m.context) || m.sectionPath.some(large);
   if (!(payload.title && large(payload.title)) && !payload.matches.some(oversized)) {
-    const full = tryPublish(plan);
+    const full = tryPublish(bindProjection(plan));
     if (full) return full;
   }
   plan.truncated = payload.truncated = true;
@@ -74,7 +90,7 @@ export function findPage(payload: FindPayload) {
     payload.title = title;
     if (!fits(plan)) payload.title = null;
   }
-  return publish(plan);
+  return publish(bindProjection(plan));
 }
 
 // The handle has a fixed wire cost. Only nonterminal pages need this frame.
@@ -101,6 +117,7 @@ function remaining(state: PageState, positions?: Position[]): ReadPlan {
   });
   return {
     sources: [pageRecord()],
+    inspection: state.inspection,
     payload: { ...payload, title, queries },
     retrieval,
     truncated,
@@ -544,7 +561,20 @@ export function readPage(
   session: string,
   position?: Position[],
   previous?: string
-) {
+): Published {
+  // Resumed state already includes the inspection from the authenticated snapshot.
+  let { inspection } = state;
+  if (!previous || !inspection) {
+    const payload =
+      state.continuation && !extractions.has(state.payload)
+        ? { ...state.payload, queries: state.continuation }
+        : state.payload;
+    const input = { sources: [pageRecord()], payload, inspection };
+    if (inspection && !matchesInspection(input)) throw new ControlError('inspection_failed');
+    inspection ??= inspect(input);
+    state = { ...state, inspection };
+  }
+  const publish = pagePublisher(inspection);
   const positions = state.payload.queries.map((_, i) => ({
     index: 0,
     offset: 0,

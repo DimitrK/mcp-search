@@ -1,4 +1,8 @@
 import { test, expect, jest } from '@jest/globals';
+import type { PageState } from '../../../src/core/security/continuations';
+import * as watchdog from '../../../src/core/security/inbound/watchdog';
+import * as inbound from '../../../src/core/security/inbound/coverage';
+import * as detector from '../../../src/core/security/inbound/scanner';
 import { ControlError, HttpStatusError } from '../../../src/core/errors';
 import { withCall } from '../../../src/core/security/budget';
 import * as budget from '../../../src/core/security/budget';
@@ -8,7 +12,7 @@ import { handleWebSearch } from '../../../src/handlers/webSearch';
 import { loadPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
 import { createSearchProviderFromEnvironment } from '../../../src/core/search/searchProviderFactory';
-import type { Item, SearchPayload } from '../../../src/mcp/results/contract';
+import type { Item, SearchPayload, Source } from '../../../src/mcp/results/contract';
 import type { SearchProvider, SearchProviderName } from '../../../src/core/search/searchProvider';
 
 jest.mock('../../../src/core/search/searchProviderFactory');
@@ -25,12 +29,12 @@ jest.mock('../../../src/config/environment', () => {
   return { configurationGeneration: () => 0, getEnvironment: () => env };
 });
 
-const MockedCreateSearchProvider = createSearchProviderFromEnvironment as jest.MockedFunction<
+const mockCreateSearchProvider = createSearchProviderFromEnvironment as jest.MockedFunction<
   typeof createSearchProviderFromEnvironment
 >;
 const mockLoadPage = loadPage as jest.MockedFunction<typeof loadPage>;
 
-function page(url: string, query: string, refs: Entry['refs']) {
+function page(url: string, query: string, refs: Entry['refs']): PageState {
   return {
     input: { url, maxResults: 30, forceRefresh: false, includeMetadata: false },
     hash: 'fixture',
@@ -72,6 +76,7 @@ const link = (
   },
 });
 type Entry = ReturnType<typeof link>;
+type Reply = Awaited<ReturnType<typeof handleWebSearch>>;
 type Options = {
   sourceTokens?: number;
   evidenceTokens?: number;
@@ -89,7 +94,7 @@ async function searchFixture(
     provider?: SearchProviderName;
     failures?: Map<string, Error>;
   } = {}
-) {
+): Promise<Reply> {
   const provider = options.provider ?? 'tavily';
   const qs = groups.map((_, i) => (groups.length === 1 ? 'test' : 'q' + (i + 1)));
   const search = jest.fn<SearchProvider['search']>().mockResolvedValue({
@@ -98,7 +103,7 @@ async function searchFixture(
       result: { provider, items: groups[i].map(x => x.raw) },
     })),
   });
-  MockedCreateSearchProvider.mockReturnValue({ name: provider, displayName: provider, search });
+  mockCreateSearchProvider.mockReturnValue({ name: provider, displayName: provider, search });
   const pending = groups.map(group => [...group]);
   mockLoadPage.mockImplementation(async ({ url, query }) => {
     const failure = options.failures?.get(url);
@@ -145,7 +150,15 @@ function stream(seed: number, index: number) {
   return { random, permute };
 }
 
-function generate(seed: number, index: number) {
+type AllocationFixture = {
+  groups: Entry[][];
+  shuffled: Entry[][];
+  queryOrder: number[];
+  limits: Options;
+  enrich: boolean;
+};
+
+function generate(seed: number, index: number): AllocationFixture {
   const { random, permute } = stream(seed, index);
   const pick = <T>(...xs: T[]) => xs[random(xs.length)];
   const limits = {
@@ -192,7 +205,7 @@ function generate(seed: number, index: number) {
   return { groups, shuffled, queryOrder: permute([...groups.keys()]), limits, enrich };
 }
 
-function difference(a: SearchPayload, b: SearchPayload) {
+function difference(a: SearchPayload, b: SearchPayload): string {
   const values = (payload: SearchPayload, field: (item: Item) => unknown) =>
     JSON.stringify(
       payload.queries.map(q =>
@@ -209,28 +222,152 @@ function difference(a: SearchPayload, b: SearchPayload) {
   return 'ordering';
 }
 
+type Diagnostic = {
+  scannerMicros: number | null;
+  coverage: [string, Source['coverage']][] | null;
+  envelopeTokens: number;
+  referenceLengths?: number[];
+};
+
+function diagnostic(reply: Reply, inspection?: inbound.Inspection): Diagnostic {
+  const { delivery, payload } = reply.structuredContent;
+  return {
+    scannerMicros: inspection?.scannerMicros ?? null,
+    coverage: inspection ? Array.from(inspection.reports, ([id, r]) => [id, r.coverage]) : null,
+    envelopeTokens: delivery.envelopeTokens,
+    referenceLengths: (payload as SearchPayload | null)?.queries.flatMap(
+      q =>
+        q.result?.items.flatMap(
+          i => i.inPageMatchingReferences?.relevantChunks.map(c => c.text.length) ?? []
+        ) ?? []
+    ),
+  };
+}
+
+// Allow scheduling pauses only for full inspection batches in the permutation
+// fixtures. Keep shorter remaining budgets and every other VM script intact.
+async function withInspectionTrace(
+  check: (scans: () => inbound.Inspection[]) => Promise<void>
+): Promise<void> {
+  const run = watchdog.runInspection;
+  const trace = jest.spyOn(inbound, 'inspectSearch');
+  const batch = jest.spyOn(watchdog, 'runInspection');
+  try {
+    batch.mockImplementation((work, timeout) => run(work, timeout === 100 ? 1000 : timeout));
+    await check(() => trace.mock.results.map(r => r.value as inbound.Inspection));
+  } finally {
+    batch.mockRestore();
+    trace.mockRestore();
+  }
+}
+
+function allocationSearch(
+  { groups, shuffled, queryOrder, limits, enrich }: AllocationFixture,
+  { isPermuted = false }: { isPermuted?: boolean } = {}
+): Promise<Reply> {
+  const options = { display: true, enrich };
+  return isPermuted
+    ? searchFixture(shuffled, limits, { ...options, queryOrder })
+    : searchFixture(groups, limits, options);
+}
+
+async function compareOrders(
+  fixture: AllocationFixture
+): Promise<{ baseline: Reply; actual: Reply }> {
+  const baseline = await allocationSearch(fixture);
+  const actual = await allocationSearch(fixture, { isPermuted: true });
+  return { baseline, actual };
+}
+
+function isIncomplete(scan: inbound.Inspection | undefined): boolean {
+  return (
+    !scan ||
+    Array.from(scan.reports.values()).some(
+      ({ coverage }) => coverage.text !== 'complete' || coverage.metadata !== 'complete'
+    )
+  );
+}
+
+test('seed 5408/23 prices the same incomplete inspection in both provider orders', () =>
+  withInspectionTrace(async scans => {
+    const fixture = generate(5408, 23);
+    const clean = await allocationSearch(fixture);
+    const scan = detector.scan;
+    // Fail one field by value so the same source is affected in either order.
+    const spy = jest.spyOn(detector, 'scan').mockImplementation(text => {
+      if (text === fixture.groups[0][0].raw.link) throw Error('interrupted');
+      return scan(text);
+    });
+    try {
+      const { baseline, actual } = await compareOrders(fixture);
+      const [control, left, right] = scans();
+      try {
+        expect(isIncomplete(control)).toBe(false);
+        expect(JSON.stringify(actual)).toBe(JSON.stringify(baseline));
+        expect(baseline.structuredContent.security.sources).toContainEqual(
+          expect.objectContaining({
+            sourceId: 's1',
+            coverage: expect.objectContaining({ metadata: 'partial' }),
+          })
+        );
+        expect(baseline.structuredContent.delivery.envelopeTokens).toBeGreaterThan(
+          clean.structuredContent.delivery.envelopeTokens
+        );
+        expect(
+          difference(
+            clean.structuredContent.payload as SearchPayload,
+            baseline.structuredContent.payload as SearchPayload
+          )
+        ).toBe('evidence');
+      } catch (cause) {
+        throw new Error(
+          JSON.stringify({
+            clean: diagnostic(clean, control),
+            baseline: diagnostic(baseline, left),
+            actual: diagnostic(actual, right),
+          }),
+          { cause }
+        );
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  }));
+
 test.each([24, 26, 27, 28, 29, 5408])(
   'allocation is byte-identical across provider permutations, seed %i',
-  async seed => {
-    const failures: Record<string, number[]> = {};
-    for (let index = 0; index < 512; index++) {
-      jest.clearAllMocks();
-      const { groups, shuffled, queryOrder, limits, enrich } = generate(seed, index);
-      const opts = { display: true, enrich };
-      const baseline = await searchFixture(groups, limits, opts);
-      const actual = await searchFixture(shuffled, limits, { ...opts, queryOrder });
-      if (baseline.isError || actual.isError)
-        throw new Error(`unexpected error at ${seed}/${index}`);
-      if (JSON.stringify(baseline) !== JSON.stringify(actual)) {
-        const category = difference(
-          baseline.structuredContent.payload as SearchPayload,
-          actual.structuredContent.payload as SearchPayload
-        );
-        (failures[category] ??= []).push(index);
+  seed =>
+    withInspectionTrace(async scans => {
+      const failures: Record<string, unknown[]> = {};
+      for (let index = 0; index < 512; index++) {
+        jest.clearAllMocks();
+        const { baseline, actual } = await compareOrders(generate(seed, index));
+        const [left, right] = scans();
+        const isInterrupted = isIncomplete(left) || isIncomplete(right);
+        if (
+          baseline.isError ||
+          actual.isError ||
+          JSON.stringify(baseline) !== JSON.stringify(actual) ||
+          isInterrupted
+        ) {
+          const category =
+            baseline.isError || actual.isError
+              ? 'unexpected error'
+              : isInterrupted
+                ? 'inspection'
+                : difference(
+                    baseline.structuredContent.payload as SearchPayload,
+                    actual.structuredContent.payload as SearchPayload
+                  );
+          (failures[category] ??= []).push({
+            index,
+            baseline: diagnostic(baseline, left),
+            actual: diagnostic(actual, right),
+          });
+        }
       }
-    }
-    if (Object.keys(failures).length) throw new Error(JSON.stringify({ seed, failures }));
-  },
+      if (Object.keys(failures).length) throw new Error(JSON.stringify({ seed, failures }));
+    }),
   120000
 );
 
@@ -517,11 +654,10 @@ test('#24 a provider tie pays for the other query’s preference even at a lower
   expect([tight.ids, loose.ids]).toEqual(['a', '0b']);
 });
 
-type Reply = Awaited<ReturnType<typeof searchFixture>>;
-function items(reply: Reply, query = 0) {
+function items(reply: Reply, query = 0): Item[] {
   return (reply.structuredContent.payload as SearchPayload).queries[query].result!.items;
 }
-function winners(reply: Reply) {
+function winners(reply: Reply): string {
   return (reply.structuredContent.payload as SearchPayload).queries
     .map(q =>
       q
@@ -536,7 +672,7 @@ async function orders(
   groups: Entry[][],
   limits: Options,
   options: Parameters<typeof searchFixture>[2] = {}
-) {
+): Promise<[Reply, Reply]> {
   const forward = await searchFixture(groups, limits, options);
   const backward = await searchFixture(
     groups.map(g => [...g].reverse()),
@@ -1792,6 +1928,8 @@ function canAdmitSnippet(fixture: Settlement, v: Variant, pool: number) {
 
 async function checkPermutations() {
   const seed = 14056;
+  // Observe the real watchdog here, including fixture 74 at pool 11.
+  const inspections = jest.spyOn(inbound, 'inspectSearch');
   const trace = jest.spyOn(order, 'rankSearch');
   const limits = budget.effectiveLimits;
   const effective = jest.spyOn(budget, 'effectiveLimits');
@@ -1826,6 +1964,8 @@ async function checkPermutations() {
           failures.get(why)!.add(index + '/' + pool);
         };
         let delivery: string | undefined;
+        let baseline: (() => unknown) | undefined;
+        let captured = false;
         if (!pool) effective.mockImplementation(() => ({ ...limits(), evidenceTokens: 0 }));
         for (const variant of variants) {
           jest.clearAllMocks();
@@ -1838,8 +1978,28 @@ async function checkPermutations() {
           if (JSON.stringify(trace.mock.results.at(-1)?.value) !== ranking) fail('rank');
           const actual = byQuery(reply);
           const visible = JSON.stringify([actual, reply.structuredContent.delivery]);
+          const result = inspections.mock.results.at(-1);
+          const inspection = result?.type === 'return' ? result.value : undefined;
+          const snapshot = () => ({
+            variant: variants.indexOf(variant),
+            items: actual,
+            delivery: reply.structuredContent.delivery,
+            inspection: diagnostic(reply, inspection),
+            reports:
+              inspection &&
+              Array.from(inspection.reports.values(), ({ digest: _digest, ...report }) => report),
+          });
           delivery ??= visible;
-          if (visible !== delivery) fail('permutation');
+          baseline ??= snapshot;
+          if (visible !== delivery) {
+            fail('permutation');
+            if (!captured) {
+              console.error(
+                JSON.stringify({ seed, index, pool, baseline: baseline(), differing: snapshot() })
+              );
+              captured = true;
+            }
+          }
           if (!prefixOf(actual, full)) fail('prefix');
           // A higher-ranked opening can replace a cheaper one at the next pool.
           const expected = rankedCharges(fixture, variant, pool, room(pool));
@@ -1871,6 +2031,7 @@ async function checkPermutations() {
       });
     }
   } finally {
+    inspections.mockRestore();
     effective.mockRestore();
     trace.mockRestore();
   }

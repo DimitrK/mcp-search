@@ -862,24 +862,33 @@ test.each(['read', 'transaction'])(
     const retire = jest.fn(async () => {});
     const pool = new WorkerDuckDbPool(1000, { dbRun: async () => {}, closeDb: retire });
     let resume!: () => void;
-    const block = () =>
+    const block = (): Promise<void> =>
       new Promise<void>(resolve => {
         resume = resolve;
       });
+    jest.useFakeTimers();
     try {
-      await expect(
-        withCall(
-          () => (kind === 'read' ? pool.withConnection(block) : pool.runInTransaction(block)),
-          undefined,
-          { callMs: 30 }
-        )
-      ).rejects.toThrow(TimeoutError);
+      const pending = withCall(
+        () => (kind === 'read' ? pool.withConnection(block) : pool.runInTransaction(block)),
+        undefined,
+        { callMs: 30 }
+      );
+      const expired = expect(pending).rejects.toThrow(TimeoutError);
+      // Let acquisition and BEGIN finish before the call can expire.
+      await jest.advanceTimersByTimeAsync(0);
       expect(resume).toBeDefined();
+      expect(retire).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(30);
+      await expired;
       expect(retire).toHaveBeenCalledTimes(1);
-      expect(
-        await Promise.race([pool.runInTransaction(async () => 42), wait(300).then(() => 0)])
-      ).toBe(42);
+      const next = Promise.race([
+        pool.runInTransaction(async () => 42),
+        new Promise<number>(resolve => setTimeout(() => resolve(0), 300)),
+      ]);
+      await jest.advanceTimersByTimeAsync(300);
+      expect(await next).toBe(42);
     } finally {
+      jest.useRealTimers();
       resume?.();
       await pool.close();
     }
@@ -963,15 +972,31 @@ test('browser close is acknowledged beyond the former cleanup cutoff', async () 
     .mocked(chromium.launch)
     .mockResolvedValueOnce(b)
     .mockImplementationOnce(async () => {
-      await wait(650);
+      await new Promise<void>(resolve => setTimeout(resolve, 650));
       return b;
     });
   await probeBrowser();
   const close = jest.spyOn(b, 'close');
-  await expect(
-    withCall(() => withPage(() => withBrowser(jest.fn())), undefined, { pageMs: 30 })
-  ).rejects.toThrow(TimeoutError);
-  expect(close).toHaveBeenCalledTimes(1);
+  jest.useFakeTimers();
+  try {
+    const pending = withCall(() => withPage(() => withBrowser(jest.fn())), undefined, {
+      pageMs: 30,
+    });
+    const settled = jest.fn();
+    void pending.then(settled, settled);
+    const expired = expect(pending).rejects.toThrow(TimeoutError);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(chromium.launch).toHaveBeenCalledTimes(2);
+    // The page has expired, but cleanup must wait for the late launch.
+    await jest.advanceTimersByTimeAsync(649);
+    expect(settled).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    await expired;
+    expect(close).toHaveBeenCalledTimes(1);
+  } finally {
+    jest.useRealTimers();
+  }
 });
 test('unresolved embedding DNS cannot consume lexical recovery time', async () => {
   const page = await fixture((_req, res) => res.end('<main>needle visible</main>'), true);

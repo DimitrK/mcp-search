@@ -1,4 +1,5 @@
 import { inspectOutbound } from '../core/security/outbound/inspector';
+import { bindProjection, extractions, inspectSearch } from '../core/security/inbound/coverage';
 import { textBytes } from '../core/content/textBytes';
 import { deliverEvidence } from '../core/similarity/evidence';
 
@@ -296,7 +297,13 @@ export async function handleWebSearch(
           ...(typeof raw.formattedUrl === 'string' && { formattedUrl: raw.formattedUrl }),
         };
         items.push(item);
-        projected.push({ source, item, group, display });
+        projected.push({
+          source,
+          item,
+          group,
+          display,
+          extraction: page && !('matches' in page) ? extractions.get(page.payload) : undefined,
+        });
       }
     }
     if (warnings.size) payload.warnings = [...warnings].sort();
@@ -305,6 +312,7 @@ export async function handleWebSearch(
     else await notify();
     // Settle actual page retrievals. Provider-only fields and display labels
     // are allocated independently by selectSearch.
+    const inspection = inspectSearch(projected.filter(link => eligible(link.source)));
     const enhancedResults = payload.queries;
     const settlementPayload = {
       ...payload,
@@ -389,6 +397,7 @@ export async function handleWebSearch(
     const plan: Plan & { payload: SearchPayload } = {
       payload,
       sources: [],
+      inspection,
       conditions: conditionsByQuery.flat(),
       partial: payload.queries.some(q => q.error),
       ...(allFailed && { error: toToolError(null, { code: 'all_queries_failed' }) }),
@@ -452,6 +461,6 @@ export async function handleWebSearch(
         }
       }
     }
-    return publish(selected);
+    return publish(bindProjection(selected));
   });
 }

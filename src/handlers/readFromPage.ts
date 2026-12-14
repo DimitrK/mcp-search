@@ -2,6 +2,7 @@ import { inspectOutbound } from '../core/security/outbound/inspector';
 import { holdClaim } from '../transport/deliveryGuard';
 import { withProvenance, type Provenance } from '../core/security/provenance';
 import { checkDocument, withEmbeddingSource } from '../core/security/persistence';
+import { extractions, type Fields } from '../core/security/inbound/coverage';
 import {
   settleQueries,
   resolveQuery,
@@ -100,6 +101,13 @@ async function acquirePageRead(url: string, log: pino.Logger): Promise<() => voi
 
 const rawNote = 'Content extraction severely degraded - raw text only, no HTML structure preserved';
 
+function extracted(page: PageText, url: string): Fields {
+  return {
+    text: page.text ? [page.text] : [],
+    metadata: [page.metadata.title ?? '', url, ...page.headings.map(h => h.text)].filter(Boolean),
+  };
+}
+
 function findResponse(
   input: Pick<ReadFromPageInputType, 'url' | 'includeMetadata'>,
   find: FindInputType,
@@ -115,6 +123,7 @@ function findResponse(
     ...result,
     matches: result.matches.map(m => ({ ...m, sourceId: 's1' })),
   };
+  extractions.set(response, extracted(page, input.url));
   scope().budget.charge('textBytes', textBytes(response));
   return withProvenance(response, page.provenance);
 }
@@ -422,6 +431,7 @@ async function retrieve(
   const response = await fetchUrl(url, existing?.etag ? { etag: existing.etag } : {}, token);
   checkDocument(url);
   let document: DocumentRow;
+  let extractionFields: Fields | undefined;
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let eligible: RelevantChunkType[] | undefined;
   let semantic: SemanticAttempts = [];
@@ -478,6 +488,7 @@ async function retrieve(
         await context?.sendProgress(100, 100, 'completed');
         return { result, url, generation: undefined };
       }
+      extractionFields = extracted(page, input.url);
       const fields = {
         title: metadata.title ?? undefined,
         metadata,
@@ -594,6 +605,15 @@ async function retrieve(
     }
 
     checkDocument(url);
+    // A validated 304 supplies the complete retained chunks, before ranking.
+    extractionFields ??= {
+      text: eligible.map(c => c.text).filter(Boolean),
+      metadata: [
+        responseFields(document).title ?? '',
+        input.url,
+        ...eligible.flatMap(c => c.sectionPath ?? []),
+      ].filter(Boolean),
+    };
     settlement.chargeLexical();
     const results: Matches = requested.length
       ? requested.map(({ query, index }) =>
@@ -691,6 +711,7 @@ async function retrieve(
         })),
       },
     };
+    extractions.set(state.payload, extractionFields);
     if (originals && results.some(q => q.note === 'truncated')) {
       state.continuation = state.payload.queries.map((q, i) =>
         q.note === 'truncated' ? { ...q, note: undefined, results: originals[i] } : q
