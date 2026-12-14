@@ -1,7 +1,11 @@
+import { withProvenance, type Provenance } from '../core/security/provenance';
+import { checkDocument, withEmbeddingSource } from '../core/security/persistence';
 import {
   settleQueries,
   resolveQuery,
   allPathsMissed,
+  retrievalCoverage,
+  retrievalMethod,
   type SemanticAttempts,
 } from '../core/similarity/retrieval';
 import { boundedCosine, unitVector } from '../core/vector/validateVector';
@@ -25,7 +29,7 @@ import {
 import { createEmbeddingProvider } from '../core/vector/embeddingProvider';
 import { assertPublicHttpUrl } from '../core/security/publicHttpUrl';
 import type pino from 'pino';
-import { getPageText, rememberPageText, type PageText } from '../core/content/pageTextCache';
+import { getPageText, preparePageText, type PageText } from '../core/content/pageTextCache';
 import { findOnPage } from '../core/content/findOnPage';
 import {
   ReadFromPageInput,
@@ -98,7 +102,7 @@ function findResponse(
     matches: result.matches.map(m => ({ ...m, sourceId: 's1' })),
   };
   scope().budget.charge('textBytes', textBytes(response));
-  return response;
+  return withProvenance(response, page.provenance);
 }
 
 export async function handleReadFromPage(
@@ -124,7 +128,8 @@ export async function handleReadFromPage(
   return readWith(
     input,
     logger,
-    page => ('matches' in page ? findPage(page) : readPage(page, session)),
+    page =>
+      withProvenance('matches' in page ? findPage(page) : readPage(page, session), page.provenance),
     context,
     signal
   ).catch(cause => withCall(async () => failure(cause)));
@@ -139,10 +144,12 @@ export function loadPage(
   return readWith(input, logger, page => page, context);
 }
 
+type Retrieved = (PageState | FindPayload) & { readonly provenance?: Provenance };
+
 function readWith<T>(
   input: ReadFromPageInputType,
   logger: pino.Logger,
-  project: (page: PageState | FindPayload) => T,
+  project: (page: Retrieved) => T,
   context?: HandlerContext,
   signal?: AbortSignal
 ) {
@@ -180,6 +187,7 @@ function readWith<T>(
     async token => {
       const admission = Settlement.forPage(input.query);
       const url = checkedUrl ?? validateUrl();
+      checkDocument(url);
       const correlationId = generateCorrelationId();
       const log = logger.child({ correlationId });
       // No shared promise, URL key or cached extraction for transient reads.
@@ -187,9 +195,18 @@ function readWith<T>(
       const release = flows().retain ? await acquirePageRead(url, log) : undefined;
       try {
         checkDeadline();
-        return project(
-          await retrieve(input, url, log, correlationId, token, admission, generation, context)
+        const result = await retrieve(
+          input,
+          url,
+          log,
+          correlationId,
+          token,
+          admission,
+          generation,
+          context
         );
+        checkDocument(url);
+        return project(result);
       } finally {
         release?.();
       }
@@ -272,13 +289,14 @@ async function retrieve(
   settlement: Settlement,
   generation: number | undefined,
   context?: HandlerContext
-): Promise<PageState | FindPayload> {
+): Promise<Retrieved> {
   const env = getEnvironment();
   const { budget } = scope();
   const policy = flows(env);
   const { queries, requested } = settlement;
-  // The lexical preview and final delivery must leave the same space for
-  // the response fields, including when JSON escapes limit the text prefix.
+  // Keep the original lexical reservation before ranking. A shorter preview
+  // could give a query vector bytes already owed to a lexical hit. Charge
+  // coverage with the final frame, once the retrieval method is known.
   const responseFields = (document: DocumentRow) => ({
     url: input.url,
     title: document.metadata?.title ?? document.title ?? null,
@@ -361,13 +379,15 @@ async function retrieve(
   const existing = eligibleRecord(key, stored?.content_hash) ? stored : null;
   await context?.sendProgress(10, 100, 'page_fetch');
   const response = await fetchUrl(url, existing?.etag ? { etag: existing.etag } : {}, token);
-  checkDeadline();
+  checkDocument(url);
   let document: DocumentRow;
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let eligible: RelevantChunkType[] | undefined;
   let semantic: SemanticAttempts = [];
-  let partial: RetrievalInfo | undefined;
+  let capacityLimited = false;
   let unconfigured = false;
+  let embeddedChunks = 0;
+  let unembedded: Set<string> | undefined;
   let manager: SimilaritySearchManager | null = null;
   try {
     if (response.notModified) {
@@ -379,10 +399,11 @@ async function retrieve(
       budget.charge('chunks', cachedChunks.length);
       for (const chunk of cachedChunks)
         budget.charge('textBytes', textBytes(chunk.text) + textBytes(chunk.section_path));
+      unconfigured = admittedIndexDimension(url) === 0;
+      if (!unconfigured) embeddedChunks = cachedChunks.filter(row => row.embedded).length;
       reserveLexical(
         cachedChunks.map(c => ({ id: c.id, text: c.text, sectionPath: c.section_path?.split('|') }))
       );
-      unconfigured = admittedIndexDimension(url) === 0;
       if (queries.length && !unconfigured) {
         manager = await SimilaritySearchManager.create(log, { correlationId });
       }
@@ -399,12 +420,11 @@ async function retrieve(
         warnings.push('raw_fallback');
         note = rawNote;
       }
-      const hash = sha256Hex(
-        JSON.stringify([extraction.markdownContent ?? extraction.textContent, metadata.title])
-      );
-      generation = invalidateContinuations(url, hash, generation);
-      const page = rememberPageText(url, extraction, metadata);
+      checkDocument(url);
+      const { page, publish } = preparePageText(url, extraction, metadata);
+      generation = invalidateContinuations(url, page.provenance.contentHash, generation);
       if (input.find) {
+        publish();
         const result = findResponse(input, input.find, page);
         await context?.sendProgress(100, 100, 'completed');
         return result;
@@ -414,7 +434,8 @@ async function retrieve(
         metadata,
         etag: response.etag,
         last_modified: response.lastModified,
-        content_hash: hash,
+        content_hash: page.provenance?.contentHash ?? sha256Hex(extraction.textContent),
+        provenance: page.provenance,
       };
       document = { ...fields, url, last_crawled: new Date().toISOString() };
       const local = chunks.map(({ id, text, sectionPath }) => ({
@@ -423,9 +444,12 @@ async function retrieve(
         sectionPath: sectionPath.length ? [sectionPath.join(' > ')] : undefined,
       }));
       reserveLexical(local);
-      const canEmbed =
-        policy.embed &&
-        chunks.length + Number(queries.length > 0) <= budget.remaining('embeddingInputs');
+      const available = budget.remaining('embeddingInputs');
+      const maxEmbeddedChunks =
+        chunks.length + Number(queries.length > 0) <= available
+          ? chunks.length
+          : Math.max(0, available - queries.length);
+      const canEmbed = page.provenance?.embed && (maxEmbeddedChunks > 0 || !chunks.length);
       if (canEmbed && policy.retain) {
         try {
           await context?.sendProgress(50, 100, 'embed');
@@ -433,7 +457,11 @@ async function retrieve(
           manager = await SimilaritySearchManager.create(log, { correlationId });
           if (!manager) throw new EmbeddingError('unavailable');
           const store = () =>
-            manager!.storeWithEmbeddings(url, chunks, { correlationId, document: fields });
+            manager!.storeWithEmbeddings(url, chunks, {
+              correlationId,
+              document: fields,
+              maxEmbeddedChunks,
+            });
           if (queries.length) await settlement.embedDocuments(store);
           else await store();
           admitRecord(key, fields.content_hash);
@@ -444,39 +472,25 @@ async function retrieve(
         }
       } else {
         eligible = local;
-        // Rank a bounded subset transiently. Lexical matching always sees the full page.
-        let candidates = local;
-        if (!canEmbed && policy.embed && queries.length && local.length) {
-          const capacity = Math.max(0, budget.remaining('embeddingInputs') - queries.length);
-          partial = {
-            method: 'lexical',
-            semanticCoverage: 'partial',
-            lexicalCoverage: 'complete',
-            totalChunks: local.length,
-            embeddedChunks: 0,
-          };
-          const hits = new Set(
-            queries.flatMap(q =>
-              resolveQuery(q, undefined, local, input.maxResults).results.map(c => c.id)
-            )
-          );
-          candidates = [...local]
-            .sort((a, b) => Number(hits.has(b.id)) - Number(hits.has(a.id)))
-            .slice(0, capacity);
-        }
-        if (policy.embed && candidates.length && queries.length) {
+        capacityLimited = !!page.provenance?.embed && maxEmbeddedChunks < local.length;
+        if (canEmbed && queries.length) {
           try {
-            const ranked = await rankTransient(candidates, settlement, input.maxResults);
+            const ranked = await withEmbeddingSource(url, () =>
+              rankTransient(local.slice(0, maxEmbeddedChunks), settlement, input.maxResults)
+            );
             semantic = ranked.attempts;
-            if (partial && semantic.some(Boolean)) {
-              partial.method = 'hybrid';
-              partial.embeddedChunks = candidates.length;
+            if (semantic.some(Boolean)) {
+              embeddedChunks = maxEmbeddedChunks;
+              unembedded = new Set(local.slice(maxEmbeddedChunks).map(row => row.id));
             }
           } catch {
             checkDeadline();
           }
         }
       }
+      // A failed refresh can deliver fresh local text, but must leave the
+      // previous committed index, validators and literal snapshot together.
+      if (!eligible || !hasDecision(key)) publish();
     }
     if (!eligible) {
       await context?.sendProgress(70, 100, 'retrieve');
@@ -501,6 +515,11 @@ async function retrieve(
       }
       if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
       const all = cachedChunks ?? (await getAllChunksByUrl(url, { correlationId }));
+      if (!unconfigured) {
+        if (!cachedChunks) embeddedChunks = all.filter(row => row.embedded).length;
+        if (embeddedChunks && embeddedChunks < all.length)
+          unembedded = new Set(all.filter(row => !row.embedded).map(row => row.id));
+      }
       eligible = all.map(c => ({
         id: c.id,
         text: c.text,
@@ -515,6 +534,7 @@ async function retrieve(
         throw new DatabaseError('index_invalidated');
     }
 
+    checkDocument(url);
     settlement.chargeLexical();
     const results: Matches = requested.length
       ? requested.map(({ query, index }) =>
@@ -523,13 +543,16 @@ async function retrieve(
             semantic[index],
             index < 0 ? undefined : eligible,
             input.maxResults,
-            unconfigured
+            unconfigured,
+            unembedded
           )
         )
       : [{ query: '', results: eligible }];
     if (results.some(entry => entry.warnings?.includes('embedding_unavailable'))) degraded();
-
-    if (!partial && allPathsMissed(results))
+    const coverage = retrievalCoverage(retrievalMethod(results), eligible.length, embeddedChunks);
+    if (coverage.semanticCoverage === 'partial')
+      note = [note, 'semantic_coverage_partial'].filter(Boolean).join('. ');
+    else if (allPathsMissed(results))
       note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
     const payload = {
       ...responseFields(document),
@@ -561,17 +584,20 @@ async function retrieve(
     const degradedSearch = warnings.includes('embedding_unavailable');
     const retrieval: RetrievalInfo = !requested.length
       ? { method: 'document', semanticCoverage: 'not_run', lexicalCoverage: 'not_run' }
-      : partial?.method === 'hybrid'
-        ? partial
-        : degradedSearch
-          ? {
-              ...partial,
-              method: semantic.some(Boolean) ? 'hybrid' : 'lexical',
-              lexicalCoverage: 'complete',
-              semanticCoverage: partial ? 'partial' : policy.embed ? 'failed' : 'not_run',
-              error: toToolError(null, { code: 'embedding_unavailable' }),
-            }
-          : { method: 'hybrid', semanticCoverage: 'complete', lexicalCoverage: 'complete' };
+      : {
+          method: semantic.some(Boolean) ? 'hybrid' : 'lexical',
+          lexicalCoverage: 'complete',
+          semanticCoverage:
+            coverage.semanticCoverage === 'partial' || capacityLimited
+              ? 'partial'
+              : !policy.embed
+                ? 'not_run'
+                : !embeddedChunks
+                  ? 'failed'
+                  : 'complete',
+          ...(policy.embed && { totalChunks: eligible.length, embeddedChunks }),
+          ...(degradedSearch && { error: toToolError(null, { code: 'embedding_unavailable' }) }),
+        };
     const state: PageState = {
       generation: generation ?? 0,
       ...(requested.length > 1 &&
@@ -606,7 +632,7 @@ async function retrieve(
     }
     const notify = async () => context?.sendProgress(100, 100, 'completed');
     void notify().catch(() => {});
-    return state;
+    return withProvenance(state, document.provenance);
   } finally {
     await manager?.close();
   }

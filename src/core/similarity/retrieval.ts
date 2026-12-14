@@ -49,7 +49,8 @@ export function resolveQuery(
   semantic: SemanticChunk[] | undefined,
   eligible: RelevantChunkType[] | undefined,
   max: number,
-  unconfigured = false
+  unconfigured = false,
+  unembedded?: ReadonlySet<string>
 ): Entry {
   if (!eligible) return { query, ...outcomes.stopped, results: [] };
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -73,11 +74,20 @@ export function resolveQuery(
   // Semantic rank and scores take precedence, even for an overlapping hit.
   // Keep provenance through the merge, but omit it from the public chunk schema.
   const seen = new Set<string>();
-  const results = (semantic ?? []).map(({ sourceChunkIds, ...chunk }) => {
+  const ranked = (semantic ?? []).map(({ sourceChunkIds, ...chunk }) => {
     seen.add(chunk.id);
     for (const id of sourceChunkIds ?? []) seen.add(id);
     return chunk;
   });
+  // A full semantic top-k must not crowd out the only literal evidence in
+  // the unindexed portion. Order this tier before applying the result cap.
+  const results: RelevantChunkType[] = lexical
+    .filter(chunk => ranked.length && unembedded?.has(chunk.id) && !seen.has(chunk.id))
+    .map(chunk => {
+      seen.add(chunk.id);
+      return { ...chunk, score: 0.5 };
+    });
+  results.push(...ranked);
   for (const chunk of lexical) {
     if (results.length >= max) break;
     if (seen.has(chunk.id)) continue;
@@ -90,6 +100,21 @@ export function resolveQuery(
     results: results.slice(0, max),
     ...(state === 'unavailable' && { warnings: ['embedding_unavailable'] }),
   };
+}
+
+export function retrievalMethod(entries: Entry[]): Entry['method'] {
+  const methods = new Set(entries.flatMap(entry => (entry.method ? [entry.method] : [])));
+  return methods.size > 1 ? 'hybrid' : methods.values().next().value;
+}
+
+export function retrievalCoverage(
+  method: Entry['method'],
+  totalChunks: number,
+  embeddedChunks: number
+) {
+  const semanticCoverage =
+    embeddedChunks === 0 ? 'none' : embeddedChunks < totalChunks ? 'partial' : 'full';
+  return { method, semanticCoverage, totalChunks, embeddedChunks };
 }
 
 export function allPathsMissed(entries: Entry[]) {

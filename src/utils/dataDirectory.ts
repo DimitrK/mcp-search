@@ -1,3 +1,4 @@
+import { assertDirectoryScope } from '../core/security/persistence';
 import { mkdir } from 'fs/promises';
 import { dirname } from 'path';
 import { getDataDirectory, getDatabasePath } from '../config/environment';
@@ -5,6 +6,7 @@ import { logger } from './logger';
 
 export async function initializeDataDirectory(): Promise<void> {
   try {
+    assertDirectoryScope();
     const dataDir = getDataDirectory();
     const dbPath = getDatabasePath();
 

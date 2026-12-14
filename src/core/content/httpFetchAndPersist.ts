@@ -1,3 +1,5 @@
+import { decide, type Provenance } from '../security/provenance';
+import { checkDocument } from '../security/persistence';
 import { admitRecord, eligibleRecord, hasDecision, flows } from '../security/policy';
 import { textBytes } from './textBytes';
 import { withPage, checkDeadline, scope } from '../security/budget';
@@ -9,6 +11,7 @@ import { getDocument, upsertDocument } from '../vector/store/duckdbVectorStore';
 import { generateCorrelationId } from '../../utils/logger';
 
 export interface PersistResult {
+  provenance?: Provenance;
   url: string;
   statusCode: number;
   notModified: boolean;
@@ -23,6 +26,7 @@ export async function fetchAndPersistDocument(
 ): Promise<PersistResult> {
   return withPage(async token => {
     const url = normalizeUrl(inputUrl);
+    checkDocument(url);
     const cid = correlationId ?? generateCorrelationId();
     const key = 'http:' + url;
     const stored = hasDecision(key) ? await getDocument(url, { correlationId: cid }) : null;
@@ -40,6 +44,7 @@ export async function fetchAndPersistDocument(
     const nowIso = new Date().toISOString();
 
     checkDeadline();
+    checkDocument(url);
     if (res.notModified) {
       if (!existing || !eligibleRecord(key, existing.content_hash))
         throw new ControlError('disclosure_denied');
@@ -47,6 +52,7 @@ export async function fetchAndPersistDocument(
       await upsertDocument(
         {
           url,
+          provenance: existing.provenance,
           title: existing?.title,
           etag: existing?.etag,
           last_modified: existing?.last_modified,
@@ -56,8 +62,10 @@ export async function fetchAndPersistDocument(
         },
         { correlationId: cid }
       );
+      checkDocument(url);
       return {
         url,
+        provenance: existing.provenance,
         statusCode: res.statusCode,
         notModified: true,
         etag: existing?.etag,
@@ -70,10 +78,12 @@ export async function fetchAndPersistDocument(
     scope().budget.charge('textBytes', textBytes(bodyText) + textBytes(existing?.title));
     const contentHash = sha256Hex(bodyText);
 
+    const provenance = decide(contentHash);
     if (flows().retain) {
       await upsertDocument(
         {
           url,
+          provenance,
           title: existing?.title,
           etag: res.etag ?? existing?.etag,
           last_modified: res.lastModified ?? existing?.last_modified,
@@ -83,6 +93,7 @@ export async function fetchAndPersistDocument(
         },
         { correlationId: cid }
       );
+      checkDocument(url);
       admitRecord(key, contentHash);
     }
 
@@ -94,6 +105,7 @@ export async function fetchAndPersistDocument(
       lastModified: res.lastModified,
       bodyText,
       contentHash,
+      provenance,
     };
   });
 }

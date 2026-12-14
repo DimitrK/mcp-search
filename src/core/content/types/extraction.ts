@@ -1,6 +1,7 @@
 import type { HeadingInfo, SemanticInfo } from '../extractors/markdownConverter';
 
 export interface ExtractionResult {
+  provenance?: import('../../security/provenance').Provenance;
   title?: string;
   textContent: string;
   markdownContent: string; // 🆕 Structured content for semantic chunking

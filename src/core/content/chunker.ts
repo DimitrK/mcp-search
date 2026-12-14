@@ -1,8 +1,10 @@
+import type { Provenance } from '../security/provenance';
 import { checkDeadline, requireLimit } from '../security/budget';
 import type { ExtractionResult } from './types/extraction';
 import { stableChunkId } from '../../utils/contentHash';
 
 export interface ContentChunk {
+  provenance?: Provenance;
   id: string;
   text: string;
   tokens: number;
@@ -82,6 +84,7 @@ class SemanticChunker {
       const { sectionPath } = chunk;
 
       return {
+        ...(extractionResult.provenance && { provenance: extractionResult.provenance }),
         id: this.generateChunkId(url, sectionPath, text),
         text,
         tokens: this.estimateTokens(text),

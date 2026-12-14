@@ -1,7 +1,7 @@
 import { Budget, currentSignal, scope } from '../security/budget';
 import type { ContentChunk } from './chunker';
 
-type Row = { text: string; section_path?: string; embedding: number[] };
+type Row = { text: string; section_path?: string; embedding: number[] | null };
 
 // A paid chunk can advance once from extraction to embedding to storage.
 // Bind the debit to the object and budget, never to a caller-supplied flag.
@@ -30,11 +30,12 @@ export function prepareEmbeddingRows(chunks: ContentChunk[]) {
   const { budget } = scope();
   return chunks.map(chunk => {
     const row = {
+      ...(chunk.provenance && { provenance: chunk.provenance }),
       id: chunk.id,
       text: chunk.text,
       tokens: chunk.tokens,
       section_path: chunk.sectionPath.length ? chunk.sectionPath.join(' > ') : undefined,
-      embedding: [] as number[],
+      embedding: null as number[] | null,
     };
     charge(budget, chunk, row.text, row.section_path ?? '', row);
     return row;
@@ -63,6 +64,7 @@ export function chargeStoredChunks(rows: Row[]) {
   const budget = currentSignal() ? scope().budget : new Budget();
   for (const row of rows) {
     charge(budget, row, row.text, row.section_path ?? '');
+    if (row.embedding === null) continue;
     const prior = vectors.get(row.embedding);
     vectors.delete(row.embedding);
     const bytes = vectorBytes(row.embedding, row === rows[0]);

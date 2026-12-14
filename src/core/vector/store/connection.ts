@@ -1,3 +1,4 @@
+import { assertDirectoryScope } from '../../security/persistence';
 import { checkDeadline } from '../../security/budget';
 import { DuckDBInstance, type DuckDBValue, type DuckDBType } from '@duckdb/node-api';
 import { ARRAY, FLOAT, arrayValue } from '@duckdb/node-api/lib/duckdb.js';
@@ -39,6 +40,7 @@ export async function initDuckDb(): Promise<DuckDbDatabaseLike> {
     const dbPath = process.env.JEST_WORKER_ID
       ? basePath.replace(/\.duckdb$/, `.w${process.env.JEST_WORKER_ID}.duckdb`)
       : basePath;
+    assertDirectoryScope();
     mkdirSync(dirname(dbPath), { recursive: true });
     const instance = await DuckDBInstance.create(dbPath, {
       allow_unsigned_extensions: 'true',

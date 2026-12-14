@@ -1,3 +1,4 @@
+import { checkEmbeddingSource } from './persistence';
 import { capabilityChanged } from './capabilityEvents';
 import { lookup } from 'node:dns';
 import { isIP, type LookupFunction } from 'node:net';
@@ -7,7 +8,7 @@ import { ControlError } from '../errors';
 import { assertPublicHttpUrl, BlockedAddressError } from './publicHttpUrl';
 import { checkDeadline, scope, track } from './budget';
 
-export const policyVersion = 'i1a.1';
+export const policyVersion = 'i2a.1';
 
 // §3.1 "Authorization of an endpoint permits a particular operation at that destination.
 // Authorization to disclose the operation's payload is evaluated independently."
@@ -32,8 +33,8 @@ export function requireRetention() {
   if (!flows().retain) throw new ControlError('disclosure_denied');
 }
 
-// No durable evidence of eligibility yet. Only this deployment's successful replacements
-// can be revalidated. Eviction or restart forces fresh acquisition, including on upgrade.
+// Live admissions also bind revalidation and ranking to a committed replacement
+// in this deployment. Stored provenance is checked independently on every read.
 interface Admission {
   identity: string;
   dimension?: number;
@@ -62,12 +63,25 @@ export function eligibleRecord(key: string, identity?: string | null) {
     flows().retain && !!identity && decisions.get(getEnvironment())?.get(key)?.identity === identity
   );
 }
-export function invalidateRecord(key: string) {
-  decisions.get(getEnvironment())?.delete(key);
+let revokeSnapshot: ((url: string, replacementHash?: string) => void) | undefined;
+export function onRecordInvalidated(listener: NonNullable<typeof revokeSnapshot>) {
+  revokeSnapshot = listener;
 }
+
+export function invalidateRecord(key: string, replacementHash?: string) {
+  decisions.get(getEnvironment())?.delete(key);
+  revokeSnapshot?.(key.slice(key.indexOf(':') + 1), replacementHash);
+}
+export function reconcileDocument(url: string, hash?: string) {
+  for (const key of ['index:' + url, 'http:' + url]) {
+    if (!eligibleRecord(key, hash)) invalidateRecord(key, hash);
+  }
+}
+
 export function invalidateIndexes() {
   const records = decisions.get(getEnvironment());
-  if (records) for (const key of records.keys()) if (key.startsWith('index:')) records.delete(key);
+  if (records)
+    for (const key of records.keys()) if (key.startsWith('index:')) invalidateRecord(key);
 }
 export function admitRecord(key: string, identity: string, dimension?: number) {
   checkDeadline();
@@ -80,7 +94,7 @@ export function admitRecord(key: string, identity: string, dimension?: number) {
   // supply the committed width, including zero for an empty, untyped index.
   if (dimension === undefined && key.startsWith('index:')) dimension = 1536;
   records.set(key, { identity, dimension });
-  if (records.size > 1024) records.delete(records.keys().next().value!);
+  if (records.size > 1024) invalidateRecord(records.keys().next().value!);
   decisions.set(env, records);
 }
 
@@ -285,7 +299,10 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
       const inputs = parsed.data.input;
       const prefix = inputs.slice(0, request.queryCount ?? 0);
       // The slot and every enclosing budget must admit the same POST, retries included.
-      admit = () => budget.submitEmbedding(inputs.length, prefix);
+      admit = () => {
+        checkEmbeddingSource();
+        budget.submitEmbedding(inputs.length, prefix);
+      };
     } else {
       const parsed = tavily.safeParse(data);
       if (!parsed.success) deny();

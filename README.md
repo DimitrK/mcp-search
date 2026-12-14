@@ -118,7 +118,7 @@ Supply settings from an operator-controlled launcher. Keep the executable, confi
 - `ALLOW_SEARCH_DISCLOSURE=true` permits queries to the chosen provider unless deployment or input is confidential. The optional `SEARCH_PROVIDER_URL` is the full endpoint for that provider's request format. Service permissions apply only to the configured operation. The server checks DNS on each connection, rejects changes and refuses service redirects.
 - `DEPLOYMENT_CLASSIFICATION`, `INPUT_CLASSIFICATION` and `DOCUMENT_CLASSIFICATION` default to `unknown`. Each may be `public`, `unknown` or `confidential`. Only classify a whole deployment as public when the operator can vouch for all of those inputs and documents. This grants no per-tenant isolation.
 - All three classifications must be public before `ALLOW_RETENTION=true` permits snapshots or `ALLOW_EMBEDDING_DISCLOSURE=true` permits sending queries and document chunks. Both permissions default to false. Even a local Ollama server requires disclosure permission. Set its base URL explicitly, for example `http://127.0.0.1:11434`. Use a reachable hostname inside containers. No localhost rewriting occurs.
-- Previously stored documents lack trusted eligibility. Restart or eviction requires a fresh acquisition before reuse. When embedding is unavailable, query matching falls back to local text.
+- The server withholds confidential documents from page reads, literal search, indexing and embedding. Unknown classification still permits stateless local matching. Store and snapshot reads check the current policy against the original decision.
 - Inspect `experimental["mcp-search"]` at initialization and `_meta` on tool results for capability flags and reasons. Browser operations require Chromium to report active PID namespaces, seccomp and adequate sandboxing at startup and on use. A missing or unverifiable sandbox disables browser operations. Transient failures permit retry. Public HTTP extraction remains available.
 
 The [example settings](.env.example) list maximum values. Each call allows four queries of 1,024 UTF-8 bytes each, eight pages, two concurrent requests, 32 MiB of processed text, 2,000 chunks and 32 embedding inputs including retries. Each response permits 2 MiB on the wire and 6 MiB after decompression, including errors. Each page gets 20 seconds and 40 browser requests within a 45-second call. Limit violations stop work.
@@ -283,7 +283,9 @@ mcp-search cleanup --dry-run
 
 ### Configuration Changes & Migration
 
-A restart or deployment change clears the process-local eligibility ledger. Previous chunks require a fresh eligible replacement before they can be searched again. Files on disk alone provide no evidence that a document may be reused. With unknown classification the server can still fetch pages and match text locally.
+Each document and chunk records the classification, deployment scope, content identity, policy version, scanner version, quarantine state and retention and embedding decisions. The scanner version is `none` until scanning is available. The first store read of a legacy record atomically marks the document and its chunks `unknown` and restricted. Only fresh acquisition under a trusted policy can establish new provenance. Restart and eviction clear live admissions. Previous chunks require a fresh eligible replacement before revalidation or ranking.
+
+The internal `quarantineDocument(url)` operation records a persistent denial for the normalized URL under `DATA_DIR/.quarantine/` before purging the active database and evicting its literal search snapshot. The denial applies across models, content changes, process restarts and forced refreshes. Ordinary cache cleanup and `deleteDocument(url)` leave that denial in place. Preserve the hidden state directories and files with the database when moving or restoring a deployment.
 
 | Setting changed | Effect on stored data |
 | --- | --- |
@@ -295,6 +297,8 @@ A restart or deployment change clears the process-local eligibility ledger. Prev
 Logs contain bounded reason codes and opaque correlation IDs. Do not rely on a verbose migration message to detect a dimension change.
 
 ### Data Isolation & Multi-Tenancy
+
+Use a distinct, private `DATA_DIR` and a stable operator-supplied `DEPLOYMENT_SCOPE` for each deployment. Scope names accept 1–128 ASCII letters, digits, dots, underscores or hyphens and default to `default`. The first store or snapshot initialization claims the directory with an exclusive `.deployment-scope` marker. A different scope cannot reuse that directory, even with a different model or database worker mode. Protect the whole directory with filesystem permissions. All clients of one deployment share the scope. There is no per-user isolation.
 
 Database filenames use lowercase model names with runs of non-alphanumeric characters replaced by a hyphen and leading or trailing hyphens removed. Different names can collide. For example, `Acme/V1` and `acme-v1` both select `mcp-acme-v1.duckdb`. A stored model mismatch rejects indexing. Use separate `DATA_DIR` values for colliding names or for isolation.
 
@@ -757,7 +761,7 @@ Parse `content[0].text` as JSON or use `structuredContent`. They contain the sam
 - `security` names `schemaVersion` 1, the active `policyVersion`, `origin` of `untrusted_web` and the most restrictive classification across all admitted sources, including withheld ones. The compact form lists source IDs in `security.sources`. Every listed ID inherits the exact same classification, decision, coverage and zero `findingsOmitted`. The expanded form lists records with their own `sourceId`, classification, decision, coverage, omission count and any findings or error. Mixed sources, findings and withheld sources require independent records.
 - Join each item, chunk, literal match and screenshot description to its record by `sourceId`. IDs are local to the result. Coverage records inspection separately for `text`, `metadata` and `image`. This release reports `not_scanned` for uninspected channels. A complete delivery makes no inspection guarantee. The decisions are `allow`, `restrict`, `deny` and `defer`. Deferred content requires trusted resolution.
 - `payload` contains only the tool fields described below, or null on a failure without data. `delivery.outcome` is `complete`, `partial_return`, `truncated` or `withheld`. Check all entries of `delivery.conditions` when present. Conditions can coexist.
-- Read `retrieval` at the top level for page reads and on each enriched search item. `method` distinguishes semantic, lexical and hybrid retrieval, literal matching and document order. `semanticCoverage` and `lexicalCoverage` are independent. If embedding capacity is short, local matching runs over all eligible chunks and selects candidates for the available embedding slots.
+- Read `retrieval` at the top level for page reads and on each enriched search item. `method` distinguishes semantic, lexical and hybrid retrieval, literal matching and document order. `semanticCoverage` and `lexicalCoverage` are independent. The categorical `semanticCoverage` is `complete`, `partial`, `failed` or `not_run`. The count `embeddedChunks` is measured against `totalChunks`.
 
 | Condition | What the caller learned |
 | --- | --- |
@@ -904,6 +908,8 @@ interface ReadFromPageOutput {
   note?: string; // Degradation notices
 }
 ```
+
+A bounded prefix of the document receives vectors when the embedding budget is too small. Lexical matching always considers the full eligible text in document order. For example, a two-query read with 32 embedding inputs and 186 chunks can embed 30 chunks and report `semanticCoverage: "partial"`, `embeddedChunks: 30` and `totalChunks: 186` in the top-level `retrieval` object. Each query keeps its own method. A partial semantic miss carries `semantic_coverage_partial` and cannot establish `no_relevant_content`.
 
 For literal search, send `{ "url": "https://example.com", "find": { "pattern": "C++" } }`. Supplying `query` alongside `find` is a validation error. Find returns `url`, `title`, `sourceId`, and the following fields in place of `queries` and `lastCrawled`.
 

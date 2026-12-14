@@ -14,6 +14,10 @@ const permission = z
 const EnvironmentSchema = z
   .object({
     ...limitSettings,
+    DEPLOYMENT_SCOPE: z
+      .string()
+      .regex(/^[A-Za-z0-9._-]{1,128}$/)
+      .default('default'),
     DEPLOYMENT_CLASSIFICATION: classification,
     INPUT_CLASSIFICATION: classification,
     DOCUMENT_CLASSIFICATION: classification,

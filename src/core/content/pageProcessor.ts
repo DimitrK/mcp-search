@@ -1,3 +1,5 @@
+import { decide, withProvenance } from '../security/provenance';
+import { sha256Hex } from '../../utils/contentHash';
 import { chargePreparedChunks } from './chunkBudget';
 import { textBytes } from './textBytes';
 import { canExtractInline } from './inlineExtraction';
@@ -307,6 +309,11 @@ export async function preparePage(
     throw error;
   });
   budget.charge('textBytes', result.pageBytes);
-  chargePreparedChunks(result.chunks);
-  return result;
+  // Extraction workers have no deployment configuration. Bind the returned
+  // document and every derivative to the trusted caller's decision here.
+  const provenance = decide(sha256Hex(result.extraction.textContent), result.extraction.provenance);
+  const extraction = withProvenance({ ...result.extraction }, provenance);
+  const chunks = result.chunks.map(chunk => ({ ...chunk, provenance }));
+  chargePreparedChunks(chunks);
+  return { ...result, extraction, chunks };
 }

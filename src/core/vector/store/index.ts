@@ -1,7 +1,14 @@
 export { initDuckDb } from './connection';
 export { runSchema } from './schema';
 export { ensureEmbeddingConfig, clearEmbeddingConfig } from './meta';
-export { upsertDocument, getDocument, deleteDocument, type DocumentRow } from './documents';
+export {
+  upsertDocument,
+  getDocument,
+  getDocumentProvenance,
+  quarantineDocument,
+  deleteDocument,
+  type DocumentRow,
+} from './documents';
 export {
   upsertChunks,
   replaceChunksForUrl,

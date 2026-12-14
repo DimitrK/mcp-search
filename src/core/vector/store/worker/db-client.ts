@@ -1,3 +1,4 @@
+import { assertDirectoryScope } from '../../../security/persistence';
 import { checkDeadline, trackStartup } from '../../../security/budget';
 import { Worker } from 'worker_threads';
 import { spawn, ChildProcess } from 'child_process';
@@ -99,6 +100,7 @@ function resolveWorkerPath() {
 
 // getWorker: Only used for non-inline modes. Inline mode never reaches this module.
 function getWorker() {
+  assertDirectoryScope();
   if (worker) return worker;
 
   const env = getEnvironment();

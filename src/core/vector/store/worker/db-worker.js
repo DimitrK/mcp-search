@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS documents (
   last_modified TEXT,
   last_crawled TIMESTAMP,
   content_hash TEXT,
-  metadata JSON
+  metadata JSON,
+  provenance JSON
 );
 CREATE TABLE IF NOT EXISTS chunks (
   id TEXT PRIMARY KEY,
@@ -25,8 +26,11 @@ CREATE TABLE IF NOT EXISTS chunks (
   tokens INTEGER NOT NULL,
   embedding FLOAT[1536],
   created_at TIMESTAMP DEFAULT now(),
-  updated_at TIMESTAMP DEFAULT now()
+  updated_at TIMESTAMP DEFAULT now(),
+  provenance JSON
 );
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS provenance JSON;
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS provenance JSON;
 CREATE INDEX IF NOT EXISTS chunks_url_idx ON chunks(url);
 `;
 
@@ -60,6 +64,9 @@ const initialization = (async () => {
     );
     if (metadataColumn.getRowObjects().length === 0)
       await conn.run('ALTER TABLE documents ADD COLUMN metadata JSON');
+
+    // Persist legacy ALTERs before a worker can be retired during a query.
+    await conn.run('CHECKPOINT');
 
     (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
       type: 'init-success',
