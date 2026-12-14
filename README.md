@@ -793,7 +793,9 @@ Coverage describes inspection of the extracted source, independently of delivery
 
 Findings in `security.sources[].findings` use `instruction_like_text` or `unicode_direction_control`. The zero-based `offset` and `length` count UTF-16 units in the original `extracted_text` or `metadata` representation. Each representation joins its nonempty fields in source order with one LF. Offsets can lie beyond the delivered text. The server counts findings without a matching wire code and coordinates dropped for space in `findingsOmitted`. Empty findings never establish safety.
 
-The optional scanner considers up to 65,536 UTF-16 units per source and modality, subject to a time budget. Any finding, including a pre-existing omission, records a positive would-withhold decision. A complete clean text and metadata scan records a negative. Otherwise the decision is unknown. The latest 1,024 distinct inputs have process-local, policy-bound records with bounded finding details. Restart clears these records. Only aggregate counts, rates and timing measurements enter logs. See the [I3 fixture report](test/integration/security-i3.md).
+The optional scanner considers up to 65,536 UTF-16 units per source and modality, subject to a time budget. Any finding, including a pre-existing omission, records a positive would-withhold decision. A complete clean text and metadata scan records a negative. Otherwise the decision is unknown.
+
+The server retains the latest 1,024 distinct observations in memory. Replay matches the policy version, original sources and extracted fields, inspection coverage, retained findings and omission counts. A skipped inspection cannot replace a completed inspection of the same content. If a caller reconstructs the input without its inspection, replay returns a record only when exactly one retained observation matches. Restart clears these records. Only aggregate counts, rates and timing measurements enter logs. See the [I3 fixture report](test/integration/security-i3.md) and [replay checks](test/integration/security-i3-r4.md).
 
 #### Evidence field limits
 

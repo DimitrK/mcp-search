@@ -133,6 +133,7 @@ export function flushObservations(log?: Parameters<typeof logInbound>[1]) {
 // source identities or content are logged. Replay never reruns a detector.
 const key = randomBytes(32);
 const recent = new Map<string, Observation>();
+const published = new WeakMap<Input, string>();
 function fingerprint(parts?: Fields) {
   const digest = createHmac('sha256', key);
   if (parts) {
@@ -146,7 +147,7 @@ function fingerprint(parts?: Fields) {
   return digest.digest('base64url');
 }
 
-function identity({ sources, payload, inspection }: Input, version: string) {
+function inputKey({ sources, payload, inspection }: Input, version: string) {
   const input = inspection ? undefined : fields(payload);
   const digest = createHmac('sha256', key).update(version);
   for (const s of sources) {
@@ -156,8 +157,35 @@ function identity({ sources, payload, inspection }: Input, version: string) {
   return digest.digest('base64url');
 }
 
+// Equal inputs can produce different observations. Timing is telemetry, not
+// a decision input. Republishing the same facts refreshes the same entry.
+function identity(prefix: string, sources: Source[], inspection: Inspection) {
+  const digest = createHmac('sha256', key);
+  for (const source of sources) {
+    const report = inspection.reports.get(source.sourceId);
+    if (!report) digest.update('absent');
+    else {
+      const { coverage, findings, findingsOmitted } = report;
+      digest.update(JSON.stringify([coverage, findings, findingsOmitted]));
+    }
+  }
+  return prefix + digest.digest('base64url');
+}
+
 export function recorded(input: Input, version: string) {
-  return recent.get(identity(input, version));
+  const prefix = inputKey(input, version);
+  if (input.inspection) return recent.get(identity(prefix, input.sources, input.inspection));
+  const id = published.get(input);
+  if (id) return id.startsWith(prefix) ? recent.get(id) : undefined;
+  // A reconstructed plan has no inspection handle. Only a unique match
+  // in the bounded window can answer this legacy lookup.
+  let match: Observation | undefined;
+  for (const [candidate, observation] of recent) {
+    if (!candidate.startsWith(prefix)) continue;
+    if (match) return;
+    match = observation;
+  }
+  return match;
 }
 
 // A synchronous regexp cannot be interrupted by a Promise timeout. Only
@@ -289,7 +317,7 @@ export function reported(source: Source, inspection: Inspection, coordinates = f
   };
 }
 
-export function recordObservation(sources: Source[], inspection: Inspection) {
+export function recordObservation(sources: Source[], inspection: Inspection, plan?: Input) {
   if (!sources.length) return;
   const observation = Object.freeze({
     policyVersion,
@@ -311,7 +339,9 @@ export function recordObservation(sources: Source[], inspection: Inspection) {
   unknown += observation.sources.filter(s => s.wouldWithhold === null).length;
   times.push(observation.scannerMicros);
   if (times.length >= 256) flushObservations();
-  const id = identity({ sources, payload: null, inspection }, policyVersion);
+  const prefix = inputKey({ sources, payload: null, inspection }, policyVersion);
+  const id = identity(prefix, sources, inspection);
+  if (plan) published.set(plan, id);
   recent.delete(id);
   recent.set(id, observation);
   if (recent.size > 1024) recent.delete(recent.keys().next().value!);

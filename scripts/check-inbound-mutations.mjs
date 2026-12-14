@@ -22,6 +22,42 @@ function wrongDecision(id, condition, target, wrong = false) {
 }
 const aliases = 'search aliases preserve separate text and metadata observations';
 const screenshot = 'literal context is positive and screenshot inspection remains unknown';
+const article = 'the field guide keeps its decision and records the raw role span';
+const partial = 'an unavailable decoder leaves delivery intact, other text inspected true';
+const equalCoverage =
+  'replay distinguishes different findings and omission counts at equal coverage';
+
+function coordinates(name, offset, target) {
+  const at = 'f.start === ' + offset;
+  const representation = "f.modality === 'text' ? 'extracted_text' : 'metadata'";
+  // The contract rejects every other unit before publication. Corrupt only
+  // the validated finding seen by the assertion so a schema throw cannot kill it.
+  const codes = 'expect(visible.map(f => f.code)).toEqual(codes);';
+  return [
+    ['offset-' + name, cov, 'offset: f.start,', `offset: ${at} ? f.start + 1 : f.start,`, target],
+    [
+      'length-' + name,
+      cov,
+      'length: f.end - f.start,',
+      `length: f.end - f.start + Number(${at}),`,
+      target,
+    ],
+    [
+      'representation-' + name,
+      cov,
+      representation,
+      `${at} ? 'ocr_text' : ${representation}`,
+      target,
+    ],
+    [
+      'unit-' + name,
+      replacements,
+      codes,
+      `${codes} if (visible[0]?.offset === ${offset}) visible[0].unit = 'utf8';`,
+      target,
+    ],
+  ];
+}
 const deferred = 'replay separates omitted findings from an unknown deferred source';
 const ceiling = 'the 5046-byte ceiling preserves coverage and counts the omitted finding';
 const labelled = 'labelled metrics include omission-only detections and both serialized copies';
@@ -44,7 +80,7 @@ const runs = [
   ],
   ['record-decisions', cov, 'positive ? true : complete ? false : null', 'false'],
   ['record-omitted', cov, ' || source.findingsOmitted > 0', ''],
-  ['record-publication', pub, 'recordObservation(plan.sources, inspection);', ''],
+  ['record-publication', pub, 'recordObservation(plan.sources, inspection, original);', ''],
   ['overflow-count', cov, 'report.findingsOmitted++;', 'void 0;'],
   ['pretrim-cap', cov, 'findings.length >= 64', 'false'],
   [
@@ -143,7 +179,7 @@ const runs = [
   wrongDecision(
     'article',
     "findings[0]?.code === 'role_marker' && findings[0].start === 26",
-    'the field guide keeps its decision and records the raw role span'
+    article
   ),
   wrongDecision('alias-text', "sources.length > 1 && findings[0]?.modality === 'text'", aliases),
   wrongDecision('alias-metadata', "findings[0]?.modality === 'metadata'", aliases),
@@ -152,11 +188,7 @@ const runs = [
   wrongDecision('overflow', 'report.findingsOmitted > 0', deferred),
   wrongDecision('deferred', "source.decision === 'defer'", deferred),
   wrongDecision('metrics', 'complete && !positive', labelled, true),
-  wrongDecision(
-    'partial',
-    "coverage.text === 'partial' && positive",
-    'an unavailable decoder leaves delivery intact, other text inspected true'
-  ),
+  wrongDecision('partial', "coverage.text === 'partial' && positive", partial),
   wrongDecision('ceiling', 'input.get(source.sourceId)?.text[0]?.length === 1780', ceiling),
   [
     'wire-decision',
@@ -175,6 +207,39 @@ const runs = [
     'visible > 0',
     labelled,
   ],
+  [
+    'identity-coverage',
+    cov,
+    '[coverage, findings, findingsOmitted]',
+    '[findings, findingsOmitted]',
+    'replay isolates inspections of identical input in forward order',
+  ],
+  [
+    'identity-findings',
+    cov,
+    '[coverage, findings, findingsOmitted]',
+    '[coverage, findingsOmitted]',
+    equalCoverage,
+  ],
+  [
+    'identity-omissions',
+    cov,
+    '[coverage, findings, findingsOmitted]',
+    '[coverage, findings]',
+    equalCoverage,
+  ],
+  [
+    'identity-direct',
+    cov,
+    'if (plan) published.set(plan, id);',
+    '',
+    'direct publications retain their own inspection when a clone is ambiguous',
+  ],
+  ...coordinates('article', 26, article),
+  ...coordinates('alias', 6, aliases),
+  ...coordinates('literal', 2, screenshot),
+  ...coordinates('partial', 5, partial),
+  ...coordinates('alias-metadata', 0, aliases),
 ];
 // One edit per Jest process. Count only failed expectations, never syntax,
 // import or setup errors. The control must be green with all tests present.

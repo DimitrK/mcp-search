@@ -1,4 +1,7 @@
 import { test, expect, jest } from '@jest/globals';
+import { Script } from 'node:vm';
+import * as inbound from '../../../src/core/security/inbound/coverage';
+import * as detector from '../../../src/core/security/inbound/scanner';
 import { ControlError, HttpStatusError } from '../../../src/core/errors';
 import { withCall } from '../../../src/core/security/budget';
 import * as budget from '../../../src/core/security/budget';
@@ -209,28 +212,144 @@ function difference(a: SearchPayload, b: SearchPayload) {
   return 'ordering';
 }
 
-test.each([24, 26, 27, 28, 29, 5408])(
-  'allocation is byte-identical across provider permutations, seed %i',
-  async seed => {
-    const failures: Record<string, number[]> = {};
-    for (let index = 0; index < 512; index++) {
-      jest.clearAllMocks();
-      const { groups, shuffled, queryOrder, limits, enrich } = generate(seed, index);
-      const opts = { display: true, enrich };
+function diagnostic(
+  reply: Awaited<ReturnType<typeof searchFixture>>,
+  inspection?: inbound.Inspection
+) {
+  const { delivery, payload } = reply.structuredContent;
+  return {
+    scannerMicros: inspection?.scannerMicros ?? null,
+    coverage: inspection ? Array.from(inspection.reports, ([id, r]) => [id, r.coverage]) : null,
+    envelopeTokens: delivery.envelopeTokens,
+    referenceLengths: (payload as SearchPayload | null)?.queries.flatMap(
+      q =>
+        q.result?.items.flatMap(
+          i => i.inPageMatchingReferences?.relevantChunks.map(c => c.text.length) ?? []
+        ) ?? []
+    ),
+  };
+}
+
+// Compare provider orders with the same inspection conditions. Allow scheduling
+// pauses in these fixtures only. inboundObservation tests the real 100 ms watchdog.
+async function withInspectionTrace(check: (scans: () => inbound.Inspection[]) => Promise<void>) {
+  const trace = jest.spyOn(inbound, 'inspectSearch');
+  const run = Script.prototype.runInContext;
+  const watchdog = jest.spyOn(Script.prototype, 'runInContext').mockImplementation(function (
+    this: Script,
+    context,
+    options
+  ) {
+    return run.call(
+      this,
+      context,
+      typeof context.run === 'function' && typeof options === 'object' && options.timeout
+        ? { ...options, timeout: 1000 }
+        : options
+    );
+  });
+  try {
+    await check(() => trace.mock.results.map(r => r.value as inbound.Inspection));
+  } finally {
+    watchdog.mockRestore();
+    trace.mockRestore();
+  }
+}
+
+function incomplete(scan: inbound.Inspection) {
+  return (
+    !scan ||
+    Array.from(scan.reports.values()).some(
+      ({ coverage }) => coverage.text !== 'complete' || coverage.metadata !== 'complete'
+    )
+  );
+}
+
+test('seed 5408/23 prices the same incomplete inspection in both provider orders', () =>
+  withInspectionTrace(async scans => {
+    const { groups, shuffled, queryOrder, limits, enrich } = generate(5408, 23);
+    const opts = { display: true, enrich };
+    const clean = await searchFixture(groups, limits, opts);
+    const scan = detector.scan;
+    // Fail one field by value so the same source is affected in either order.
+    const spy = jest.spyOn(detector, 'scan').mockImplementation(text => {
+      if (text === groups[0][0].raw.link) throw Error('interrupted');
+      return scan(text);
+    });
+    try {
       const baseline = await searchFixture(groups, limits, opts);
       const actual = await searchFixture(shuffled, limits, { ...opts, queryOrder });
-      if (baseline.isError || actual.isError)
-        throw new Error(`unexpected error at ${seed}/${index}`);
-      if (JSON.stringify(baseline) !== JSON.stringify(actual)) {
-        const category = difference(
-          baseline.structuredContent.payload as SearchPayload,
-          actual.structuredContent.payload as SearchPayload
+      const [control, left, right] = scans();
+      try {
+        expect(incomplete(control)).toBe(false);
+        expect(JSON.stringify(actual)).toBe(JSON.stringify(baseline));
+        expect(baseline.structuredContent.security.sources).toContainEqual(
+          expect.objectContaining({
+            sourceId: 's1',
+            coverage: expect.objectContaining({ metadata: 'partial' }),
+          })
         );
-        (failures[category] ??= []).push(index);
+        expect(baseline.structuredContent.delivery.envelopeTokens).toBeGreaterThan(
+          clean.structuredContent.delivery.envelopeTokens
+        );
+        expect(
+          difference(
+            clean.structuredContent.payload as SearchPayload,
+            baseline.structuredContent.payload as SearchPayload
+          )
+        ).toBe('evidence');
+      } catch (cause) {
+        throw new Error(
+          JSON.stringify({
+            clean: diagnostic(clean, control),
+            baseline: diagnostic(baseline, left),
+            actual: diagnostic(actual, right),
+          }),
+          { cause }
+        );
       }
+    } finally {
+      spy.mockRestore();
     }
-    if (Object.keys(failures).length) throw new Error(JSON.stringify({ seed, failures }));
-  },
+  }));
+
+test.each([24, 26, 27, 28, 29, 5408])(
+  'allocation is byte-identical across provider permutations, seed %i',
+  seed =>
+    withInspectionTrace(async scans => {
+      const failures: Record<string, unknown[]> = {};
+      for (let index = 0; index < 512; index++) {
+        jest.clearAllMocks();
+        const { groups, shuffled, queryOrder, limits, enrich } = generate(seed, index);
+        const opts = { display: true, enrich };
+        const baseline = await searchFixture(groups, limits, opts);
+        const actual = await searchFixture(shuffled, limits, { ...opts, queryOrder });
+        const [left, right] = scans();
+        const interrupted = incomplete(left) || incomplete(right);
+        if (
+          baseline.isError ||
+          actual.isError ||
+          JSON.stringify(baseline) !== JSON.stringify(actual) ||
+          interrupted
+        ) {
+          const category =
+            baseline.isError || actual.isError
+              ? 'unexpected error'
+              : interrupted
+                ? 'inspection'
+                : difference(
+                    baseline.structuredContent.payload as SearchPayload,
+                    actual.structuredContent.payload as SearchPayload
+                  );
+          (failures[category] ??= []).push({
+            index,
+            baseline: diagnostic(baseline, left),
+            actual: diagnostic(actual, right),
+          });
+        }
+      }
+      if (Object.keys(failures).length) throw new Error(JSON.stringify({ seed, failures }));
+    }),
   120000
 );
 

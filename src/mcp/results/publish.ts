@@ -399,6 +399,7 @@ export function tryPublish(plan: Plan, jpeg?: string) {
         Buffer.byteLength(jpeg, 'base64') === plan.payload.bytes
     );
   }
+  const original = plan;
   const inspection = plan.inspection ?? inspect(plan);
   let sources = plan.sources.map(s => reported(s, inspection, true));
   if (
@@ -429,7 +430,7 @@ export function tryPublish(plan: Plan, jpeg?: string) {
   budget.meter('resultTokens', tokens(textBytes));
   budget.meter('envelopeBytes', bytes);
   budget.meter('evidenceTokens', cost.tokens);
-  recordObservation(plan.sources, inspection);
+  recordObservation(plan.sources, inspection, original);
   issued.add(output);
   return output;
 }

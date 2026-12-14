@@ -16,7 +16,12 @@ jest.mock('../../src/utils/databaseCleaner', () => ({}));
 
 import { withCall, scope } from '../../src/core/security/budget';
 import { policyVersion } from '../../src/core/security/policy';
-import { flushObservations, recorded, extractions } from '../../src/core/security/inbound/coverage';
+import {
+  flushObservations,
+  recorded,
+  extractions,
+  inspect,
+} from '../../src/core/security/inbound/coverage';
 import * as detector from '../../src/core/security/inbound/scanner';
 import { Result, type ReadPayload } from '../../src/mcp/results/contract';
 import { envelope, record, type Plan } from '../../src/mcp/results/envelope';
@@ -309,6 +314,89 @@ test('partial and skipped analysis do not count as clean scans', async () => {
     { callMs: 45, pageMs: 45 }
   );
 });
+
+test.each(['forward', 'reverse'])(
+  'replay isolates inspections of identical input in %s order',
+  async order => {
+    const plan = page(attack);
+    const tail = 'second field ' + order;
+    plan.payload.queries[0].results.push({ sourceId, id: 'b', text: tail });
+    const full = inspect(plan);
+    const scan = jest.spyOn(detector, 'scan');
+    scan.mockImplementation(text => {
+      if (text === tail) throw Error('partial');
+      return real(text);
+    });
+    const partial = inspect(plan);
+    scan.mockImplementation(text => {
+      if (text === tail || text === attack) throw Error('failed');
+      return real(text);
+    });
+    const failed = inspect(plan);
+    scan.mockRestore();
+    const skipped = await withCall(async () => inspect(plan), undefined, {
+      callMs: 45,
+      pageMs: 45,
+    });
+    const cases = [
+      { inspection: full, text: 'complete', decision: true },
+      { inspection: partial, text: 'partial', decision: true },
+      { inspection: failed, text: 'failed', decision: null },
+      { inspection: skipped, text: 'not_scanned', decision: null },
+    ];
+    if (order === 'reverse') cases.reverse();
+    for (const [i, { inspection }] of cases.entries()) {
+      await withCall(async () => publish({ ...plan, inspection }));
+      for (const [j, entry] of cases.entries()) {
+        const saved = lookup({ ...plan, inspection: entry.inspection });
+        if (j > i) expect(saved).toBeUndefined();
+        else
+          expect(saved).toMatchObject({
+            coverage: {
+              text: entry.text,
+              metadata: entry.inspection === skipped ? 'not_scanned' : 'complete',
+            },
+            wouldWithhold: entry.decision,
+          });
+      }
+    }
+    expect(lookup(structuredClone(plan))).toBeUndefined();
+  }
+);
+
+test('direct publications retain their own inspection when a clone is ambiguous', async () => {
+  const first = page('two clean plans');
+  const second = structuredClone(first);
+  await withCall(async () => publish(first));
+  await withCall(async () => publish(second), undefined, { callMs: 45, pageMs: 45 });
+  expect(lookup(first)?.wouldWithhold).toBe(false);
+  expect(lookup(second)?.wouldWithhold).toBeNull();
+  expect(lookup(structuredClone(first))).toBeUndefined();
+});
+
+test('replay distinguishes different findings and omission counts at equal coverage', () =>
+  withCall(async () => {
+    const plan = page('same fields');
+    const hit = real(attack)[0];
+    const scan = jest.spyOn(detector, 'scan');
+    function variant(start: number, count: number) {
+      scan.mockReturnValueOnce(
+        Array.from({ length: count }, () => ({ ...hit, start, end: start + 1 }))
+      );
+      return { ...plan, inspection: inspect(plan) };
+    }
+    const a = variant(0, 64);
+    const b = variant(1, 64);
+    const c = variant(1, 65);
+    publish(a);
+    expect(lookup(b)).toBeUndefined();
+    publish(b);
+    expect(lookup(c)).toBeUndefined();
+    publish(c);
+    expect(lookup(a)?.findings[0].start).toBe(0);
+    expect(lookup(b)?.findingsOmitted).toBe(0);
+    expect(lookup(c)?.findingsOmitted).toBe(1);
+  }));
 
 test('replay distinguishes pre-existing omissions, source findings, grouped input and policy', () =>
   withCall(async () => {

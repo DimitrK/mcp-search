@@ -139,6 +139,20 @@ function checkedPublish(
       findingsOmitted: omitted,
     });
     expect(visible.map(f => f.code)).toEqual(codes);
+    // Use the fixture's original UTF-16 spans, independent of both the
+    // scanner output and the saved observation.
+    expect(visible).toEqual(
+      codes.map((code, index) => {
+        const { start, end, modality } = findings[index];
+        return {
+          code,
+          offset: start,
+          length: end - start,
+          unit: 'utf16',
+          representation: modality === 'metadata' ? 'metadata' : 'extracted_text',
+        };
+      })
+    );
     const saved = observation?.sources[i];
     expect(saved).toEqual({
       sourceId,
