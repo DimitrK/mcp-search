@@ -1,3 +1,4 @@
+import { findingCodes } from '../core/security/outbound/secrets';
 import { randomUUID } from 'node:crypto';
 import { toolErrorCodes, toToolError } from '../core/errors';
 import pino from 'pino';
@@ -28,6 +29,22 @@ export function createLogger(destination?: pino.DestinationStream): pino.Logger 
     hooks: {
       logMethod(args, method, level) {
         const first = args[0];
+        if (
+          args[1] === 'outbound_inspection' &&
+          first &&
+          typeof first === 'object' &&
+          'counts' in first
+        ) {
+          const counts: Record<string, number> = {};
+          const supplied = first.counts as Record<string, unknown> | undefined;
+          for (const code of findingCodes) {
+            const count = supplied?.[code];
+            if (typeof count === 'number' && Number.isSafeInteger(count) && count > 0)
+              counts[code] = count;
+          }
+          method.call(this, { reason: 'outbound_inspection', counts });
+          return;
+        }
         const reason =
           typeof first === 'object' && first !== null && 'reason' in first
             ? first.reason

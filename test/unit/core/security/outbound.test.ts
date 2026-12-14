@@ -1,3 +1,4 @@
+import { createLogger } from '../../../../src/utils/logger';
 import type pino from 'pino';
 import { clearEnvironmentCache, getEnvironment } from '../../../../src/config/environment';
 import { CredentialDetectedError } from '../../../../src/core/errors';
@@ -119,4 +120,49 @@ test('both tool error representations supply only a fixed denial with no recover
     security: { sources: [{ decision: 'deny', error }] },
   });
   expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+});
+
+test.each([
+  '%41' + aws.slice(1) + '%E2%80%8Bword',
+  'word%E2%80%8B%2541' + aws.slice(1),
+  '%FF %41' + aws.slice(1).replace('K', '%4B') + '%20',
+  'word\u200b%41' + aws.slice(1),
+])('retains the boundary at each decode depth %#', value => {
+  expect(() => inspectOutbound([value], logger)).toThrow(CredentialDetectedError);
+});
+
+test('malformed escapes preserve adjacent Unicode and do not manufacture a token', () => {
+  inspectOutbound(['100% AKIA' + 'Ł'.repeat(16) + ' %20%zz'], logger);
+  expect(logger.info).not.toHaveBeenCalled();
+});
+
+test.each(['observe', 'enforce'])('a failing diagnostic sink cannot change %s', mode => {
+  process.env.OUTBOUND_INSPECTION_MODE = mode;
+  const sink = createLogger({
+    write() {
+      throw new Error('unavailable');
+    },
+  });
+  const run = () => inspectOutbound([aws], sink);
+  if (mode === 'observe') expect(run).not.toThrow();
+  else expect(run).toThrow(CredentialDetectedError);
+});
+
+test('the protected child logger preserves only known positive finding counts', () => {
+  delete process.env.OUTBOUND_INSPECTION_MODE;
+  const lines: string[] = [];
+  const log = createLogger({
+    write: line => {
+      lines.push(line);
+    },
+  }).child({ url: aws });
+  inspectOutbound([aws, aws, jwt], log);
+  log.info(
+    { counts: { [aws]: 1, jwt: aws, signed_session: -1, opaque_value: 2 }, msg: aws },
+    'outbound_inspection'
+  );
+  expect(lines.map(line => JSON.parse(line))).toEqual([
+    { level: 30, reason: 'outbound_inspection', counts: { aws_access_key: 2, jwt: 1 } },
+    { level: 30, reason: 'outbound_inspection', counts: { opaque_value: 2 } },
+  ]);
 });

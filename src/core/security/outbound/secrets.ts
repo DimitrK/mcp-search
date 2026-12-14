@@ -13,6 +13,8 @@ const patterns = {
   signed_session: /\bconnect\.sid=s:[A-Za-z0-9_-]{16,128}\.[A-Za-z0-9+/]{43}(?![A-Za-z0-9+/])/,
 };
 
+export const findingCodes = Object.freeze([...Object.keys(patterns), 'jwt', 'opaque_value']);
+
 type CredentialCode = keyof typeof patterns | 'jwt';
 export type Finding =
   | {
