@@ -1,3 +1,7 @@
+import { onCancel } from '../../../src/core/security/budget';
+import { beginRead } from '../../../src/core/security/continuations';
+import { readPage } from '../../../src/mcp/results/pages';
+import { holdClaim } from '../../../src/transport/deliveryGuard';
 import { failure } from '../../../src/mcp/results/publish';
 import { z as zod3 } from 'zod/v3';
 import { mcpServer } from '../../../src/mcp/mcpServer';
@@ -91,6 +95,73 @@ const validationCases = [
 ] as const;
 
 describe('MCP error boundary', () => {
+  async function checkPublishedClaim(invalidate: boolean) {
+    const url = 'https://example.test/article';
+    const query = 'missing';
+    let checkedAfterCleanup = false;
+    jest.mocked(handleReadFromPage).mockImplementationOnce(async () => {
+      const result = readPage(
+        {
+          generation: beginRead(url),
+          hash: 'fixture',
+          input: { url, query, maxResults: 1, forceRefresh: false, includeMetadata: false },
+          payload: {
+            sourceId: 's1',
+            url,
+            title: null,
+            lastCrawled: '2026-01-01T00:00:00.000Z',
+            queries: [
+              { query, method: 'hybrid', outcome: 'no_match', note: 'no_match', results: [] },
+            ],
+            note: 'no_relevant_content',
+          },
+          retrieval: {
+            method: 'hybrid',
+            lexicalCoverage: 'complete',
+            semanticCoverage: 'complete',
+            embeddedChunks: 2,
+            totalChunks: 2,
+          },
+        },
+        'direct'
+      );
+      let cleanedUp = false;
+      holdClaim(result, () => {
+        if (!cleanedUp) return;
+        checkedAfterCleanup = true;
+        if (invalidate) throw new Error('index_invalidated');
+      });
+      onCancel(async () => {
+        cleanedUp = true;
+      });
+      return result;
+    });
+
+    // Inspect the SDK fields before the serializer gets another chance to check the claim.
+    const response = (await callRead({ url, query })) as {
+      isError?: boolean;
+      structuredContent?: unknown;
+    };
+    if (invalidate) {
+      expect(response.isError).toBe(true);
+      expect(response.structuredContent).toMatchObject({
+        error: { code: 'internal_error' },
+        payload: null,
+      });
+    } else {
+      expect(response.isError).not.toBe(true);
+      expect(response.structuredContent).toMatchObject({
+        payload: { queries: [{ query, outcome: 'no_match', results: [] }] },
+      });
+    }
+    expect(checkedAfterCleanup).toBe(true);
+  }
+
+  test('direct tools/call rejects a claim invalidated during cleanup before serialization', () =>
+    checkPublishedClaim(true));
+  test('direct tools/call retains a stable published empty result before serialization', () =>
+    checkPublishedClaim(false));
+
   test.each(validationCases)(
     '$tool rejects with InvalidParams for $message',
     async ({ tool, args, message, issues }) => {

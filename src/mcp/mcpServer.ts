@@ -168,6 +168,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
           throw new McpError(ErrorCode.MethodNotFound, 'unknown_tool', { recovery: 'none' });
       }
     }, extra?.signal);
+    // The literal-find fast path and outer timeout return separately without index claims.
     if (!isPublished(result)) return withCall(async () => failure(undefined));
     return guardDelivery(result, failure);
   } catch (error) {

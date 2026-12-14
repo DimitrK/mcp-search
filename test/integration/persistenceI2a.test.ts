@@ -712,6 +712,13 @@ function expectMissCoverage(
   });
   const entries = result.queries ?? result.outcomes;
   expect(entries).toHaveLength(1);
+  const partial = embedded > 0 && embedded < total;
+  expect(entries![0].note === 'semantic_coverage_partial').toBe(partial);
+  if (result.queries) {
+    const notes = result.note?.split('. ') ?? [];
+    expect(notes.includes('semantic_coverage_partial')).toBe(partial);
+    if (partial) expect(notes).not.toContain('semantic_coverage_complete');
+  }
   if (full) {
     expect(entries![0].outcome).toBe('no_match');
     expect(result.note).toContain('no_relevant_content');
@@ -722,13 +729,13 @@ function expectMissCoverage(
   }
 }
 
-test('coverage property across every three-row vector mask on 304 and incomplete direct batches', async () => {
+test('coverage property across every two- and three-row vector mask on 304 and incomplete direct batches', async () => {
   jest.mocked(http.fetchUrl).mockResolvedValue(unchanged);
   jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockResolvedValue([[0, 1]]);
   const manager = (await SimilaritySearchManager.create(logger))!;
   try {
-    for (let mask = 0; mask < 8; mask++) {
-      const rows = ['one', 'two', 'three'].map((id, i) => ({
+    const checkMask = async (ids: string[], mask: number) => {
+      const rows = ids.map((id, i) => ({
         id,
         text: id,
         tokens: 1,
@@ -742,6 +749,12 @@ test('coverage property across every three-row vector mask on 304 and incomplete
       expectMissCoverage(await read({ query: 'missing' }), rows.length, count);
       if (count < rows.length)
         expectMissCoverage(await manager.searchMultiple(['missing'], url, 2), rows.length, count);
+    };
+    for (const ids of [
+      ['one', 'two'],
+      ['one', 'two', 'three'],
+    ]) {
+      for (let mask = 0; mask < 2 ** ids.length; mask++) await checkMask(ids, mask);
     }
   } finally {
     await manager.close();
