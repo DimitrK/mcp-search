@@ -9,6 +9,8 @@ import {
   SearchInput,
   SearchProviderItemMinimal,
 } from '../../../src/mcp/schemas';
+import { policyVersion } from '../../../src/core/security/policy';
+import { Result, Retrieval, SourceRecord } from '../../../src/mcp/results/contract';
 import baseline from '../../fixtures/tools-baseline.json';
 
 jest.mock('../../../src/handlers', () => ({}));
@@ -94,4 +96,45 @@ test.each([
 ] as const)('the output schema preserves the original %s text', (_field, schema, url) => {
   expect(schema.parse(url)).toBe(url);
   expect(schema.safeParse('invalid URL').success).toBe(false);
+});
+
+test('credential denials require fixed recovery on read, enrichment and error outputs', () => {
+  const credential = { code: 'credential_detected', recovery: 'none' };
+  for (const schema of [
+    Retrieval.shape.error,
+    SourceRecord.shape.error,
+    SearchProviderItemMinimal.shape.error,
+    Result.shape.error,
+  ]) {
+    expect(schema.parse(credential)).toEqual(credential);
+    expect(schema.safeParse({ code: credential.code }).success).toBe(false);
+    expect(schema.safeParse({ ...credential, recovery: 'retry' }).success).toBe(false);
+    expect(schema.safeParse({ ...credential, recovery: 'retry_later' }).success).toBe(false);
+  }
+  const full = { ...credential, message: 'Disclosure prohibited.' };
+  expect(Result.shape.error.parse(full)).toEqual(full);
+  expect(Result.shape.error.safeParse({ ...full, recovery: 'retry' }).success).toBe(false);
+  expect(Result.shape.error.safeParse({ ...full, message: 'Credential detected.' }).success).toBe(
+    false
+  );
+  const body = {
+    security: {
+      schemaVersion: 1,
+      policyVersion,
+      origin: 'untrusted_web',
+      classification: 'public',
+      sources: [],
+      findingsOmitted: 0,
+    },
+    delivery: { outcome: 'partial_return', envelopeTokens: 1 },
+    notice: '',
+  };
+  const search = (error: unknown) => ({
+    ...body,
+    payload: { queries: [{ query: 'example', error }] },
+  });
+  expect(Result.safeParse(search(credential)).success).toBe(true);
+  expect(Result.safeParse(search({ code: credential.code })).success).toBe(false);
+  expect(Result.safeParse(search({ ...credential, recovery: 'retry' })).success).toBe(false);
+  expect(Result.safeParse(search({ ...credential, recovery: 'retry_later' })).success).toBe(false);
 });

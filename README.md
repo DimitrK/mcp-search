@@ -115,6 +115,7 @@ npx playwright@1.60.0 install --with-deps chromium
 
 Supply settings from an operator-controlled launcher. Keep the executable, configuration, working directory used for loading configuration and environment outside agent control. The server snapshots validated settings at startup. Restart to change policy or approve updated endpoint addresses. The server does not load a workspace `.env` automatically. Only use scripts that explicitly preload dotenv with trusted files.
 
+- `OUTBOUND_INSPECTION_MODE=observe` is the default. The server logs finding codes and counts per inspection, without matched values. Select `enforce` in the launch environment to block high-confidence private key, provider credential and authentication token formats. Detection uses structure alone. Ambiguous strings remain observation-only. Neither mode grants permission to disclose data.
 - `ALLOW_SEARCH_DISCLOSURE=true` permits queries to the chosen provider unless deployment or input is confidential. The optional `SEARCH_PROVIDER_URL` is the full endpoint for that provider's request format. Service permissions apply only to the configured operation. The server checks DNS on each connection, rejects changes and refuses service redirects.
 - `DEPLOYMENT_CLASSIFICATION`, `INPUT_CLASSIFICATION` and `DOCUMENT_CLASSIFICATION` default to `unknown`. Each may be `public`, `unknown` or `confidential`. Only classify a whole deployment as public when the operator can vouch for all of those inputs and documents. This grants no per-tenant isolation.
 - All three classifications must be public before `ALLOW_RETENTION=true` permits snapshots or `ALLOW_EMBEDDING_DISCLOSURE=true` permits sending queries and document chunks. Both permissions default to false. Even a local Ollama server requires disclosure permission. Set its base URL explicitly, for example `http://127.0.0.1:11434`. Use a reachable hostname inside containers. No localhost rewriting occurs.
@@ -940,6 +941,10 @@ A tool-level failure returns `isError: true`. `content[0].text` matches `structu
 
 `code` and the server-authored `message` are required. `status` appears only when there is an HTTP status. `retryAfterMs` appears only when the server supplies a positive `Retry-After` delay; HTTP dates and delta-seconds are supported, and delays are capped at 24 hours. Unknown fields are omitted. The error carries no `url` or `hint`.
 
+In enforcement mode, a credential in the initial arguments stops the operation before any external request. A literal `find` pattern may still search an eligible local snapshot. Browser requests use inspected GETs with selected headers. The guard refuses POST and WebSocket traffic in both modes.
+
+If only embedding is denied, permitted local results remain available. Look for `credential_detected` with `recovery` set to `none` in the page’s `retrieval.error` or the enriched item’s `error`. Lexical fallback keeps its `embedding_unavailable` warning. A denial alone cannot establish partial coverage. Reads in document order report `not_run` for both coverage fields.
+
 | Code | Meaning |
 | --- | --- |
 | `limit_exceeded` | A resource ceiling stopped the operation |
@@ -948,6 +953,7 @@ A tool-level failure returns `isError: true`. `content[0].text` matches `structu
 | `capability_unavailable` | The deployment cannot perform this operation |
 | `invalid_url` | URL cannot be parsed or is not HTTP(S) |
 | `unsupported_scheme` | Unsupported URL scheme such as `file:`, `data:`, `javascript:`, or `ftp:` |
+| `credential_detected` | A high-confidence credential blocked transmission. The fixed recovery value is `"none"`. |
 | `blocked_address` | A page fetch, redirect, screenshot, or screenshot subresource targets a private, local, or cloud metadata address |
 | `invalid_input` | Non-schema input validation failure |
 | `auth_required` | HTTP 401 or a 403 page with a login or paywall marker |
@@ -962,7 +968,7 @@ A tool-level failure returns `isError: true`. `content[0].text` matches `structu
 | `all_queries_failed` | Every provider query failed |
 | `internal_error` | Storage, embedding wiring, or unexpected failure |
 
-`web.search` retains eligible failed crawls as provider items with an `error` field. Failed provider queries remain as ordered `{ query, error }` entries. If every query fails, the whole call has `all_queries_failed` and includes those query entries. With `minimal: true`, per-item and per-query errors omit `message` while retaining `code`, `status`, and `retryAfterMs` when present. Successful degraded page reads keep `note` and add `warnings: ["embedding_unavailable"]` or `["raw_fallback"]`. Unknown tools and schema-invalid arguments remain protocol errors.
+`web.search` retains eligible failed crawls as provider items with an `error` field. Failed provider queries remain as ordered `{ query, error }` entries. If every query fails, the whole call has `all_queries_failed` and includes those query entries. With `minimal: true`, per-item and per-query errors omit `message` while retaining `code`, `recovery`, `status` and `retryAfterMs` when present. Service outages and raw extraction can produce `embedding_unavailable` and `raw_fallback` warnings. Unknown tools and schema-invalid arguments remain protocol errors.
 
 Both search modes discard raw provider objects. Page metadata stays internal even if a legacy client supplies `includeMetadata`. A restart or deployment change requires fresh acquisition before the server can reuse a stored record.
 
