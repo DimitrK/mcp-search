@@ -9,6 +9,7 @@ import { cursorBytes, literalRetrieval, type FindPayload } from './contract';
 import { pageRecord, type Plan } from './envelope';
 import {
   bothCopies,
+  capacity,
   failure,
   fits,
   openingCapacities,
@@ -120,11 +121,15 @@ function terminal(plan: ReadPlan, ranks?: PageState['ownerRanks']): ReadPlan | u
       if (bytes > limit) return;
     }
   }
-  if (ranks && payload.queries.some((q, i) => ranks[i] !== undefined && !q.results.length)) {
-    // With the results present, readCapacities already debits each row's
-    // entire wire cost. Check its evidence and source grants as well.
-    const owners = readCapacities(plan, ranks);
-    for (const [i, q] of payload.queries.entries()) {
+  if (ranks) {
+    // Every settled row pays for its evidence, headings and outcome before
+    // we choose a representation. Optional scores never decide eligibility.
+    const queries = payload.queries.map(q => ({
+      ...q,
+      results: q.results.map(({ score: _score, sourceScores: _scores, ...chunk }) => chunk),
+    }));
+    const owners = readCapacities({ ...plan, payload: { ...payload, queries } }, ranks);
+    for (const [i, q] of queries.entries()) {
       if (ranks[i] === undefined) continue;
       const raw = q.results.reduce(
         (sum, c) => sum + Buffer.byteLength(c.text) + textBytes(c.sectionPath),
@@ -132,15 +137,21 @@ function terminal(plan: ReadPlan, ranks?: PageState['ownerRanks']): ReadPlan | u
       );
       if (!owners[i](payload.sourceId, raw, 0)) return;
     }
-    if (!fits(plan)) {
-      plan = {
-        ...plan,
-        payload: { ...payload, note: undefined },
-        retrieval: { ...plan.retrieval, error: undefined },
-      };
-    }
-  }
-  if (fits(plan)) return plan;
+    if (fits(plan)) return plan;
+    plan = {
+      ...plan,
+      payload: { ...payload, note: undefined },
+      retrieval: { ...plan.retrieval, error: undefined },
+    };
+    if (fits(plan)) return plan;
+    const compact = { ...plan, payload: { ...plan.payload, queries } };
+    if (fits(compact))
+      return restoreScores(
+        compact,
+        ranks,
+        payload.queries.map(q => q.results)
+      );
+  } else if (fits(plan)) return plan;
   // Probe copies so a failed terminal check cannot erase a paid heading.
   const bare = { ...plan, payload: { ...plan.payload, title: null }, truncated: true };
   if (payload.title !== null && fits(bare)) return bare;
@@ -149,6 +160,32 @@ function terminal(plan: ReadPlan, ranks?: PageState['ownerRanks']): ReadPlan | u
     results: q.results.map(({ sectionPath: _path, ...chunk }) => chunk),
   }));
   if (fits(bare)) return bare;
+}
+
+// Opening prices are provisional. Once text, headings and the delivery
+// frame are fixed, give each omitted score another chance in rank order.
+// Each successful restoration debits both copies before the next attempt.
+function restoreScores(
+  plan: ReadPlan,
+  ranks: (number | undefined)[],
+  original: ReadPlan['payload']['queries'][number]['results'][]
+): ReadPlan {
+  const ordered = ranks
+    .flatMap((rank, i) => (rank === undefined ? [] : [{ rank, i }]))
+    .sort((a, b) => a.rank - b.rank);
+  let take: Take | undefined;
+  for (const key of ['score', 'sourceScores'] as const) {
+    for (const { i } of ordered) {
+      for (const [j, chunk] of plan.payload.queries[i].results.entries()) {
+        const value = original[i][j][key];
+        if (value === undefined || chunk[key] !== undefined) continue;
+        take ??= capacity(plan);
+        const wire = bothCopies(`,"${key}":` + JSON.stringify(value));
+        if (take(chunk.sourceId, 0, wire)) Object.assign(chunk, { [key]: value });
+      }
+    }
+  }
+  return plan;
 }
 
 // Keep the query strings and cursor in the common frame. Each owner pays
@@ -226,6 +263,39 @@ function rankedPage(
     c?.score !== undefined ? price({ ...c, sourceScores: undefined, score: undefined }) : compact[i]
   );
 
+  // Keep the original shares whenever they can fund the mandatory first
+  // hits. A compact full hit takes precedence over a scored prefix. If
+  // even a scored opening is too wide, protect its first scalar.
+  const fixed = { ...frame, cursor: undefined };
+  const scored = readCapacities(fixed, ranks);
+  const paid = first.map(
+    (c, i) => c && scored[i](c.sourceId, Buffer.byteLength(c.text), prices[i])
+  );
+  const independent = first.every((c, i) => {
+    if (!c || paid[i]) return true;
+    // A scalar can straddle fixed shares even with its score reserved.
+    // Price those indivisible openings together in canonical order.
+    return (
+      !scored[i](c.sourceId, 0, price({ ...c, text: '' })) &&
+      scored[i](c.sourceId, Buffer.byteLength(c.text), bare[i])
+    );
+  });
+  if (independent) {
+    const whole = readCapacities(fixed, ranks);
+    for (const { i } of ordered) {
+      const { results } = plan.payload.queries[i];
+      const { score: _score, sourceScores: _scores, ...chunk } = results[0];
+      const cost = bothCopies(JSON.stringify({ ...chunk, sectionPath: undefined }));
+      if (!whole[i](chunk.sourceId, Buffer.byteLength(chunk.text), cost)) {
+        if (paid[i]) continue;
+        chunk.text = first[i]!.text;
+        results.length = 1;
+      }
+      results[0] = chunk;
+    }
+    return { owners: readCapacities(fixed, ranks), count: active, retain: false };
+  }
+
   // Try dropping component detail first, then ordinary scores from the
   // lowest rank up. Keep the richest representation for the same openings.
   function reserve({ retain }: { retain: boolean }) {
@@ -264,10 +334,12 @@ function rankedPage(
       best = without;
   }
   if (best.count < opened) return { owners: readCapacities(frame, ranks), retain, count: opened };
-  // Only modify the page copy, after ranking and all probes have finished.
+  // Keep the original scores for repricing against the actual delivery.
   for (const { i } of ordered) {
     if (best.costs[i] === prices[i]) continue;
-    const chunk = plan.payload.queries[i].results[0];
+    const { results } = plan.payload.queries[i];
+    const chunk = { ...results[0] };
+    results[0] = chunk;
     delete chunk.sourceScores;
     if (best.costs[i] !== compact[i]) delete chunk.score;
     plan.truncated = true;
@@ -327,6 +399,9 @@ export function readPage(
   }
   // A replay must be able to admit the original query list again.
   const canRetain = flows().retain && plan.payload.queries.length <= effectiveLimits().queries;
+  const original = ranks && plan.payload.queries.map(q => q.results.slice());
+  const deliver = (page: ReadPlan) =>
+    publish(ranks && original ? restoreScores(page, ranks, original) : page);
   const ranked = ranks && rankedPage(plan, ranks, { retain: canRetain });
   const { title } = plan.payload;
   const wasTruncated = plan.truncated;
@@ -379,7 +454,7 @@ export function readPage(
       payload: { ...plan.payload, title },
       truncated: wasTruncated || omittedPath,
     };
-    if (fits(full)) return publish(full);
+    if (fits(full)) return deliver(full);
   }
   if (ranks && more && !lengths.size) return failure(null, { code: 'limit_exceeded' });
   if (retain && more && lengths.size) {
@@ -394,17 +469,27 @@ export function readPage(
       groups[i].length && !q.results.length && !q.note ? { ...q, note: 'truncated' as const } : q
     );
     const marked = { ...plan, payload: { ...plan.payload, queries } };
-    if (fits(marked)) return publish(marked);
+    if (fits(marked)) return deliver(marked);
     marked.payload.note = undefined;
-    if (fits(marked)) return publish(marked);
+    if (fits(marked)) return deliver(marked);
   }
   // Keep the per-query warnings and aggregate coverage. Explanatory
   // text and the repeated error are optional when the envelope is tight.
   if (ranks && !fits(plan)) {
     plan.payload.note = undefined;
     if (!fits(plan)) plan.retrieval = { ...plan.retrieval, error: undefined };
+    // A mandatory warning can outgrow an idle row's share. Reprice the
+    // scores against that exact frame without shortening any paid prefix.
+    if (!fits(plan)) {
+      for (const q of plan.payload.queries) {
+        for (const chunk of q.results) {
+          delete chunk.score;
+          delete chunk.sourceScores;
+        }
+      }
+    }
   }
-  return publish(plan);
+  return deliver(plan);
 }
 
 function canContinue(plan: ReadPlan, ranks?: (number | undefined)[]) {
