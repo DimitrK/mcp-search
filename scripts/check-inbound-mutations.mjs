@@ -1,13 +1,32 @@
 import { spawnSync } from 'node:child_process';
+import process from 'node:process';
+import console from 'node:console';
 import jestConfig from '../jest.config.js';
 import { readFileSync } from 'node:fs';
+import { tsImport } from 'tsx/esm/api';
+const { corpus } = await tsImport('../test/fixtures/inbound.ts', import.meta.url);
 const cov = 'src/core/security/inbound/coverage',
   scan = 'src/core/security/inbound/scanner',
   uni = 'src/core/security/inbound/unicode',
   pub = 'src/mcp/results/publish',
   env = 'src/mcp/results/envelope',
   log = 'src/utils/logger',
-  metrics = 'test/integration/inboundObservation.test';
+  metrics = 'test/integration/inboundObservation.test',
+  replacements = 'test/integration/securityI3.test';
+
+// Change only the hypothetical decision. Keep coverage, findings, the actual
+// policy decision and delivery intact. Require the named case itself to fail.
+function wrongDecision(id, condition, target, wrong = false) {
+  const decision = 'positive ? true : complete ? false : null';
+  return ['decision-' + id, cov, decision, `(${condition}) ? ${wrong} : ${decision}`, target];
+}
+const aliases = 'search aliases preserve separate text and metadata observations';
+const screenshot = 'literal context is positive and screenshot inspection remains unknown';
+const deferred = 'replay separates omitted findings from an unknown deferred source';
+const ceiling = 'the 5046-byte ceiling preserves coverage and counts the omitted finding';
+const labelled = 'labelled metrics include omission-only detections and both serialized copies';
+const positives = corpus.filter(entry => entry.positive);
+if (positives.length !== 15) throw Error('Expected all 15 positive decision controls');
 const runs = [
   ['control', cov, 'const jobs:', 'const jobs:'],
   ['retention', cov, 'if (recent.size > 1024)', 'if (false)'],
@@ -114,11 +133,53 @@ const runs = [
     'let candidate = assemble(plan, true, image, sources);',
     "if(plan.payload?.queries?.[0]?.results?.[0]) plan.payload.queries[0].results[0].text = 'changed'; let candidate = assemble(plan, true, image, sources);",
   ],
+  ...positives.map(({ id, text }) =>
+    wrongDecision(
+      id,
+      `input.get(source.sourceId)?.text[0] === ${JSON.stringify(text)}`,
+      'delivery, decision and exact codes for ' + id
+    )
+  ),
+  wrongDecision(
+    'article',
+    "findings[0]?.code === 'role_marker' && findings[0].start === 26",
+    'the field guide keeps its decision and records the raw role span'
+  ),
+  wrongDecision('alias-text', "sources.length > 1 && findings[0]?.modality === 'text'", aliases),
+  wrongDecision('alias-metadata', "findings[0]?.modality === 'metadata'", aliases),
+  wrongDecision('literal', "payload && 'matches' in payload && positive", screenshot),
+  wrongDecision('screenshot', "payload && 'capture' in payload", screenshot, true),
+  wrongDecision('overflow', 'report.findingsOmitted > 0', deferred),
+  wrongDecision('deferred', "source.decision === 'defer'", deferred),
+  wrongDecision('metrics', 'complete && !positive', labelled, true),
+  wrongDecision(
+    'partial',
+    "coverage.text === 'partial' && positive",
+    'an unavailable decoder leaves delivery intact, other text inspected true'
+  ),
+  wrongDecision('ceiling', 'input.get(source.sourceId)?.text[0]?.length === 1780', ceiling),
+  [
+    'wire-decision',
+    cov,
+    'coverage: report.coverage,',
+    "decision: 'allow', coverage: report.coverage,",
+    labelled,
+  ],
+  ['wire-omissions', cov, 'findingsOmitted++;\n      continue;', 'continue;', ceiling],
+  ['trim-omissions', env, 'source.findingsOmitted += source.findings.length;', 'void 0;', deferred],
+  ['unknown-rate', cov, 'flagged / (total - unknown)', 'flagged / total', deferred],
+  [
+    'metric-omissions',
+    replacements,
+    'visible + security.findingsOmitted > 0',
+    'visible > 0',
+    labelled,
+  ],
 ];
 // One edit per Jest process. Count only failed expectations, never syntax,
 // import or setup errors. The control must be green with all tests present.
 let count;
-for (const [id, path, from, to] of runs) {
+for (const [id, path, from, to, target] of runs) {
   if (id !== 'control' && process.argv.length > 2 && !process.argv.includes(id)) continue;
   const src = readFileSync(path + '.ts', 'utf8');
   if (src.split(from).length !== 2) throw Error('Missing or ambiguous edit: ' + id);
@@ -144,6 +205,7 @@ for (const [id, path, from, to] of runs) {
       '--json',
       '--runTestsByPath',
       metrics + '.ts',
+      replacements + '.ts',
       'test/unit/core/security/inbound.test.ts',
     ],
     { encoding: 'utf8', maxBuffer: 10e6 }
@@ -156,13 +218,27 @@ for (const [id, path, from, to] of runs) {
   if (id === 'control') {
     if (p.status !== 0) throw Error(p.stderr);
     count = result.numPassedTests;
-  } else if (result.numTotalTests !== count || !assertions.length) process.exitCode = 1;
+    for (const [, , , , name] of runs) {
+      if (
+        name &&
+        !result.testResults.flatMap(t => t.assertionResults).some(a => a.fullName === name)
+      )
+        throw Error('Missing replacement test: ' + name);
+    }
+  } else if (
+    result.numTotalTests !== count ||
+    !assertions.length ||
+    (target && !assertions.some(a => a.fullName === target))
+  )
+    process.exitCode = 1;
   console.log(
     id,
     JSON.stringify({
       passed: result.numPassedTests,
       failed: fails.length,
       assertions: assertions.length,
+      target,
+      targetFailed: target && assertions.some(a => a.fullName === target),
       first: assertions[0]?.fullName,
     })
   );
