@@ -9,6 +9,8 @@ services:
     restart: unless-stopped
     environment:
       # Pass only operator-controlled settings.
+      - OUTBOUND_INSPECTION_MODE=${OUTBOUND_INSPECTION_MODE-observe}
+      - DEPLOYMENT_SCOPE
       - DEPLOYMENT_CLASSIFICATION
       - INPUT_CLASSIFICATION
       - DOCUMENT_CLASSIFICATION
@@ -21,6 +23,7 @@ services:
       - MAX_WIRE_BYTES
       - MAX_DECOMPRESSED_BYTES
       - MAX_TEXT_BYTES
+      - MAX_RESPONSE_TOKENS
       - MAX_BUFFER_BYTES
       - MAX_CHUNKS
       - MAX_EMBEDDING_INPUTS
