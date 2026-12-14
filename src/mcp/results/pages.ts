@@ -114,17 +114,35 @@ function terminal(plan: ReadPlan, ranks?: PageState['ownerRanks']): ReadPlan | u
   const { payload } = plan;
   const limit = 4 * Math.min(effectiveLimits().sourceTokens, effectiveLimits().evidenceTokens);
   let bytes = 0;
-  for (const [i, q] of payload.queries.entries()) {
-    // An idle owner must not enlarge its sibling's portion on a sparse page.
-    if (ranks?.[i] !== undefined && !q.results.length) return;
+  for (const q of payload.queries) {
     for (const c of q.results) {
       bytes += Buffer.byteLength(c.text);
       if (bytes > limit) return;
     }
   }
+  if (ranks && payload.queries.some((q, i) => ranks[i] !== undefined && !q.results.length)) {
+    // With the results present, readCapacities already debits each row's
+    // entire wire cost. Check its evidence and source grants as well.
+    const owners = readCapacities(plan, ranks);
+    for (const [i, q] of payload.queries.entries()) {
+      if (ranks[i] === undefined) continue;
+      const raw = q.results.reduce(
+        (sum, c) => sum + Buffer.byteLength(c.text) + textBytes(c.sectionPath),
+        0
+      );
+      if (!owners[i](payload.sourceId, raw, 0)) return;
+    }
+    if (!fits(plan)) {
+      plan = {
+        ...plan,
+        payload: { ...payload, note: undefined },
+        retrieval: { ...plan.retrieval, error: undefined },
+      };
+    }
+  }
   if (fits(plan)) return plan;
   // Probe copies so a failed terminal check cannot erase a paid heading.
-  const bare = { ...plan, payload: { ...payload, title: null }, truncated: true };
+  const bare = { ...plan, payload: { ...plan.payload, title: null }, truncated: true };
   if (payload.title !== null && fits(bare)) return bare;
   bare.payload.queries = payload.queries.map(q => ({
     ...q,
@@ -161,9 +179,19 @@ function readCapacities(plan: ReadPlan, ranks: (number | undefined)[]): Take[] {
   return ownerCapacities(frame, ranks, charges);
 }
 
+interface RankedPage {
+  owners: Take[];
+  retain: boolean;
+  count: number;
+}
+
 // Use the same first chunk and UTF-8 scalar for admission and cursor replay.
 // Never scan past an unaffordable priority hit to find a cheaper later one.
-function rankedPage(plan: ReadPlan, ranks: (number | undefined)[], retain: boolean) {
+function rankedPage(
+  plan: ReadPlan,
+  ranks: (number | undefined)[],
+  { retain }: { retain: boolean }
+): RankedPage {
   const queries = plan.payload.queries.map(q => ({ ...q, results: [] }));
   const frame = {
     ...plan,
@@ -186,33 +214,65 @@ function rankedPage(plan: ReadPlan, ranks: (number | undefined)[], retain: boole
   if (opened === active) return { owners: readCapacities(frame, ranks), retain, count: opened };
 
   // Price the real outcomes together only if fixed shares strand evidence.
-  // Optional repeated notices and per-component scores yield to opening a
-  // chunk. Keep its stable ID, merged score and score kind.
   frame.payload.note = undefined;
   frame.retrieval = { ...frame.retrieval, error: undefined };
+  const ordered = ranks
+    .flatMap((rank, i) => (rank === undefined || !first[i] ? [] : [{ rank, i }]))
+    .sort((a, b) => a.rank - b.rank);
   const compact = first.map((c, i) =>
     c?.sourceScores ? price({ ...c, sourceScores: undefined }) : prices[i]
   );
-  function reserve(cursor: boolean) {
-    const base = { ...frame, cursor: cursor ? cursorReserve : undefined };
-    const full = openingCapacities(base, ranks, prices);
-    if (full.count < active && compact.some((n, i) => n !== prices[i])) {
-      const smaller = openingCapacities(base, ranks, compact);
-      if (smaller.count > full.count) return { ...smaller, retain: cursor, compact: true };
+  const bare = first.map((c, i) =>
+    c?.score !== undefined ? price({ ...c, sourceScores: undefined, score: undefined }) : compact[i]
+  );
+
+  // Try dropping component detail first, then ordinary scores from the
+  // lowest rank up. Keep the richest representation for the same openings.
+  function reserve({ retain }: { retain: boolean }) {
+    const base = { ...frame, cursor: retain ? cursorReserve : undefined };
+    function candidate(costs: number[]) {
+      const { owners, count } = openingCapacities(base, ranks, costs);
+      const priority = ordered
+        .map(({ i }) => Number(owners[i](first[i]!.sourceId, 1, costs[i])))
+        .join('');
+      return { base, costs, count, priority, retain };
     }
-    return { ...full, retain: cursor, compact: false };
+    let best = candidate(prices);
+    function consider(costs: number[]) {
+      const next = candidate(costs);
+      if (next.count > best.count || (next.count === best.count && next.priority > best.priority))
+        best = next;
+    }
+    if (best.count < active && compact.some((n, i) => n !== prices[i])) consider(compact);
+    const costs = [...compact];
+    for (let j = ordered.length - 1; j >= 0 && best.count < active; j--) {
+      const { i } = ordered[j];
+      if (costs[i] === bare[i]) continue;
+      costs[i] = bare[i];
+      consider([...costs]);
+    }
+    return best;
   }
-  let best = reserve(retain);
+  let best = reserve({ retain });
   if (retain && best.count < active) {
-    const without = reserve(false);
-    if (!best.count || without.count === active) best = without;
+    const without = reserve({ retain: false });
+    if (
+      !best.count ||
+      without.count === active ||
+      (without.count === best.count && without.priority > best.priority)
+    )
+      best = without;
   }
-  if (best.count <= opened) return { owners: readCapacities(frame, ranks), retain, count: opened };
-  if (best.compact) {
-    for (const q of plan.payload.queries) if (q.results.length) delete q.results[0].sourceScores;
+  if (best.count < opened) return { owners: readCapacities(frame, ranks), retain, count: opened };
+  // Only modify the page copy, after ranking and all probes have finished.
+  for (const { i } of ordered) {
+    if (best.costs[i] === prices[i]) continue;
+    const chunk = plan.payload.queries[i].results[0];
+    delete chunk.sourceScores;
+    if (best.costs[i] !== compact[i]) delete chunk.score;
     plan.truncated = true;
   }
-  return best;
+  return { ...openingCapacities(best.base, ranks, best.costs), retain: best.retain };
 }
 
 interface ReadOffer extends Offer {
@@ -267,7 +327,7 @@ export function readPage(
   }
   // A replay must be able to admit the original query list again.
   const canRetain = flows().retain && plan.payload.queries.length <= effectiveLimits().queries;
-  const ranked = ranks && rankedPage(plan, ranks, canRetain);
+  const ranked = ranks && rankedPage(plan, ranks, { retain: canRetain });
   const { title } = plan.payload;
   const wasTruncated = plan.truncated;
   plan.truncated = true;
@@ -348,7 +408,7 @@ export function readPage(
 }
 
 function canContinue(plan: ReadPlan, ranks?: (number | undefined)[]) {
-  if (ranks) return rankedPage(plan, ranks, true).count > 0;
+  if (ranks) return rankedPage(plan, ranks, { retain: true }).count > 0;
   const queries = plan.payload.queries.map(q => ({ ...q, results: [] as typeof q.results }));
   const payload = { ...plan.payload, title: null, queries };
   const frame = { ...plan, payload, truncated: true, cursor: cursorReserve };
