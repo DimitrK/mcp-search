@@ -340,6 +340,7 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
       // The slot and every enclosing budget must admit the same POST, retries included.
       admit = () => {
         checkEmbeddingSource();
+        inspectOutbound(inputs, logger);
         budget.submitEmbedding(inputs.length, prefix);
       };
     } else {

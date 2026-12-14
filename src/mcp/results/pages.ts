@@ -141,11 +141,16 @@ function reserveRows(plan: ReadPlan, ranks: Ranks): Rows {
   return queries;
 }
 
+// A credential denial has no duplicate in the row warnings. Reserve it in every frame.
+function requiredError({ error }: ReadPlan['retrieval']) {
+  return error?.code === 'credential_detected' ? error : undefined;
+}
+
 // Both terminal and paged reads keep row outcomes and omission notes.
 // Drop repeated explanations in order before reconsidering row detail.
 function trimExplanations(plan: ReadPlan): boolean {
   if (fits(plan)) return true;
-  if (plan.retrieval.error) {
+  if (plan.retrieval.error && !requiredError(plan.retrieval)) {
     plan.retrieval = { ...plan.retrieval, error: undefined };
     if (fits(plan)) return true;
   }
@@ -252,7 +257,7 @@ function readFrame(plan: ReadPlan, ranks: Ranks): { frame: ReadPlan; charges: nu
       ...retrieval,
       method: 'hybrid',
       semanticCoverage: retrieval.semanticCoverage === 'partial' ? 'partial' : 'complete',
-      error: undefined,
+      error: requiredError(retrieval),
     },
     payload: { ...payload, queries, warnings, note: undefined },
   };
@@ -309,7 +314,7 @@ function rankedPage(
     ...plan,
     truncated: true,
     payload: { ...payload, title: null, queries, note: undefined },
-    retrieval: { ...plan.retrieval, error: undefined },
+    retrieval: { ...plan.retrieval, error: requiredError(plan.retrieval) },
   };
   const ordered = rankOrder(ranks);
   const first = payload.queries.map(q => {

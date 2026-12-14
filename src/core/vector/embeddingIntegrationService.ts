@@ -1,3 +1,4 @@
+import { inspectOutbound } from '../security/outbound/inspector';
 import { checkDocument, withEmbeddingSource } from '../security/persistence';
 import { requireDecision } from '../security/provenance';
 import { validateVector } from './validateVector';
@@ -9,7 +10,7 @@ import {
   indexGeneration,
 } from '../security/policy';
 import { checkDeadline, withCall, scope } from '../security/budget';
-import { ControlError } from '../errors';
+import { ControlError, CredentialDetectedError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
 import {
   getAllChunksByUrl,
@@ -112,13 +113,15 @@ export class EmbeddingIntegrationService {
           embeddings = await withTiming(
             log,
             'embedding-integration.embed',
-            () => withEmbeddingSource(url, () => this.embeddingProvider.embed(chunkTexts)),
+            () =>
+              withEmbeddingSource(url, chunkTexts, () => this.embeddingProvider.embed(chunkTexts)),
             {
               chunkCount: chunkTexts.length,
               provider: this.embeddingProvider.getModelName(),
             }
           );
         } catch (error) {
+          if (error instanceof CredentialDetectedError) throw error;
           log.error({ reason: 'embedding_unavailable' }, 'Failed to generate embeddings');
           throw error;
         }
@@ -171,6 +174,7 @@ export class EmbeddingIntegrationService {
       scope().budget.validateQueries(queryText);
       requireIndex();
       const key = 'index:' + url;
+      inspectOutbound([queryText], log);
       if (!hasDecision(key)) return [];
       return await withTiming(log, 'embedding-integration.searchSimilar', async () => {
         log.debug({ limit }, 'Starting similarity search');
@@ -185,7 +189,7 @@ export class EmbeddingIntegrationService {
             requireDecision(document.content_hash!, document.provenance, true);
           if (admittedIndexDimension(url) === 0) throw new EmbeddingError('embedding_unavailable');
           const dimension = document?.embeddingDimension;
-          const queryEmbeddings = await withEmbeddingSource(url, () =>
+          const queryEmbeddings = await withEmbeddingSource(url, [queryText], () =>
             dimension === undefined
               ? this.embeddingProvider.embed([queryText], 1)
               : this.embeddingProvider.embed([queryText], 1, dimension)

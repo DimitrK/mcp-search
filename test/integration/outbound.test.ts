@@ -1,3 +1,11 @@
+import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
+import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
+import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
+import { replaceChunksForUrl } from '../../src/core/vector/store';
+import { closeGlobalPool } from '../../src/core/vector/store/pool';
+import { markQuarantined } from '../../src/core/security/persistence';
+import { sha256Hex } from '../../src/utils/contentHash';
+import { guardDelivery } from '../../src/transport/deliveryGuard';
 import { handleReadFromPage } from '../../src/handlers/readFromPage';
 import { GoogleClient } from '../../src/core/search/googleClient';
 import { serviceRequest } from '../../src/core/security/fetchGuard';
@@ -58,17 +66,26 @@ beforeEach(async () => {
     paths.push(req.url!);
     if (req.url === '/redirect')
       return res.writeHead(302, { location: '/blocked?k=' + credential }).end();
+    if (req.headers['if-none-match'] === 'v1') return res.writeHead(304).end();
     if (req.url === '/shell') return res.end('<div id="root"></div>');
     res.end(
       '<article><p>' +
-        'Local research remains available when indexing is disabled. '.repeat(req.url === '/literal' ? 12 : 2) +
+        'Local research remains available when indexing is disabled. '.repeat(
+          req.url === '/literal' ? 12 : 2
+        ) +
         'needle ' +
-        credential +
+        credential.replace('A', '&#65;') +
         '</p></article>'
     );
   });
-  service = await listen((req, res) => {
+  service = await listen(async (req, res) => {
     paths.push(req.url!.split('?')[0]);
+    if (req.url === '/v1/embeddings') {
+      let body = '';
+      for await (const part of req) body += part;
+      submissions.push(JSON.parse(body).input);
+      return res.writeHead(400).end(JSON.stringify({ error: { message: 'reflected ' + body } }));
+    }
     const q = new URL(req.url!, service).searchParams.get('q');
     if (q) submissions.push([q]);
     if (!links.length)
@@ -85,6 +102,7 @@ beforeEach(async () => {
   });
   process.env = {
     ...original,
+    VECTOR_DB_MODE: 'inline',
     DATA_DIR: directory,
     DEPLOYMENT_CLASSIFICATION: 'public',
     INPUT_CLASSIFICATION: 'public',
@@ -110,6 +128,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   jest.restoreAllMocks();
+  await closeGlobalPool();
   process.env = original;
   clearEnvironmentCache();
   for (const server of servers.splice(0)) {
@@ -357,3 +376,165 @@ test.each(['google', 'tavily'] as const)(
     expect(paths).toEqual([]);
   }
 );
+
+function embedder() {
+  return new HttpEmbeddingProvider({
+    type: 'http',
+    serverUrl: service,
+    apiKey: original.EMBEDDING_SERVER_API_KEY!,
+    modelName: original.EMBEDDING_MODEL_NAME!,
+    batchSize: 1,
+  });
+}
+
+const chunks = ['safe', query].map((text, index) => ({
+  id: String(index),
+  text,
+  tokens: 10,
+  sectionPath: [],
+  overlapTokens: 0,
+}));
+async function seed(url: string, partial = false) {
+  await replaceChunksForUrl(
+    url,
+    chunks.map((chunk, i) => ({ ...chunk, embedding: partial && i === 1 ? null : [1, 0] })),
+    {
+      document: { content_hash: sha256Hex('fixture'), etag: 'v1' },
+      embeddingConfig: { modelName: original.EMBEDDING_MODEL_NAME!, dimension: 2 },
+    }
+  );
+}
+
+test('retained chunks and direct queries stop before the provider, including a late chunk', async () => {
+  const provider = embedder();
+  const integration = new EmbeddingIntegrationService(provider);
+  const embed = jest.spyOn(provider, 'embed');
+  await expect(integration.storeWithEmbeddings(origin, chunks)).rejects.toThrow(
+    CredentialDetectedError
+  );
+  await expect(integration.searchSimilar(origin, query, 1)).rejects.toThrow(
+    CredentialDetectedError
+  );
+  expect(embed).not.toHaveBeenCalled();
+  expect(paths).toEqual([]);
+});
+
+test('direct HTTP provider preflights every batch and the transport checks parsed inputs', async () => {
+  await expect(embedder().embed(['safe', query])).rejects.toThrow(CredentialDetectedError);
+  await expect(
+    withCall(() =>
+      serviceRequest(
+        service + '/v1/embeddings',
+        {
+          method: 'POST',
+          body: JSON.stringify({ input: [query], model: original.EMBEDDING_MODEL_NAME }),
+        },
+        'embedding'
+      )
+    )
+  ).rejects.toThrow(CredentialDetectedError);
+  expect(paths).toEqual([]);
+});
+
+test.each([true, false])(
+  'standalone single and mixed queries preserve the denial before dispatch (partial %s)',
+  async partial => {
+    await seed(origin, partial);
+    const manager = (await SimilaritySearchManager.create(logger))!;
+    const embed = jest.spyOn(HttpEmbeddingProvider.prototype, 'embed');
+    await expect(manager.searchSimilar(origin, query, 1)).rejects.toThrow(CredentialDetectedError);
+    await expect(manager.searchMultiple(['safe', query], origin, 1)).rejects.toThrow(
+      CredentialDetectedError
+    );
+    expect(embed).not.toHaveBeenCalled();
+    embed.mockRejectedValue(new CredentialDetectedError());
+    await expect(manager.searchMultiple(['safe'], origin, 1)).rejects.toThrow(
+      CredentialDetectedError
+    );
+    expect(embed).toHaveBeenCalled();
+    await manager.close();
+    expect(paths).toEqual([]);
+  }
+);
+
+test.each([
+  { retain: 'true', input: undefined },
+  { retain: 'true', input: 'needle' },
+  { retain: 'false', input: 'needle' },
+  { retain: 'false', input: ['needle', 'missing'] },
+])(
+  'decoded chunks stay local when embedding is denied $retain $input',
+  async ({ retain, input }) => {
+    process.env.ALLOW_RETENTION = retain;
+    clearEnvironmentCache();
+    await authorizeEndpoints();
+    const embed = jest.spyOn(HttpEmbeddingProvider.prototype, 'embed');
+    const result = await handleReadFromPage({ url: origin + '/article', query: input }, logger);
+    const page = JSON.parse(result.content[0].text);
+    expect(page.embeddingError).toEqual(denial);
+    expect(page.note).toBeUndefined();
+    expect(page.retrieval.semanticCoverage).toBe('none');
+    expect(result.content[0].text).not.toContain('embedding_unavailable');
+    expect(page.queries[0].results).toContainEqual(
+      expect.objectContaining({ text: expect.stringContaining(credential) })
+    );
+    if (input) expect(page.queries[0].outcome).toBe('lexical_match');
+    expect(embed).not.toHaveBeenCalled();
+    expect(paths).toEqual(['/article']);
+  }
+);
+
+test('enrichment reports the blocked link and preserves an independently permitted lexical result', async () => {
+  links = [origin + '/unsafe?k=' + credential, origin + '/article'];
+  const result = await handleWebSearch({ query: 'needle', minimal: true }, logger);
+  const items = JSON.parse(result.content[0].text).queries[0].result.items;
+  expect(items[0].error).toEqual(denial);
+  expect(items[0]).not.toHaveProperty('embeddingError');
+  expect(items[1].embeddingError).toEqual(denial);
+  expect(items[1].inPageMatchingReferences.relevantChunks[0].text).toContain('needle');
+  expect(paths).toEqual(['/search', '/article']);
+});
+
+test('304 delivery claim cannot authorize embedding cached rows or a quarantined source', async () => {
+  const url = origin + '/cached';
+  await seed(url);
+  const result = await handleReadFromPage({ url }, logger);
+  const page = JSON.parse(result.content[0].text);
+  expect(page.retrieval.semanticCoverage).toBe('full');
+  const rows = page.queries[0].results;
+  const integration = new EmbeddingIntegrationService(embedder());
+  await expect(
+    integration.storeWithEmbeddings(
+      url,
+      rows.map((row: { text: string }, i: number) => ({ ...chunks[i], text: row.text }))
+    )
+  ).rejects.toThrow(CredentialDetectedError);
+  expect(guardDelivery(result, () => ({ failed: true }))).toMatchObject({
+    toJSON: expect.any(Function),
+  });
+  markQuarantined(url);
+  await expect(integration.storeWithEmbeddings(url, [chunks[0]])).rejects.toThrow(
+    'disclosure_denied'
+  );
+  expect(paths).toEqual(['/cached']);
+});
+
+test('observation sends the actual extracted chunk and standalone query unchanged on HTTP failure', async () => {
+  delete process.env.OUTBOUND_INSPECTION_MODE;
+  clearEnvironmentCache();
+  await authorizeEndpoints();
+  const url = origin + '/article';
+  const page = JSON.parse((await handleReadFromPage({ url }, logger)).content[0].text);
+  expect(page.warnings).toContain('embedding_unavailable');
+  expect(page.embeddingError).toBeUndefined();
+  expect(submissions[0]).toEqual(
+    page.queries[0].results.map((chunk: { text: string }) => chunk.text)
+  );
+  expect(submissions[0][0]).toContain(credential);
+  await seed(url);
+  const manager = (await SimilaritySearchManager.create(logger))!;
+  await manager.searchMultiple([query], url, 1);
+  await manager.close();
+  expect(submissions[1]).toEqual([query]);
+  expect(logs).toContain('outbound_inspection');
+});

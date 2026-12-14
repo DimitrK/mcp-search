@@ -38,7 +38,7 @@ import {
 import type { Item, SearchPayload, Condition } from '../mcp/results/contract';
 
 function safeError(
-  error: ToolError,
+  error: Pick<ToolError, 'code' | 'status' | 'retryAfterMs'>,
   { minimal }: { minimal?: boolean }
 ): NonNullable<Item['error']> {
   const code = toolErrorCodes.includes(error.code) ? error.code : 'internal_error';
@@ -256,6 +256,8 @@ export async function handleWebSearch(
             Object.assign(source, record(source.sourceId, error.code));
           else item.error = safeError(error, input);
         } else if (page && !('matches' in page)) {
+          if (page.retrieval.error?.code === 'credential_detected')
+            item.error = safeError(page.retrieval.error, input);
           const { outcome, method, note, results } = page.payload.queries[0];
           item.retrieval = outcome
             ? {

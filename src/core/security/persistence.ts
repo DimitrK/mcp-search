@@ -1,3 +1,5 @@
+import { inspectOutbound } from './outbound/inspector';
+import { logger } from '../../utils/logger';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -70,8 +72,11 @@ export function checkDocument(url: string) {
 // Keep the URL out of the provider payload while checking every HTTP batch
 // and retry at actual submission, including mixed query/document requests.
 const embeddingSource = new AsyncLocalStorage<string>();
-export function withEmbeddingSource<T>(url: string, submit: () => T) {
+export function withEmbeddingSource<T>(url: string, inputs: readonly string[], submit: () => T) {
   checkDocument(url);
+  // Inspect the entire selected payload before a provider can split it into
+  // batches. Retained and transient documents share this boundary.
+  inspectOutbound(inputs, logger);
   return embeddingSource.run(url, submit);
 }
 export function checkEmbeddingSource() {

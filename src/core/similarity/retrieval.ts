@@ -1,3 +1,4 @@
+import { CredentialDetectedError } from '../errors';
 import type { QueryResult } from '../../mcp/results/contract';
 import type { RelevantChunkType } from '../../mcp/schemas';
 import { checkDeadline, Settlement, settleQueryBatch } from '../security/budget';
@@ -5,6 +6,15 @@ export { settleEvidence } from './evidence';
 
 export type SemanticChunk = RelevantChunkType & { sourceChunkIds?: string[] };
 export type SemanticAttempts = (SemanticChunk[] | undefined)[];
+
+// All-settled preserves sibling accounting. A disclosure denial must never
+// be converted to an empty ranking or an ordinary provider outage.
+export function rethrowCredentialDenial(results: PromiseSettledResult<unknown>[]) {
+  for (const result of results) {
+    if (result.status === 'rejected' && result.reason instanceof CredentialDetectedError)
+      throw result.reason;
+  }
+}
 
 export async function settleQueries<T>(
   input: string[] | Settlement,
@@ -20,6 +30,7 @@ export async function settleQueries<T>(
           budgets: input.slots.map(slot => slot.child),
         }
       : await settleQueryBatch(input, rank, concurrency);
+  rethrowCredentialDenial(settled);
   return {
     attempts: settled.map(result => (result.status === 'fulfilled' ? result.value : undefined)),
     budgets,

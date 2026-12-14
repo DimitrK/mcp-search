@@ -64,7 +64,13 @@ import { read, type FindPayload, type RetrievalInfo } from '../mcp/results/contr
 import { readPage, findPage } from '../mcp/results/pages';
 import { runTool, failure } from '../mcp/results/publish';
 import { classification } from '../mcp/results/envelope';
-import { ControlError, toToolError, UrlInputError, type WarningCode } from '../core/errors';
+import {
+  ControlError,
+  CredentialDetectedError,
+  toToolError,
+  UrlInputError,
+  type WarningCode,
+} from '../core/errors';
 import { sha256Hex } from '../utils/contentHash';
 import { SimilaritySearchManager } from '../core/similarity/similaritySearchManager';
 import { RelevantChunkMapper } from '../core/similarity/mappers/relevantChunkMapper';
@@ -374,8 +380,15 @@ async function retrieve(
   };
   const warnings: WarningCode[] = [];
   let note: string | undefined;
+  let denial: RetrievalInfo['error'];
+  const embeddingFailed = (cause: unknown) => {
+    checkDeadline();
+    if (cause instanceof CredentialDetectedError) denial = toToolError(cause);
+  };
   const degraded = () => {
     warnings.push('embedding_unavailable');
+    // Keep the lexical fallback warning without reporting a provider outage.
+    if (denial) return;
     note = [
       note,
       semantic.some(Boolean)
@@ -503,9 +516,9 @@ async function retrieve(
           else await store();
           admitRecord(key, fields.content_hash);
           generation = indexGeneration(url);
-        } catch {
-          checkDeadline();
-          if (!queries.length) degraded();
+        } catch (cause) {
+          embeddingFailed(cause);
+          if (!queries.length && !denial) degraded();
           eligible = local;
         }
       } else {
@@ -513,16 +526,19 @@ async function retrieve(
         capacityLimited = !!page.provenance?.embed && maxEmbeddedChunks < local.length;
         if (canEmbed && queries.length) {
           try {
-            const ranked = await withEmbeddingSource(url, () =>
-              rankTransient(local.slice(0, maxEmbeddedChunks), settlement, input.maxResults)
+            const selected = local.slice(0, maxEmbeddedChunks);
+            const ranked = await withEmbeddingSource(
+              url,
+              [...queries, ...selected.map(row => row.text)],
+              () => rankTransient(selected, settlement, input.maxResults)
             );
             semantic = ranked.attempts;
             if (semantic.some(Boolean)) {
               embeddedChunks = maxEmbeddedChunks;
               unembedded = new Set(local.slice(maxEmbeddedChunks).map(row => row.id));
             }
-          } catch {
-            checkDeadline();
+          } catch (cause) {
+            embeddingFailed(cause);
           }
         }
       }
@@ -548,8 +564,8 @@ async function retrieve(
           semantic = matches.attempts.map(
             chunks => chunks && RelevantChunkMapper.mapChunksToRelevant(chunks)
           );
-        } catch {
-          checkDeadline();
+        } catch (cause) {
+          embeddingFailed(cause);
         }
       }
       if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
@@ -582,7 +598,8 @@ async function retrieve(
     const results: Matches = requested.length
       ? requested.map(({ query, index }) =>
           resolveQuery(query, semantic[index], index < 0 ? undefined : eligible, input.maxResults, {
-            isUnconfigured: policy.embed && (indexed || capacityLimited) && embeddedChunks === 0,
+            isUnconfigured:
+              !!denial || (policy.embed && (indexed || capacityLimited) && embeddedChunks === 0),
             unembedded,
           })
         )
@@ -591,8 +608,8 @@ async function retrieve(
     const coverage = requested.length
       ? retrievalCoverage(retrievalMethod(results), eligible.length, embeddedChunks)
       : undefined;
-    if (coverage?.semanticCoverage === 'partial')
-      note = [note, 'semantic_coverage_partial'].filter(Boolean).join('. ');
+    const partial = !denial && coverage?.semanticCoverage === 'partial';
+    if (partial) note = [note, 'semantic_coverage_partial'].filter(Boolean).join('. ');
     else if (coverage?.semanticCoverage === 'full' && allPathsMissed(results))
       note = [note, 'no_relevant_content'].filter(Boolean).join('. ');
     const payload = {
@@ -608,9 +625,7 @@ async function retrieve(
         ? results.map(q => q.results.map(c => ({ ...c, sourceId: 's1' })))
         : undefined;
     if (requested.length && !budget.allowance)
-      allocate(
-        coverage?.semanticCoverage === 'partial' ? { ...payload, retrieval: coverage } : payload
-      );
+      allocate(partial ? { ...payload, retrieval: coverage } : payload);
     // Web enrichment is intermediate. Its final allocation and debit happen
     // together after the provider's other links have settled.
     if (!budget.allowance) {
@@ -625,15 +640,15 @@ async function retrieve(
       });
     }
 
-    const degradedSearch = warnings.includes('embedding_unavailable');
+    const degradedSearch = !denial && warnings.includes('embedding_unavailable');
     const retrieval: RetrievalInfo = !coverage
       ? { method: 'document', semanticCoverage: 'not_run', lexicalCoverage: 'not_run' }
       : {
           method: semantic.some(Boolean) ? 'hybrid' : 'lexical',
           lexicalCoverage: 'complete',
-          semanticCoverage:
-            coverage.semanticCoverage === 'partial' ||
-            (capacityLimited && results.some(q => q.results.length))
+          semanticCoverage: denial
+            ? 'failed'
+            : partial || (capacityLimited && results.some(q => q.results.length))
               ? 'partial'
               : !policy.embed
                 ? 'not_run'
@@ -647,6 +662,7 @@ async function retrieve(
             }),
           ...(degradedSearch && { error: toToolError(null, { code: 'embedding_unavailable' }) }),
         };
+    if (denial) retrieval.error = denial;
     const state: PageState = {
       generation: cursorGeneration ?? 0,
       ...(requested.length > 1 &&
