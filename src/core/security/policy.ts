@@ -41,11 +41,26 @@ interface Admission {
   incomplete?: boolean;
 }
 const decisions = new WeakMap<Environment, Map<string, Admission>>();
+// DuckDB can expose a COMMIT to other connections before the writer gets
+// its acknowledgement. Hide affected admissions during that interval without
+// destroying them on rollback. A table rebuild affects every URL.
+const committing = new Set<{ deployment: Environment; url?: string }>();
+export function beginIndexCommit(url?: string) {
+  requireRetention();
+  const entry = { deployment: getEnvironment(), url };
+  committing.add(entry);
+  return () => committing.delete(entry);
+}
+export function indexCommitPending(url: string) {
+  for (const entry of committing)
+    if (entry.deployment === getEnvironment() && (!entry.url || entry.url === url)) return true;
+  return false;
+}
 // Every committed index replacement installs a new admission, even when
 // the text, model and vector width are unchanged.
 export function indexGeneration(url: string) {
   requireRetention();
-  return decisions.get(getEnvironment())?.get('index:' + url);
+  if (!indexCommitPending(url)) return decisions.get(getEnvironment())?.get('index:' + url);
 }
 // Freeze membership, never authorization. Eviction, replacement (even at
 // the same hash) and deployment changes still revoke the original record.
@@ -66,7 +81,10 @@ export function hasDecision(key: string) {
 export function eligibleRecord(key: string, identity?: string | null) {
   checkDeadline();
   return (
-    flows().retain && !!identity && decisions.get(getEnvironment())?.get(key)?.identity === identity
+    flows().retain &&
+    !!identity &&
+    decisions.get(getEnvironment())?.get(key)?.identity === identity &&
+    !(key.startsWith('index:') && indexCommitPending(key.slice(6)))
   );
 }
 let revokeSnapshot: ((url: string) => void) | undefined;
@@ -83,7 +101,8 @@ export function reconcileDocument(url: string, hash?: string) {
   revokeSnapshot?.(url);
   const records = decisions.get(getEnvironment());
   for (const key of ['index:' + url, 'http:' + url]) {
-    if (!eligibleRecord(key, hash)) records?.delete(key);
+    // Revocation must finish even when the committing call has expired.
+    if (!hash || records?.get(key)?.identity !== hash) records?.delete(key);
   }
 }
 

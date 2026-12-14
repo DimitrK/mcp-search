@@ -1,4 +1,5 @@
 import { invalidateContinuations } from '../../security/continuations';
+import { currentSignal } from '../../security/budget';
 import { checkDocument, isQuarantined } from '../../security/persistence';
 import {
   decide,
@@ -14,6 +15,7 @@ import { getEnvironment } from '../../../config/environment';
 import {
   requireRetention,
   admitRecord,
+  beginIndexCommit,
   admittedIndexDimension,
   eligibleRecord,
   hasDecision,
@@ -124,12 +126,16 @@ export async function replaceChunksForUrl(
 
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
-  const recreated = await withTiming(
-    log ?? (console as unknown as pino.Logger),
-    'db.replaceChunksForUrl',
-    () =>
+  let finishCommit: (() => void) | undefined;
+  let reset = false;
+  const revoke = () => {
+    if (reset) invalidateIndexes();
+    else invalidateRecord('index:' + url);
+    reconcileDocument(url, identity);
+  };
+  try {
+    await withTiming(log ?? (console as unknown as pino.Logger), 'db.replaceChunksForUrl', () =>
       pool.runInTransaction(async conn => {
-        let reset = false;
         if (opts?.embeddingConfig) {
           const { modelName, dimension } = opts.embeddingConfig;
           reset = await ensureEmbeddingConfigOnConnection(conn, modelName, dimension, log);
@@ -145,14 +151,27 @@ export async function replaceChunksForUrl(
           url,
           last_crawled: new Date().toISOString(),
         });
-        return reset;
+        finishCommit = beginIndexCommit(reset ? undefined : url);
       })
-  );
-  // A later insert may roll back the table replacement. Publish only after commit.
+    );
+  } catch (error) {
+    // A cancelled worker retires its session and can lose the acknowledgement
+    // of an already-visible COMMIT. Never reuse that uncertain generation.
+    if (
+      finishCommit &&
+      deployment === getEnvironment() &&
+      (deployment.VECTOR_DB_MODE ?? 'inline') !== 'inline' &&
+      currentSignal()?.aborted
+    )
+      revoke();
+    throw error;
+  } finally {
+    finishCommit?.();
+  }
   if (deployment === getEnvironment()) {
+    // Eviction is unconditional. Only the new admission needs a live caller.
+    revoke();
     checkDocument(url);
-    if (recreated) invalidateIndexes();
-    reconcileDocument(url, identity);
     // A standalone schema installation does not attest to the model that
     // produced these rows. Keep document access separate from ranking.
     const incomplete = !rows.size || [...rows.values()].some(row => row.embedding === null);

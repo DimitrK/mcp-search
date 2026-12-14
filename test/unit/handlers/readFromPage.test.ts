@@ -464,7 +464,7 @@ describe('Read From Page Handler', () => {
           ...degraded,
           ...(results.length
             ? { outcome: 'lexical_match' }
-            : { outcome: 'no_match', note: 'no_match' }),
+            : { outcome: 'not_attempted', note: 'embedding_unavailable' }),
         },
         {
           ...degraded,

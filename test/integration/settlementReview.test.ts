@@ -353,3 +353,44 @@ describe.each(['inline', 'thread', 'process'])('%s direct lexical delivery', mod
     }
   );
 });
+
+test('round 3 B3 duplicate vector spending cannot displace paid literal evidence', async () => {
+  await replaceChunksForUrl(
+    url,
+    [
+      { id: 'one', text: 'x', tokens: 1, embedding: [1, 0] },
+      { id: 'two', text: 'saffron', tokens: 1, embedding: null },
+    ],
+    {
+      embeddingConfig: { modelName: process.env.EMBEDDING_MODEL_NAME!, dimension: 2 },
+      document: { content_hash: 'contract', etag: 'v1' },
+    }
+  );
+  jest.mocked(serviceRequest).mockRejectedValueOnce(new Error('unavailable'));
+  const manager = (await SimilaritySearchManager.create(log))!;
+  try {
+    await withCall(
+      async () => {
+        const batch = await manager.searchMultiple(['saffron', 'saffron'], url, 1, {
+          concurrency: 1,
+        });
+        expect(scope().budget.used).toMatchObject({
+          textBytes: 22,
+          queries: 2,
+          embeddingInputs: 1,
+        });
+        expect(batch.budgets.map(b => b?.used)).toMatchObject([
+          { textBytes: 7, embeddingInputs: 0 },
+          { textBytes: 7, embeddingInputs: 1 },
+        ]);
+        expect(batch.outcomes?.[0].results).toMatchObject([{ text: 'saffron', score: 0.5 }]);
+        expect(batch.outcomes?.[1].results).toEqual([]);
+        expect(batch.get('saffron')).toMatchObject([{ text: 'saffron', score: 0.5 }]);
+      },
+      undefined,
+      { textBytes: 22, queries: 2 }
+    );
+  } finally {
+    await manager.close();
+  }
+});

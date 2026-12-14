@@ -103,17 +103,23 @@ class SearchBatch extends Map<string, ConsolidatedChunk[]> {
     const payments = new Map<string, number>();
     queries.forEach((query, i) => {
       if (!budgets[i] && this.has(query)) return;
-      const owner = budgets[i];
-      if (owner) {
-        const payment = outcomes ? owner.used.textBytes : owner.used.queries;
-        if (payment < (payments.get(query) ?? 0)) return;
-        payments.set(query, payment);
-      }
       const resolved = outcomes?.[i].results.map(({ sectionPath, score, ...chunk }) => ({
         ...chunk,
         section_path: sectionPath?.join('|'),
         score: score!,
       }));
+      const owner = budgets[i];
+      if (owner) {
+        // A query vector spends text bytes without delivering any evidence.
+        const payment = resolved
+          ? resolved.reduce(
+              (sum, row) => sum + textBytes(row.text) + textBytes(row.section_path),
+              0
+            )
+          : owner.used.queries;
+        if (payment < (payments.get(query) ?? 0)) return;
+        payments.set(query, payment);
+      }
       this.set(query, resolved ?? attempts[i] ?? []);
     });
   }

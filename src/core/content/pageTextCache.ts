@@ -4,7 +4,12 @@ import { getEnvironment } from '../../config/environment';
 import { assertDirectoryScope, checkDocument, isQuarantined } from '../security/persistence';
 import { decide, type Provenance, withProvenance } from '../security/provenance';
 import { sha256Hex } from '../../utils/contentHash';
-import { flows, onRecordInvalidated, reconcileDocument } from '../security/policy';
+import {
+  flows,
+  indexCommitPending,
+  onRecordInvalidated,
+  reconcileDocument,
+} from '../security/policy';
 import { checkDeadline } from '../security/budget';
 import type { ExtractionResult } from './types/extraction';
 import type { HeadingInfo } from './extractors/markdownConverter';
@@ -55,7 +60,7 @@ export function discardFallbackPageText(url: string) {
 }
 
 export function getPageText(url: string): Snapshot | undefined {
-  if (!permitted()) return;
+  if (!permitted() || indexCommitPending(url)) return;
   const page = pages.get(url);
   if (page) {
     if (isQuarantined(url) || !decide(page.provenance.contentHash, page.provenance).retain) {

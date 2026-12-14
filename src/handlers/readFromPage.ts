@@ -186,7 +186,11 @@ function readWith<T>(
           const page = getPageText(checkedUrl);
           if (!page) return;
           scope().budget.charge('textBytes', page.bytes);
-          return project(findResponse(input, find, page));
+          return {
+            result: project(findResponse(input, find, page)),
+            url: checkedUrl,
+            generation: undefined,
+          };
         }
       : undefined;
   return withPage(
@@ -201,7 +205,7 @@ function readWith<T>(
       const release = flows().retain ? await acquirePageRead(url, log) : undefined;
       try {
         checkDeadline();
-        const result = await retrieve(
+        const response = await retrieve(
           input,
           url,
           log,
@@ -212,13 +216,17 @@ function readWith<T>(
           context
         );
         checkDocument(url);
-        return project(result);
+        return { ...response, result: project(response.result) };
       } finally {
         release?.();
       }
     },
     { cached, signal, started }
-  );
+  ).then(({ result, url, generation }) => {
+    if (generation && generation !== indexGeneration(url))
+      throw new DatabaseError('index_invalidated');
+    return result;
+  });
 }
 
 type Matches = QueryResult[];
@@ -295,7 +303,7 @@ async function retrieve(
   settlement: Settlement,
   cursorGeneration: number | undefined,
   context?: HandlerContext
-): Promise<Retrieved> {
+): Promise<{ result: Retrieved; url: string; generation?: ReturnType<typeof indexGeneration> }> {
   const env = getEnvironment();
   const { budget } = scope();
   const policy = flows(env);
@@ -375,7 +383,7 @@ async function retrieve(
       budget.charge('textBytes', page.bytes);
       const result = findResponse(input, input.find, page);
       await context?.sendProgress(100, 100, 'completed');
-      return result;
+      return { result, url, generation: undefined };
     }
   }
   const key = 'index:' + url;
@@ -443,7 +451,7 @@ async function retrieve(
         publish();
         const result = findResponse(input, input.find, page);
         await context?.sendProgress(100, 100, 'completed');
-        return result;
+        return { result, url, generation: undefined };
       }
       const fields = {
         title: metadata.title ?? undefined,
@@ -509,6 +517,7 @@ async function retrieve(
       // Keep the previous validator attached only to its committed index.
       publish(!!eligible && !!hasDecision(key));
     }
+    const indexed = !eligible;
     if (!eligible) {
       await context?.sendProgress(70, 100, 'retrieve');
       if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
@@ -534,6 +543,7 @@ async function retrieve(
       const all = cachedChunks ?? (await getAllChunksByUrl(url, { correlationId }));
       const current = await getDocument(url, { correlationId });
       if (
+        !generation ||
         !current ||
         generation !== indexGeneration(url) ||
         current.content_hash !== document.content_hash ||
@@ -652,7 +662,11 @@ async function retrieve(
     }
     const notify = async () => context?.sendProgress(100, 100, 'completed');
     void notify().catch(() => {});
-    return withProvenance(state, document.provenance);
+    return {
+      result: withProvenance(state, document.provenance),
+      url,
+      generation: indexed ? generation : undefined,
+    };
   } finally {
     await manager?.close();
   }

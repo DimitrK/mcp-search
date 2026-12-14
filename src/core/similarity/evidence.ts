@@ -163,6 +163,7 @@ export function deliverEvidence<T>(
           : chunk.score ?? 0,
       text: chunk.text,
       chunk,
+      group: chunks,
       truncate,
     }))
   );
@@ -203,10 +204,27 @@ export function deliverEvidence<T>(
     const unitShare = Math.floor(units / count);
     const markers =
       groups.filter(group => group.occurrence === occurrence).length * ',"note":"truncated"'.length;
-    const capacity = {
-      bytes: byteShare - Buffer.byteLength(entry) - markers,
-      tokens: Math.floor((unitShare - entry.length - markers) / charsPerToken),
-    };
+    let freeBytes = byteShare - Buffer.byteLength(entry) - markers;
+    let freeUnits = unitShare - entry.length - markers;
+    // A lower-ranked candidate's frame must not displace the leading text.
+    // Price the escaped prefix that could actually use this source's grant.
+    const sourceLimit = owner.allowance?.rank
+      ? preference
+      : sourceTokens - preference * (count - 1);
+    selected.sort((a, b) => b.score - a.score);
+    const first = JSON.stringify(selected[0]?.text.slice(0, preference * charsPerToken) ?? '');
+    const neededBytes = Buffer.byteLength(first) - 2;
+    const neededUnits = Math.ceil((first.length - 2) / charsPerToken) * charsPerToken;
+    while (selected.length > 1 && (freeBytes < neededBytes || freeUnits < neededUnits)) {
+      const row = selected.pop()!;
+      const removed = frame(row.chunk);
+      const comma = Number(row.group.length > 1);
+      row.group.splice(row.group.indexOf(row.chunk), 1);
+      row.truncate();
+      freeBytes += Buffer.byteLength(removed) + comma;
+      freeUnits += removed.length + comma;
+    }
+    const capacity = { bytes: freeBytes, tokens: Math.floor(freeUnits / charsPerToken) };
     if (capacity.bytes < 0 || capacity.tokens < 0) {
       // Oversized mandatory fields must not revoke a sibling's success.
       const minimal = compact(occurrence, true);
@@ -215,12 +233,6 @@ export function deliverEvidence<T>(
       payload.queries[occurrence] = minimal;
       return;
     }
-    // Sources can coincide even when a sibling never finishes its crawl.
-    // Keep the 100-token preference for each owner. The first admitted
-    // occurrence owns the surplus. Rank eligible chunks within that grant.
-    const sourceLimit = owner.allowance?.rank
-      ? preference
-      : sourceTokens - preference * (count - 1);
     const portions = allocate(selected, capacity, sourceLimit);
     portions.forEach(({ text, truncated }, i) => {
       if (!truncated) return;

@@ -7,11 +7,14 @@ import * as http from '../../src/core/content/httpContentFetcher';
 import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPersist';
 import { getPageText } from '../../src/core/content/pageTextCache';
 import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
+import { indexGeneration } from '../../src/core/security/policy';
+import { withCall } from '../../src/core/security/budget';
 import { GoogleClient } from '../../src/core/search/googleClient';
 import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
 import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
 import * as store from '../../src/core/vector/store';
 import { promisifyAll } from '../../src/core/vector/store/connection';
+import * as worker from '../../src/core/vector/store/worker/db-client';
 import { closeGlobalPool, getPool } from '../../src/core/vector/store/pool';
 import { handleReadFromPage } from '../../src/handlers/readFromPage';
 import { handleWebSearch } from '../../src/handlers/webSearch';
@@ -90,6 +93,172 @@ async function restart() {
   expect(result.pid).not.toBe(process.pid);
   return result;
 }
+
+test('round 3 B1 discards a full miss superseded during manager close', async () => {
+  await index();
+  const old = indexGeneration(url);
+  jest.mocked(http.fetchUrl).mockResolvedValue(unchanged);
+  jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockResolvedValue([[0, 1]]);
+  const close = SimilaritySearchManager.prototype.close;
+  jest.spyOn(SimilaritySearchManager.prototype, 'close').mockImplementationOnce(async function (
+    this: SimilaritySearchManager
+  ) {
+    await close.call(this);
+    await store.replaceChunksForUrl(url, [{ ...chunk, embedding: null }], {
+      document: { content_hash: old!.identity, etag: 'v1' },
+      embeddingConfig: config,
+    });
+  });
+  const result = await read({ query: 'absent' });
+  expect(indexGeneration(url)).not.toBe(old);
+  expect(await physical('SELECT count(embedding)::INT AS n FROM chunks')).toEqual([{ n: 0 }]);
+  expect(result).toHaveProperty('error');
+  expect(result).not.toHaveProperty('retrieval');
+  expect(result).not.toHaveProperty('queries');
+});
+
+function barrier() {
+  let open!: () => void;
+  const wait = new Promise<void>(resolve => {
+    open = resolve;
+  });
+  return { wait, open };
+}
+
+test('round 3 B1 rejects a replacement visible after ranking before COMMIT acknowledgement', async () => {
+  process.env.CONCURRENCY = '2';
+  clearEnvironmentCache();
+  jest
+    .spyOn(HttpEmbeddingProvider.prototype, 'embed')
+    .mockImplementation(async texts => texts.map(() => [1, 0]));
+  const ranked = barrier();
+  const visible = barrier();
+  const acknowledge = barrier();
+  const search = SimilaritySearchManager.prototype.searchMultiple;
+  let score: number | undefined;
+  jest
+    .spyOn(SimilaritySearchManager.prototype, 'searchMultiple')
+    .mockImplementationOnce(async function (this: SimilaritySearchManager, ...args) {
+      const result = await search.apply(this, args);
+      score = result.attempts[0]?.[0]?.score;
+      ranked.open();
+      await visible.wait;
+      return result;
+    });
+  const reader = read({ query: 'absent' });
+  await Promise.race([ranked.wait, reader]);
+  expect(score).toBe(1);
+  const old = indexGeneration(url)!;
+  const rows = await store.getAllChunksByUrl(url);
+  const run = DuckDBConnection.prototype.run;
+  jest.spyOn(DuckDBConnection.prototype, 'run').mockImplementation(async function (
+    this: DuckDBConnection,
+    sql,
+    ...params
+  ) {
+    const result = await run.call(this, sql, ...params);
+    if (sql === 'COMMIT') {
+      visible.open();
+      await acknowledge.wait;
+    }
+    return result;
+  });
+  const writer = store.replaceChunksForUrl(
+    url,
+    rows.map(({ id, text }) => ({ id, text, tokens: 10, embedding: null })),
+    { document: { content_hash: old.identity, etag: 'v1' }, embeddingConfig: config }
+  );
+  try {
+    await Promise.race([visible.wait, writer]);
+    expect(
+      await physical('SELECT count(*)::INT AS total, count(embedding)::INT AS n FROM chunks')
+    ).toEqual([{ total: rows.length, n: 0 }]);
+    const result = await reader;
+    expect(result).toHaveProperty('error');
+    expect(result).not.toHaveProperty('retrieval');
+    expect(result).not.toHaveProperty('queries');
+  } finally {
+    acknowledge.open();
+    await writer;
+  }
+  expect(indexGeneration(url)).not.toBe(old);
+});
+
+test.each(['inline', 'thread', 'process'])(
+  'round 3 B4 cancelling immediately after %s COMMIT evicts the old index and find title',
+  async mode => {
+    process.env.VECTOR_DB_MODE = mode;
+    process.env.VECTOR_DB_RESTART_ON_CRASH = 'true';
+    process.env.VECTOR_DB_WORKER_PATH = join(
+      process.cwd(),
+      'src/core/vector/store/worker/db-worker.js'
+    );
+    clearEnvironmentCache();
+    const connect = jest.spyOn(worker, 'connectToWorker');
+    const page = (title: string) => ({
+      ...body,
+      bodyText:
+        '<html><head><title>' + title + '</title></head><body>' + body.bodyText + '</body></html>',
+    });
+    jest
+      .mocked(http.fetchUrl)
+      .mockResolvedValueOnce(page('Old title'))
+      .mockResolvedValue(page('New title'));
+    jest
+      .spyOn(HttpEmbeddingProvider.prototype, 'embed')
+      .mockImplementation(async texts => texts.map(() => [1, 0]));
+    await read();
+    const old = indexGeneration(url)!;
+    expect(old.incomplete).toBe(false);
+    expect(getPageText(url)?.metadata.title).toBe('Old title');
+    const controller = new AbortController();
+    if (mode === 'inline') {
+      const run = DuckDBConnection.prototype.run;
+      jest.spyOn(DuckDBConnection.prototype, 'run').mockImplementation(async function (
+        this: DuckDBConnection,
+        sql,
+        ...params
+      ) {
+        const result = await run.call(this, sql, ...params);
+        if (sql === 'COMMIT') controller.abort();
+        return result;
+      });
+    } else {
+      const session = await worker.connectToWorker();
+      connect.mockResolvedValueOnce({
+        ...session,
+        dbRun: async (sql, params) => {
+          await session.dbRun(sql, params);
+          if (sql === 'COMMIT') controller.abort();
+        },
+      });
+    }
+    await expect(
+      withCall(
+        () =>
+          store.replaceChunksForUrl(url, [{ ...chunk, embedding: null }], {
+            document: { content_hash: old.identity, etag: 'v2', title: 'New title' },
+            embeddingConfig: config,
+          }),
+        controller.signal
+      )
+    ).rejects.toThrow();
+    expect(controller.signal.aborted).toBe(true);
+    expect(
+      await physical(
+        'SELECT title, etag, (SELECT count(embedding)::INT FROM chunks) AS n FROM documents'
+      )
+    ).toEqual([{ title: 'New title', etag: 'v2', n: 0 }]);
+    expect(indexGeneration(url)).not.toBe(old);
+    expect(indexGeneration(url)?.incomplete).not.toBe(false);
+    expect(getPageText(url)).toBeUndefined();
+    expect(await read({ find: { pattern: 'marigold' } })).toMatchObject({
+      title: 'New title',
+      totalMatches: 14,
+    });
+    expect(http.fetchUrl).toHaveBeenCalledTimes(2);
+  }
+);
 
 test('round 2 #1 rejects a same-hash replacement during 304 ranking', async () => {
   await index();
@@ -650,6 +819,23 @@ test('6 U8 30 of 186 embedded, lexical hit in chunk 186 on fresh and 304, partia
     method: 'hybrid',
     results: [{ text: expect.stringContaining('saffron'), score: 0.5 }],
   });
+  // Round 3 B2. Framing a larger top-k must leave room for the priority hit.
+  for (const maxResults of [8, 50]) {
+    for (const query of ['SAFFRON', ['ordinary', 'SAFFRON'], ['aaa', 'bbb', 'ccc', 'SAFFRON']]) {
+      const page = await read({ query, maxResults });
+      expect(page.retrieval).toMatchObject({
+        semanticCoverage: 'partial',
+        totalChunks: 186,
+        embeddedChunks: 30,
+      });
+      expect(page.queries.at(-1).results[0]).toMatchObject({
+        text: expect.stringContaining('Row 186 contains the saffron'),
+        score: 0.5,
+      });
+      expect(JSON.stringify(page).length).toBeLessThanOrEqual(8000);
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(24 * 1024);
+    }
+  }
   const miss = await read({ query: 'absent' });
   expect(miss.retrieval.semanticCoverage).toBe('partial');
   expect(miss.note).toContain('semantic_coverage_partial');
