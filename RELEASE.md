@@ -2,6 +2,14 @@
 
 This guide explains how to create releases with automatic version bumping and tagging.
 
+## 🖱️ Release from GitHub
+
+1. Open **Actions → Release → Run workflow** on `master`.
+2. Pick the bump: `patch`, `minor` or `major`.
+3. The workflow bumps `package.json`, commits `chore: bump version to vX.Y.Z` to `master`, pushes tag `vX.Y.Z`, and starts the CI/CD pipeline on that tag, which tests and publishes to npm, Docker Hub and GitHub Releases.
+
+The local flow below still works.
+
 ## 🚀 Quick Release Workflow
 
 ### Patch Release (Bug fixes)
@@ -56,7 +64,7 @@ npm run release:push
 1. **Security Scan**: CodeQL + npm audit
 2. **Multi-Platform Tests**: Node 22.x + 24.x on Ubuntu and macOS
 3. **Docker Build**: Multi-platform container images
-4. **NPM Publish**: Package published to npm registry
+4. **NPM Publish**: Package published to npm registry with trusted publishing/OIDC
 5. **Docker Push**: Images pushed to Docker Hub
 6. **GitHub Release**: Auto-generated with changelog
 
@@ -76,6 +84,21 @@ All releases automatically trigger:
 - ✅ **Security Scanning** (CodeQL + npm audit)
 - ✅ **Multi-Platform** compatibility testing
 - ✅ **Docker Image** security scanning
+
+## 🔐 NPM Trusted Publishing
+
+The `publish-npm` job in `.github/workflows/ci.yml` publishes with npm trusted publishing instead of a long-lived `NPM_TOKEN`. The package's npm settings must point to the GitHub Actions provider with workflow filename `ci.yml` and the `npm publish` action allowed.
+
+Trusted publishing requires a GitHub-hosted runner, `id-token: write` permission on the publish job, npm CLI 11.5.1 or later, and Node.js 22.14.0 or later. The release job uses Node.js 24 and disables package-manager caching for the publish build.
+
+## 🐳 Docker Hub Access Token
+
+The `publish-docker` job logs in to Docker Hub with a personal access token (PAT), never the account password. It needs:
+
+- Repository secret `DOCKERHUB_USERNAME`: the Docker Hub account (`dimitrisk`)
+- Repository secret `DOCKERHUB_TOKEN`: a Docker Hub PAT with **Read & Write** access
+
+Create the PAT in Docker Hub under Account settings → Personal access tokens, and add both as secrets under GitHub → Settings → Secrets and variables → Actions. When the PAT expires, generate a new one and update `DOCKERHUB_TOKEN`; tag pushes fail at the Docker login step until you do.
 
 ## 📦 Release Artifacts
 
