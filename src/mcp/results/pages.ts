@@ -290,6 +290,11 @@ const missReserve =
   cost({ query: '', results: [] }) +
   cost({ semanticCoverage: 'failed', warnings }) -
   cost({ semanticCoverage: 'complete' });
+const hybridCharge =
+  cost({ method: 'hybrid', outcome: 'hybrid_match', results: [] }) - cost({ results: [] });
+const semanticCharge =
+  cost({ method: 'semantic', outcome: 'semantic_match', results: [] }) - cost({ results: [] });
+const minimumScore = bothCopies(',"score":1');
 const omissionCost = bothCopies(',"note":"truncated"');
 
 function rankedPage(
@@ -382,25 +387,35 @@ function rankedPage(
     for (const { i } of ordered) {
       if (funded[i].results.length) payload.queries[i].results = funded[i].results;
     }
-    // Reserve the most expensive pending outcome at the cost of a failed
-    // miss. Only provisional score bytes from the other slots can absorb
-    // that pressure. No unused text grant is transferred between owners.
-    const maxOutcome = Math.max(...pending.map(({ i }) => charges[i]));
-    const replaced =
-      choices.length === pending.length
-        ? Math.max(0, ...choices.filter(({ i }) => charges[i] === maxOutcome).map(c => c.scoreWire))
-        : 0;
-    const margin = choices.reduce((sum, c) => sum + c.scoreWire, 0) - replaced;
+    // Terminal payments and mandatory outcomes define the frame. A
+    // pending semantic lookup can still fail alongside an idle owner.
+    // No score, including one we may restore later, enters this balance.
+    const balance = pool - paidWire;
+    const idle = pending.length - choices.length;
+    const hasSemantic = choices.some(({ i }) => queries[i].method === 'semantic');
+    const slots = hasFunded && hasSemantic && choices.length > 1 ? idle + 1 : 1;
     const ceiling =
-      pending.length > 1
-        ? Math.floor((pool - paidWire - missReserve + margin) / (pending.length - 1))
+      pending.length > slots
+        ? Math.floor((balance - slots * missReserve) / (pending.length - slots))
         : Infinity;
     for (const choice of choices) {
       const { i, scoreWire, chunk } = choice;
       payload.queries[i].results[0] = chunk;
       const grant = share(pool, ordered.length, ranks[i]!);
-      const mandatory = Math.min(grant, ceiling) - scoreWire;
-      choice.canOpen = mandatory - charges[i] >= bare[i];
+      const opening = charges[i] + bare[i];
+      // Compare the same opening across frames, independent of the
+      // actual score widths. Without terminal payments, leave room for
+      // the smallest scored match if this grant supports one.
+      const semanticOpening = bare[i] + semanticCharge;
+      const canScore = !hasFunded && grant >= bare[i] + hybridCharge + minimumScore;
+      const minimum = canScore ? semanticOpening + minimumScore : opening;
+      // If the hypothetical miss would eliminate a funded opening,
+      // price it in the current frame. The actual wire check below
+      // still protects every other opening and required omission note.
+      const cap =
+        ceiling < minimum && balance >= pending.length * semanticOpening ? grant : ceiling;
+      const mandatory = Math.min(grant - scoreWire, cap);
+      choice.canOpen = mandatory >= opening;
       overhead[i] = grant - mandatory + charges[i];
     }
     const prefix = ownerCapacities(common, ranks, overhead);
