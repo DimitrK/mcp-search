@@ -5,7 +5,7 @@ import { flushObservations, recorded } from '../../src/core/security/inbound/cov
 import type { Finding } from '../../src/core/security/inbound/scanner';
 import { createLogger } from '../../src/utils/logger';
 import { Result, type Source } from '../../src/mcp/results/contract';
-import { publish } from '../../src/mcp/results/publish';
+import { publish, type Published } from '../../src/mcp/results/publish';
 import { corpus } from '../fixtures/inbound';
 
 function page(text: string): Plan {
@@ -31,7 +31,7 @@ function detail(
   end: number,
   representation: Finding['representation'] = 'raw',
   modality: 'text' | 'metadata' = 'text'
-) {
+): Finding & { modality: 'text' | 'metadata' } {
   return { code, start, end, representation, modality, unit: 'utf16' as const };
 }
 
@@ -85,7 +85,7 @@ function checkedPublish(
   plan: Plan,
   expected: ExpectedSource[],
   options: { jpeg?: string; prefix?: Plan['payload']; withheld?: number } = {}
-) {
+): { result: Published; observation: NonNullable<ReturnType<typeof recorded>> } {
   const original = structuredClone(plan);
   const lines: string[] = [];
   const log = createLogger({

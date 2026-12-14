@@ -67,6 +67,20 @@ const runs = [
   ['control', cov, 'const jobs:', 'const jobs:'],
   ['retention', cov, 'if (recent.size > 1024)', 'if (false)'],
   ['refresh', cov, 'recent.delete(id);', ''],
+  [
+    'admission-refresh',
+    cov,
+    'recent.delete(id);',
+    'if (original !== admitted && recent.has(id)) return; recent.delete(id);',
+    'same-cap replay refreshes both identities after removing source at index 0',
+  ],
+  [
+    'rejection-ledger',
+    pub,
+    "if (plan.inspection && !matchesInspection(plan)) throw new ControlError('inspection_failed');",
+    "if (plan.inspection && !matchesInspection(plan)) { scope().budget.meter('resultBytes', 1); throw new ControlError('inspection_failed'); }",
+    'rejected inspections preserve the empty and populated publication ledger',
+  ],
   ['auto-flush', cov, 'if (times.length >= 256) flushObservations();', ''],
   ['shutdown', 'src/cli', 'flushObservations();', ''],
   ['timing', cov, 'Math.round((performance.now() - start) * 1000)', '0'],
@@ -283,6 +297,26 @@ const runs = [
     'production watchdog requests exactly 100 ms and interrupts a 165 ms scan',
   ]),
 ];
+// Look only at the error header for timeouts. A matcher diff can contain
+// "timeout" (including the exact VM deadline), and stacks can quote expect().
+function failureKind({ failureMessages, failureDetails }) {
+  const headers = failureMessages.map(message => message.split('\n', 1)[0]);
+  if (
+    headers.some(header =>
+      /Exceeded timeout of \d+ ms|timeout \(timeout: \d+(?:\.\d+)?ms\)|^TimeoutError:|Script execution timed out after/i.test(
+        header
+      )
+    )
+  )
+    return 'timeout';
+  if (
+    failureDetails?.some(detail => detail?.matcherResult) ||
+    headers.some(header => /^(?:Error: )?expect\(/.test(header))
+  )
+    return 'assertion';
+  return 'other';
+}
+
 // One edit per Jest process. Count only failed expectations, never syntax,
 // import or setup errors. The control must be green with all tests present.
 let count;
@@ -318,37 +352,40 @@ for (const [id, path, from, to, target] of runs) {
     { encoding: 'utf8', maxBuffer: 10e6 }
   );
   const result = JSON.parse(p.stdout.trim().split('\n').at(-1));
-  const fails = result.testResults
-    .flatMap(t => t.assertionResults)
-    .filter(a => a.status === 'failed');
-  const assertions = fails.filter(a => a.failureMessages.join('').includes('expect('));
-  if (id === 'control') {
-    if (p.status !== 0) throw Error(p.stderr);
-    count = result.numPassedTests;
-    for (const [, , , , name] of runs) {
-      if (
-        name &&
-        !result.testResults.flatMap(t => t.assertionResults).some(a => a.fullName === name)
-      )
-        throw Error('Missing replacement test: ' + name);
-    }
-  } else if (
-    result.numTotalTests !== count ||
-    !assertions.length ||
-    (target && !assertions.some(a => a.fullName === target))
-  )
-    process.exitCode = 1;
+  const cases = result.testResults.flatMap(t => t.assertionResults);
+  const failures = { assertion: [], timeout: [], other: [] };
+  for (const test of cases) {
+    if (test.status === 'failed') failures[failureKind(test)].push(test.fullName);
+  }
+  const { assertion, timeout, other } = failures;
+  const hit = names => (target ? names.includes(target) : names.length > 0);
+  const kill = hit(assertion) ? 'assertion' : hit(timeout) ? 'timeout' : 'none';
   console.log(
     id,
     JSON.stringify({
       passed: result.numPassedTests,
-      failed: fails.length,
-      assertions: assertions.length,
+      failed: result.numFailedTests,
+      assertions: assertion.length,
+      timeouts: timeout.length,
+      kill: id === 'control' ? undefined : kill,
       target,
-      targetFailed: target && assertions.some(a => a.fullName === target),
-      first: assertions[0]?.fullName,
-      failedCases: assertions.map(a => a.fullName),
-      otherFailures: fails.filter(a => !assertions.includes(a)).map(a => a.fullName),
+      targetFailed: target && hit(assertion),
+      first: assertion[0],
+      failedCases: assertion,
+      timeoutCases: timeout,
+      otherFailures: other,
     })
   );
+  if (id === 'control') {
+    if (p.status !== 0 || !cases.length || cases.some(test => test.status !== 'passed'))
+      throw Error(p.stderr || 'Incomplete mutation control');
+    count = result.numPassedTests;
+    for (const [, , , , name] of runs) {
+      if (name && !cases.some(test => test.fullName === name))
+        throw Error('Missing replacement test: ' + name);
+    }
+  } else if (result.numTotalTests !== count || kill !== 'assertion') {
+    // A timeout is useful diagnostic evidence but never satisfies the gate.
+    process.exitCode = 1;
+  }
 }

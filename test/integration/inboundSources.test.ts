@@ -3,6 +3,7 @@ import { clearEnvironmentCache } from '../../src/config/environment';
 import { handleReadFromPage } from '../../src/handlers/readFromPage';
 import { createLogger } from '../../src/utils/logger';
 import { withCall } from '../../src/core/security/budget';
+import type { Body, FindPayload, ReadPayload } from '../../src/mcp/results/contract';
 import { record } from '../../src/mcp/results/envelope';
 import { publish } from '../../src/mcp/results/publish';
 import { reserveSearch, selectSearch } from '../../src/mcp/results/search';
@@ -35,7 +36,7 @@ afterEach(() => {
   clearEnvironmentCache();
 });
 
-async function read(input: object) {
+async function read(input: object): Promise<Body> {
   const result = await handleReadFromPage(input, log);
   const body = JSON.parse(result.content[0].text);
   expect(body).toEqual(result.structuredContent);
@@ -58,13 +59,13 @@ async function read(input: object) {
 test('literal misses on fresh and retained extractions still report the full text', async () => {
   for (const pattern of ['needle', 'missing']) {
     const body = await read({ url, find: { pattern, contextChars: 0 } });
-    expect(body.payload.totalMatches).toBe(pattern === 'needle' ? 1 : 0);
+    expect((body.payload as FindPayload).totalMatches).toBe(pattern === 'needle' ? 1 : 0);
     expect(JSON.stringify(body.payload)).not.toContain(hidden);
   }
 });
 test('retrieval selection does not restrict inspection to the matching chunk', async () => {
   const body = await read({ url, query: 'needle' });
-  expect(body.payload.queries[0].results).toHaveLength(1);
+  expect((body.payload as ReadPayload).queries[0].results).toHaveLength(1);
   expect(JSON.stringify(body.payload)).not.toContain(hidden);
 });
 test('a continuation shares the original inspection coordinates', async () => {

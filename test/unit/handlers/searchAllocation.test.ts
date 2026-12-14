@@ -1,4 +1,5 @@
 import { test, expect, jest } from '@jest/globals';
+import type { PageState } from '../../../src/core/security/continuations';
 import * as watchdog from '../../../src/core/security/inbound/watchdog';
 import * as inbound from '../../../src/core/security/inbound/coverage';
 import * as detector from '../../../src/core/security/inbound/scanner';
@@ -28,12 +29,12 @@ jest.mock('../../../src/config/environment', () => {
   return { configurationGeneration: () => 0, getEnvironment: () => env };
 });
 
-const MockedCreateSearchProvider = createSearchProviderFromEnvironment as jest.MockedFunction<
+const mockCreateSearchProvider = createSearchProviderFromEnvironment as jest.MockedFunction<
   typeof createSearchProviderFromEnvironment
 >;
 const mockLoadPage = loadPage as jest.MockedFunction<typeof loadPage>;
 
-function page(url: string, query: string, refs: Entry['refs']) {
+function page(url: string, query: string, refs: Entry['refs']): PageState {
   return {
     input: { url, maxResults: 30, forceRefresh: false, includeMetadata: false },
     hash: 'fixture',
@@ -75,6 +76,7 @@ const link = (
   },
 });
 type Entry = ReturnType<typeof link>;
+type Reply = Awaited<ReturnType<typeof handleWebSearch>>;
 type Options = {
   sourceTokens?: number;
   evidenceTokens?: number;
@@ -92,7 +94,7 @@ async function searchFixture(
     provider?: SearchProviderName;
     failures?: Map<string, Error>;
   } = {}
-) {
+): Promise<Reply> {
   const provider = options.provider ?? 'tavily';
   const qs = groups.map((_, i) => (groups.length === 1 ? 'test' : 'q' + (i + 1)));
   const search = jest.fn<SearchProvider['search']>().mockResolvedValue({
@@ -101,7 +103,7 @@ async function searchFixture(
       result: { provider, items: groups[i].map(x => x.raw) },
     })),
   });
-  MockedCreateSearchProvider.mockReturnValue({ name: provider, displayName: provider, search });
+  mockCreateSearchProvider.mockReturnValue({ name: provider, displayName: provider, search });
   const pending = groups.map(group => [...group]);
   mockLoadPage.mockImplementation(async ({ url, query }) => {
     const failure = options.failures?.get(url);
@@ -148,7 +150,15 @@ function stream(seed: number, index: number) {
   return { random, permute };
 }
 
-function generate(seed: number, index: number) {
+type AllocationFixture = {
+  groups: Entry[][];
+  shuffled: Entry[][];
+  queryOrder: number[];
+  limits: Options;
+  enrich: boolean;
+};
+
+function generate(seed: number, index: number): AllocationFixture {
   const { random, permute } = stream(seed, index);
   const pick = <T>(...xs: T[]) => xs[random(xs.length)];
   const limits = {
@@ -251,16 +261,21 @@ async function withInspectionTrace(
   }
 }
 
-async function compareOrders({
-  groups,
-  shuffled,
-  queryOrder,
-  limits,
-  enrich,
-}: ReturnType<typeof generate>): Promise<{ baseline: Reply; actual: Reply }> {
-  const opts = { display: true, enrich };
-  const baseline = await searchFixture(groups, limits, opts);
-  const actual = await searchFixture(shuffled, limits, { ...opts, queryOrder });
+function allocationSearch(
+  { groups, shuffled, queryOrder, limits, enrich }: AllocationFixture,
+  permuted = false
+): Promise<Reply> {
+  const options = { display: true, enrich };
+  return permuted
+    ? searchFixture(shuffled, limits, { ...options, queryOrder })
+    : searchFixture(groups, limits, options);
+}
+
+async function compareOrders(
+  fixture: AllocationFixture
+): Promise<{ baseline: Reply; actual: Reply }> {
+  const baseline = await allocationSearch(fixture);
+  const actual = await allocationSearch(fixture, true);
   return { baseline, actual };
 }
 
@@ -276,12 +291,11 @@ function isIncomplete(scan: inbound.Inspection | undefined): boolean {
 test('seed 5408/23 prices the same incomplete inspection in both provider orders', () =>
   withInspectionTrace(async scans => {
     const fixture = generate(5408, 23);
-    const { groups, limits, enrich } = fixture;
-    const clean = await searchFixture(groups, limits, { display: true, enrich });
+    const clean = await allocationSearch(fixture);
     const scan = detector.scan;
     // Fail one field by value so the same source is affected in either order.
     const spy = jest.spyOn(detector, 'scan').mockImplementation(text => {
-      if (text === groups[0][0].raw.link) throw Error('interrupted');
+      if (text === fixture.groups[0][0].raw.link) throw Error('interrupted');
       return scan(text);
     });
     try {
@@ -640,11 +654,10 @@ test('#24 a provider tie pays for the other query’s preference even at a lower
   expect([tight.ids, loose.ids]).toEqual(['a', '0b']);
 });
 
-type Reply = Awaited<ReturnType<typeof searchFixture>>;
-function items(reply: Reply, query = 0) {
+function items(reply: Reply, query = 0): Item[] {
   return (reply.structuredContent.payload as SearchPayload).queries[query].result!.items;
 }
-function winners(reply: Reply) {
+function winners(reply: Reply): string {
   return (reply.structuredContent.payload as SearchPayload).queries
     .map(q =>
       q
@@ -659,7 +672,7 @@ async function orders(
   groups: Entry[][],
   limits: Options,
   options: Parameters<typeof searchFixture>[2] = {}
-) {
+): Promise<[Reply, Reply]> {
   const forward = await searchFixture(groups, limits, options);
   const backward = await searchFixture(
     groups.map(g => [...g].reverse()),
