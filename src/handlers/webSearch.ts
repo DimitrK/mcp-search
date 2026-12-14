@@ -27,7 +27,7 @@ import {
   eligible,
   type Plan,
 } from '../mcp/results/envelope';
-import { selectSearch, type SearchLink } from '../mcp/results/search';
+import { reserveSearch, selectSearch, type SearchLink } from '../mcp/results/search';
 import type { Item, SearchPayload, Condition } from '../mcp/results/contract';
 
 function safeError(error: ToolError, minimal?: boolean) {
@@ -59,6 +59,17 @@ export async function handleWebSearch(
 
     const confidential = classification() === 'confidential';
     const enrich = input.enableSimilaritySearch !== false;
+    const pricing =
+      enrich && !confidential && queries.length > 1
+        ? reserveSearch({
+            queries,
+            provider: provider.name,
+            resultsPerQuery: input.resultsPerQuery,
+            count: Math.min(queries.length, budget.remaining('queries')),
+            unfunded: safeError(toToolError(null, { code: 'limit_exceeded' }), input.minimal),
+          })
+        : undefined;
+    const conditionsByQuery = queries.map(() => [] as Condition[]);
     const serial = flows().retain && enrich;
     const atStart = serial && queries.length > 1 ? snapshotAdmissions() : undefined;
     const accepted = new Map<
@@ -95,6 +106,7 @@ export async function handleWebSearch(
           typeof raw.snippet !== 'string'
         ) {
           omitted = true;
+          conditionsByQuery[position].push('source_unavailable');
           continue;
         }
         items.push({ raw, url: normalizeUrl(raw.link) });
@@ -160,14 +172,8 @@ export async function handleWebSearch(
     );
     checkDeadline();
     const warnings = new Set<WarningCode>();
-    const conditions: Condition[] = [];
-    const reportFailure = (error: Pick<ToolError, 'code'>) => {
-      if (denied(error.code)) conditions.push('withheld');
-      else if (sourceUnavailable(error.code)) conditions.push('source_unavailable');
-    };
     const payload: SearchPayload = { queries: [] };
 
-    if (omitted) conditions.push('source_unavailable');
     const makeRecord = confidential || !enrich ? providerRecord : record;
     const urls = [
       ...new Set([...accepted.values()].flatMap(state => state.items.map(c => c.url))),
@@ -175,6 +181,11 @@ export async function handleWebSearch(
     const records = new Map(urls.map((url, i) => [url, makeRecord('s' + (i + 1))]));
     const projected: SearchLink[] = [];
     for (const [group, attempt] of settled.entries()) {
+      const conditions = conditionsByQuery[group];
+      const reportFailure = (error: Pick<ToolError, 'code'>) => {
+        if (denied(error.code)) conditions.push('withheld');
+        else if (sourceUnavailable(error.code)) conditions.push('source_unavailable');
+      };
       const query = queries[group];
       const state = accepted.get(group);
       const cause = attempt.status === 'rejected' ? toToolError(attempt.reason) : attempt.value;
@@ -337,7 +348,7 @@ export async function handleWebSearch(
     const plan: Plan & { payload: SearchPayload } = {
       payload,
       sources: [],
-      conditions,
+      conditions: conditionsByQuery.flat(),
       partial: payload.queries.some(q => q.error),
       ...(allFailed && { error: toToolError(null, { code: 'all_queries_failed' }) }),
     };
@@ -347,7 +358,19 @@ export async function handleWebSearch(
       omitted,
       minimal: input.minimal,
       withheld,
-      ownerRanks: budgets.map(owner => owner?.allowance?.rank),
+      owners:
+        pricing &&
+        queries.map((_, i) => {
+          const rank = budgets[i]?.allowance?.rank;
+          if (rank === undefined) return;
+          const state = accepted.get(i);
+          return {
+            ...pricing[rank],
+            conditions: conditionsByQuery[i],
+            warnings: [...(state?.warnings ?? [])],
+            destinations: state?.items.length ?? 0,
+          };
+        }),
     });
     return publish(selected);
   });

@@ -222,7 +222,7 @@ export function capacity(plan: Plan, reservedWire = 0) {
   return allowance(
     Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - textBytes - reservedWire,
     limits.evidenceTokens - cost.tokens,
-    () => limits.sourceTokens,
+    limits.sourceTokens,
     bySource
   );
 }
@@ -232,20 +232,14 @@ export function capacity(plan: Plan, reservedWire = 0) {
 export function ownerCapacities(
   frame: Plan,
   ranks: (number | undefined)[],
-  overhead: number[],
-  sources: Set<string>[]
-) {
+  overhead: number[] = []
+): ReturnType<typeof capacity>[] {
   const limits = effectiveLimits();
   const count = ranks.filter(rank => rank !== undefined).length;
   const wire =
     Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - assemble(frame, false).textBytes;
-  const shared = new Set<string>();
-  const seen = new Set<string>();
-  for (const group of sources)
-    for (const id of group) {
-      if (seen.has(id)) shared.add(id);
-      seen.add(id);
-    }
+  // Every admitted owner could return the same URL. Reserve its share even
+  // if it later produces no links, or its only link is withheld.
   return ranks.map((rank, i) => {
     if (rank === undefined) return () => false;
     const share = (total: number) => Math.floor(total / count) + Number(rank < total % count);
@@ -254,9 +248,9 @@ export function ownerCapacities(
     const preference = Math.min(100, Math.floor(limits.sourceTokens / count));
     const grant = rank ? preference : limits.sourceTokens - preference * (count - 1);
     return allowance(
-      share(wire) - overhead[i],
+      share(wire) - (overhead[i] ?? 0),
       share(limits.evidenceTokens),
-      id => (shared.has(id) ? grant : limits.sourceTokens),
+      grant,
       new Map()
     );
   });
@@ -265,7 +259,7 @@ export function ownerCapacities(
 function allowance(
   wire: number,
   pool: number,
-  sourceTokens: (id: string) => number,
+  sourceTokens: number,
   bySource: Map<string, number>
 ) {
   return (id: string, bytes: number, encoded: number, equivalent = id) => {
@@ -273,7 +267,7 @@ function allowance(
     const previous = bySource.get(equivalent) ?? 0;
     const total = previous + bytes;
     const charge = tokens(total) - tokens(previous);
-    if (total > sourceTokens(id) * 4 || charge > pool || encoded > wire) return false;
+    if (total > sourceTokens * 4 || charge > pool || encoded > wire) return false;
     wire -= encoded;
     pool -= charge;
     if (equivalent !== id) bySource.delete(equivalent);

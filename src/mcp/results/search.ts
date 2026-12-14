@@ -2,8 +2,10 @@ import { rankSearch, compare, type SearchKey } from './searchOrder';
 import { effectiveLimits } from '../../core/security/budget';
 import { boundedText, boundedPath } from './fields';
 import { partition, type Field as Evidence } from './allocation';
-import type { Item, SearchPayload, Source } from './contract';
-import { eligible, envelope, type Plan } from './envelope';
+import type { WarningCode } from '../../core/errors';
+import type { SearchProviderName } from '../../core/search/searchProvider';
+import type { Condition, Item, SearchPayload, Source } from './contract';
+import { eligible, envelope, record, type Plan } from './envelope';
 import { bothCopies, capacity, fits, ownerCapacities } from './publish';
 
 export interface SearchLink {
@@ -208,20 +210,24 @@ function itemCost({ item }: SearchLink) {
   return { wire, bytes, key };
 }
 
-function admit(base: SearchPlan, ranked: Candidate[], owner?: ReturnType<typeof capacity>) {
+interface OwnerBudget {
+  take: ReturnType<typeof capacity>;
+  current: ReturnType<typeof frame>;
+  width: number;
+  envelopeBytes: number;
+}
+
+function admit(base: SearchPlan, ranked: Candidate[], owner?: OwnerBudget) {
   const groups = base.payload.queries.map(() => [] as Candidate[]);
   for (const candidate of ranked) if (candidate.text) groups[candidate.link.group].push(candidate);
   const slots: { link: SearchLink; fields: Map<Field, string> }[] = [];
   const selected = (link: SearchLink) => slots.find(slot => slot.link === link)?.fields;
   const limits = effectiveLimits();
-  let current = frame(base);
+  let current = owner?.current ?? frame(base);
   const counts = groups.map(() => 0);
   const opened = new Set<SearchLink>();
   const costs = new Map<SearchLink, ReturnType<typeof itemCost>>();
-  for (const group of groups)
-    for (const { link } of group) {
-      if (!costs.has(link)) costs.set(link, itemCost(link));
-    }
+  for (const { link } of ranked) if (!costs.has(link)) costs.set(link, itemCost(link));
 
   // Protect the minimum wire frame of each successful query when its
   // destination is fixed. Each must be able to open real provider text,
@@ -256,7 +262,7 @@ function admit(base: SearchPlan, ranked: Candidate[], owner?: ReturnType<typeof 
       }
     }
   }
-  const take = owner ?? capacity(base, reservedWire);
+  const take = owner?.take ?? capacity(base, reservedWire);
 
   function open(link: SearchLink, bytes: number, wire: number) {
     const { item, group } = link;
@@ -267,11 +273,20 @@ function admit(base: SearchPlan, ranked: Candidate[], owner?: ReturnType<typeof 
     const sources = [...new Set([...base.sources, link.source])];
     const partial = base.partial || !!item.error;
     const next = frame({ ...base, sources, conditions, partial });
+    if (owner) {
+      const extra = sources.reduce((n, source) => n + owner.width - source.sourceId.length, 0);
+      next.bytes += extra;
+      next.wire += 2 * extra;
+    }
     const cost = costs.get(link)!;
     const price = reserve.has(link)
       ? cost.wire - reserve.get(link)!
       : cost.wire + (counts[group] ? 2 : 0) + next.wire - current.wire;
-    if (next.bytes > limits.envelopeBytes || !take(item.sourceId, bytes + cost.bytes, wire + price))
+    if (owner) wire += 2 * (owner.width - item.sourceId.length);
+    if (
+      next.bytes > (owner?.envelopeBytes ?? limits.envelopeBytes) ||
+      !take(item.sourceId, bytes + cost.bytes, wire + price)
+    )
       return false;
     current = next;
     counts[group]++;
@@ -333,6 +348,7 @@ function admit(base: SearchPlan, ranked: Candidate[], owner?: ReturnType<typeof 
         return false;
       if (typeof field !== 'string') {
         wire += referenceCost(link, field, opened.has(link));
+        if (owner) wire += (opened.has(link) ? 2 : 4) * (owner.width - sourceId.length);
       }
       if (!open(link, bytes, wire) && (typeof field === 'string' || !useCopy(link, bytes, wire)))
         return false;
@@ -341,43 +357,93 @@ function admit(base: SearchPlan, ranked: Candidate[], owner?: ReturnType<typeof 
     },
     ({ link, field }, value) => selected(link)!.set(field, value)
   );
+  // Even an empty provider fallback must pay its URL and source locally.
+  if (owner)
+    for (const { link, field } of ranked)
+      if (field === 'title' && !selected(link)) open(link, 0, 0);
   return new Map(slots.map(({ link, fields }) => [link, fields]));
 }
 
-// Reserve the source records from the provider destinations, independent
-// of which lookups returned references. Only the owner that needs a warning
-// pays for it. Aliases within that owner still share the same source debit.
-function admitSettled(base: SearchPlan, ranked: Candidate[], ranks: (number | undefined)[]) {
-  const groups = base.payload.queries.map(() => [] as Candidate[]);
-  const links: Selection = new Map();
-  for (const candidate of ranked) {
-    groups[candidate.link.group].push(candidate);
-    links.set(candidate.link, new Map());
-  }
-  const queries = base.payload.queries.map(q =>
-    q.result?.truncated ? { ...q, result: { ...q.result, truncated: undefined } } : q
-  );
-  const frame = {
-    ...project(base, links).plan,
-    payload: { queries },
+// The first compact source and the truncation notice are common to any
+// constrained delivery of evidence. Fund the remaining source records locally.
+// Unfunded positions always carry the same limit error, independent of order.
+export function reserveSearch({
+  queries,
+  provider,
+  count,
+  resultsPerQuery,
+  unfunded,
+}: {
+  queries: string[];
+  provider: SearchProviderName;
+  count: number;
+  resultsPerQuery: number;
+  unfunded: SearchPayload['queries'][number]['error'];
+}) {
+  const result = { provider, items: [] };
+  const common: SearchPlan = {
+    sources: [record('s1')],
+    truncated: true,
+    partial: count < queries.length,
+    payload: {
+      queries: queries.map((query, i) =>
+        i < count ? { query, result } : { query, error: unfunded }
+      ),
+    },
   };
-  const costs = groups.map((group, i) => {
-    const warnings = new Set(group.flatMap(({ link }) => link.item.warnings ?? []));
-    const marker = base.payload.queries[i].result?.truncated ? bothCopies(',"truncated":true') : 0;
-    return (
-      marker + (warnings.size ? bothCopies(',"warnings":' + JSON.stringify([...warnings])) : 0)
-    );
-  });
-  const owners = ownerCapacities(
-    frame,
-    ranks,
-    costs,
-    groups.map(group => new Set(group.map(c => c.sourceId)))
-  );
+  const initial = frame(common);
+  const ranks = Array.from({ length: count }, (_, rank) => rank);
+  const grants = ownerCapacities(common, ranks);
+  return grants.map((take, rank) => ({
+    take,
+    rank,
+    common,
+    initial,
+    otherDestinations: (count - 1) * resultsPerQuery,
+    maxSources: count * resultsPerQuery,
+    envelopeBytes:
+      initial.bytes + Math.floor((effectiveLimits().envelopeBytes - initial.bytes) / count),
+  }));
+}
+
+type Owner = ReturnType<typeof reserveSearch>[number] & {
+  conditions: Condition[];
+  warnings: WarningCode[];
+  destinations: number;
+};
+
+function admitSettled(base: SearchPlan, ranked: Candidate[], owners: (Owner | undefined)[]) {
+  const groups = base.payload.queries.map(() => [] as Candidate[]);
+  for (const candidate of ranked) groups[candidate.link.group].push(candidate);
   const selected: Selection = new Map();
   for (const [i, group] of groups.entries()) {
-    if (!group.length) continue;
-    for (const [link, fields] of admit({ ...frame }, group, owners[i])) selected.set(link, fields);
+    const owner = owners[i];
+    if (!owner) continue;
+    const { take, common, initial, warnings, conditions, maxSources } = owner;
+    // Charge each occurrence as though it alone introduced its notices.
+    // The aggregate may deduplicate them, but that saving is never reissued.
+    const entry = base.payload.queries[i];
+    const withheld = conditions.includes('withheld');
+    const local = {
+      ...common,
+      partial: common.partial || !!entry.error,
+      conditions,
+      withheldSources: withheld ? maxSources : 0,
+    };
+    const baseline = { query: entry.query, result: common.payload.queries[0].result };
+    const entryCost = bothCopies(JSON.stringify(entry)) - bothCopies(JSON.stringify(baseline));
+    const warning = warnings.length ? bothCopies(',"warnings":' + JSON.stringify(warnings)) : 0;
+    const digits = withheld ? String(maxSources).length - 1 : 0;
+    const current = frame(local);
+    const overhead = current.wire - initial.wire + entryCost + warning + 2 * digits;
+    if (!take('', 0, overhead) || !group.length) continue;
+
+    // Rank zero owns the source slot in the common frame. Price every ID
+    // at its possible width even if another provider returned fewer URLs.
+    const width = ('s' + (owner.otherDestinations + owner.destinations)).length;
+    if (!owner.rank) local.sources = [];
+    const budget = { take, current, width, envelopeBytes: owner.envelopeBytes - digits };
+    for (const [link, fields] of admit(local, group, budget)) selected.set(link, fields);
   }
   return selected;
 }
@@ -389,12 +455,12 @@ export function selectSearch(
     omitted,
     minimal,
     withheld = [],
-    ownerRanks,
+    owners,
   }: {
     omitted: boolean;
     minimal?: boolean;
     withheld?: Source[];
-    ownerRanks?: (number | undefined)[];
+    owners?: (Owner | undefined)[];
   }
 ) {
   const links = candidates.filter(l => {
@@ -410,48 +476,62 @@ export function selectSearch(
     if (text) full.get(link)!.set(field, text);
   }
   const truncated = { ...base, truncated: true, withheldSources: withheld.length };
-  const settled =
-    ownerRanks &&
-    queries.length > 1 &&
-    links.some(({ item }) => item.retrieval && 'outcome' in item.retrieval)
-      ? admitSettled(truncated, ranked, ownerRanks)
-      : undefined;
-  if (
-    !omitted &&
-    (!settled ||
-      ranked.every(({ link, field, text }) => !text || settled.get(link)?.get(field) === text))
-  ) {
+  if (owners && links.some(({ item }) => item.retrieval && 'outcome' in item.retrieval)) {
+    const selected = admitSettled(truncated, ranked, owners);
+    const complete =
+      !omitted &&
+      selected.size === full.size &&
+      ranked.every(({ link, field, text }) => !text || selected.get(link)?.get(field) === text);
+    const result = project(complete ? base : truncated, selected);
+    const plan = display(result, selected, links, minimal, owners);
+    // Expanding compact source records to report a denial is optional. It
+    // must not compete with any owner's evidence or display allowance.
+    if (withheld.length) {
+      const all = { ...plan, sources: [...withheld, ...plan.sources] };
+      if (fits(all)) return all;
+      plan.truncated = true;
+      plan.withheldSources = withheld.length;
+      appendWithheld(plan, withheld);
+    }
+    return plan;
+  }
+  if (!omitted) {
     const result = project({ ...base, sources: [...base.sources, ...withheld] }, full);
     if (fits(result.plan)) return display(result, full, links, minimal);
   }
 
   // With truncation now mandatory, pay for every successful source before
   // adding any denied records. The withheld condition survives omissions.
-  const selected = settled ?? admit({ ...truncated }, ranked);
+  const selected = admit({ ...truncated }, ranked);
   for (const { link, field } of ranked) {
     if (field !== 'title' || selected.has(link)) continue;
     selected.set(link, new Map());
     if (!fits(project(truncated, selected).plan)) selected.delete(link);
   }
   const result = project(truncated, selected);
-  for (const source of withheld) {
-    result.plan.sources.push(source);
-    if (!fits(result.plan)) result.plan.sources.pop();
-  }
+  appendWithheld(result.plan, withheld);
   return display(result, selected, links, minimal);
+}
+
+function appendWithheld(plan: Plan, withheld: Source[]) {
+  for (const source of withheld) {
+    plan.sources.push(source);
+    if (!fits(plan)) plan.sources.pop();
+  }
 }
 
 function display(
   { plan, items, headings }: ReturnType<typeof project>,
   selected: Selection,
   links: SearchLink[],
-  minimal?: boolean
+  minimal?: boolean,
+  pricing?: (Owner | undefined)[]
 ) {
   const query = (link: SearchLink) => plan.payload.queries[link.group].query;
   // Match offers to delivered references, including equal hits on copies
   // with crossed titles. An offer alone owns neither a path nor a label.
   const identity = (link: SearchLink, c: Reference) =>
-    JSON.stringify([query(link), link.item.link, c.id, c.text, c.score]);
+    JSON.stringify([pricing ? link.group : query(link), link.item.link, c.id, c.text, c.score]);
   const paths = new Map<string, Omit<Heading, 'chunk'>[]>();
   for (const link of links)
     for (const c of link.item.inPageMatchingReferences?.relevantChunks ?? []) {
@@ -470,6 +550,8 @@ function display(
   // Price the entire display unit in both representations before committing
   // its owner. Further headings of the same copy share the paid label.
   function attach(item: Item, owner: SearchLink, chunk?: Reference, path?: string[]) {
+    const grant = pricing?.[owner.group];
+    const before = grant ? bothCopies(JSON.stringify(item)) : 0;
     let clipped = false;
     if (chunk && path) {
       chunk.sectionPath = boundedPath(path);
@@ -484,7 +566,14 @@ function display(
         if (item[k] !== value) clipped = true;
       }
     }
-    if (fits(clipped ? { ...plan, truncated: true } : plan)) {
+    const fitsDisplay = () => {
+      if (!grant) return fits(clipped ? { ...plan, truncated: true } : plan);
+      const fields = [...(chunk?.sectionPath ?? [])];
+      if (label) fields.push(item.displayLink ?? '', item.formattedUrl ?? '');
+      const bytes = fields.reduce((sum, text) => sum + Buffer.byteLength(text), 0);
+      return grant.take(item.sourceId, bytes, bothCopies(JSON.stringify(item)) - before);
+    };
+    if (fitsDisplay()) {
       if (clipped) plan.truncated = true;
       return true;
     }

@@ -4,6 +4,7 @@ import * as selection from '../../src/mcp/results/search';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { clearEnvironmentCache } from '../../src/config/environment';
+import { ControlError, HttpStatusError } from '../../src/core/errors';
 import { BatchedSearchProvider } from '../../src/core/search/searchProvider';
 import { createSearchProviderFromEnvironment } from '../../src/core/search/searchProviderFactory';
 import {
@@ -739,6 +740,89 @@ test.each(['needle', 'sibling'])(
   }
 );
 
+describe.each([pair, [...pair].reverse()])('C1 public pricing, %s then %s', (first, second) => {
+  const order = [first, second];
+  test.each([
+    { mode: 'zero', target: 'needle', resultTokens: 2000 },
+    { mode: 'error', target: 'needle', resultTokens: 2000 },
+    { mode: 'dimension', target: 'needle', resultTokens: 2000 },
+    { mode: 'zero', target: 'sibling', resultTokens: 2000 },
+    { mode: '503', target: 'needle', resultTokens: 2000 },
+    { mode: '503', target: 'needle', resultTokens: 768 },
+    { mode: 'timeout', target: 'needle', resultTokens: 2000 },
+    { mode: 'withheld', target: 'needle', resultTokens: 2000 },
+  ])('$target keeps its bytes after $mode at $resultTokens', async ({ mode, target, resultTokens }) => {
+    const isEmbedding = ['zero', 'error', 'dimension'].includes(mode);
+    const isDistinct = mode === 'withheld' || (isEmbedding && target === 'needle');
+    const text = isEmbedding || resultTokens === 768
+      ? 'needle sibling '.repeat(resultTokens === 768 ? 300 : 400)
+      : '"'.repeat(6000);
+    const select = jest.spyOn(selection, 'selectSearch');
+    const row = async ({ isDegraded }: { isDegraded: boolean }) => {
+      class Provider extends FixtureProvider {
+        protected async searchSingle(q: string) {
+          const entry = await super.searchSingle(q);
+          if (q !== target) {
+            if (isDegraded && mode === '503') throw new HttpStatusError(503);
+            if (isDegraded && mode === 'timeout') await wait(5000);
+            if (isDistinct) entry.result.items[0].link = url + '/other';
+            if (isEmbedding) entry.result.items[0].snippet = 's'.repeat(3480);
+          }
+          return entry;
+        }
+      }
+      jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new Provider([url]));
+      jest.mocked(fetchUrl).mockImplementation(async link => {
+        if (isDegraded && mode === 'withheld' && link.endsWith('/other'))
+          throw new ControlError('inspection_failed');
+        return { statusCode: 200, bodyText: text };
+      });
+      const affected = order.find(q => q !== target)!;
+      embeddings(q => {
+        if (isDegraded && q === affected) {
+          if (mode === 'zero') return [0, 0];
+          if (mode === 'error') throw new Error('embedding unavailable');
+          if (mode === 'dimension') return [1, 0, 0];
+        }
+        return [1, 0];
+      });
+      select.mockClear();
+      const run = await timed(() =>
+        withCall(
+          async () => ({ reply: await handleWebSearch({ query: order }, log) }),
+          undefined,
+          { resultTokens, callMs: 3000, concurrency: 1 }
+        )
+      );
+      jest.useRealTimers();
+      const reply = (run as { reply: Awaited<ReturnType<typeof handleWebSearch>> }).reply;
+      const body = JSON.parse(reply.content[0].text);
+      expect(body).toEqual(reply.structuredContent);
+      expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(4 * resultTokens);
+      const entries = body.payload.queries;
+      const other = entries[order.indexOf(affected)];
+      if (isDegraded && isEmbedding) expect(body.payload.warnings).toContain('embedding_unavailable');
+      if (isDegraded && mode === '503') expect(other.error.code).toBe('http_error');
+      if (isDegraded && mode === 'timeout') expect(other.error.code).toBe('timeout');
+      if (isDegraded && mode === 'withheld') {
+        expect(body.delivery.conditions).toContain('withheld');
+        expect(other.result.items).toHaveLength(0);
+      }
+      const index = order.indexOf(target);
+      const settled = select.mock.calls[0][1].find(c => c.group === index)!.item
+        .inPageMatchingReferences!.relevantChunks[0].text;
+      const delivered = entries[index].result.items[0]?.inPageMatchingReferences?.relevantChunks[0]?.text ?? '';
+      return { settled, bytes: Buffer.from(delivered, 'utf8') };
+    };
+    const control = await row({ isDegraded: false });
+    const degraded = await row({ isDegraded: true });
+    expect(control.bytes.length).toBeGreaterThan(0);
+    expect(degraded.settled).toBe(control.settled);
+    expect(degraded.bytes.length).toBe(control.bytes.length);
+    expect(degraded.bytes.equals(control.bytes)).toBe(true);
+  });
+});
+
 describe.each(['read', 'search', 'minimal'])('published %s evidence', mode => {
   test.each([
     { lexical: false, resultTokens: 2000 },
@@ -1354,4 +1438,115 @@ test('§9 short evidence is never padded and escaped text fits remaining capacit
   ];
   const output = await withCall(async () => settleEvidence(rows, { bytes: 8, tokens: 2000 }));
   expect(output.map(row => row.text)).toEqual(['π', '"""']);
+});
+
+describe.each(pair)('enriched search when %s fails', failed => {
+  const target = pair.find(q => q !== failed)!;
+  test.each([
+    { mode: '503' },
+    { mode: '503', resultTokens: 768 },
+    { mode: '503', manyUrls: true },
+    { mode: 'provider deadline' },
+    { mode: 'crawl deadline', distinct: true },
+    { mode: 'withheld', distinct: true },
+    { mode: 'empty' },
+    { mode: 'zero', embedding: true },
+    { mode: 'zero', embedding: true, distinct: true },
+    { mode: 'dimension', embedding: true, distinct: true },
+    { mode: 'exception', embedding: true, distinct: true },
+  ])('publishes identical evidence for %j in either order', async scenario => {
+    const { mode, resultTokens = 2000, distinct, embedding, manyUrls } = scenario;
+    const text =
+      resultTokens === 768
+        ? 'needle sibling '.repeat(300)
+        : embedding
+          ? 'needle sibling '.repeat(400)
+          : '"'.repeat(6000);
+
+    async function published(order: string[], degraded: boolean) {
+      class Provider extends FixtureProvider {
+        protected async searchSingle(q: string) {
+          const entry = await super.searchSingle(q);
+          if (q !== failed) return entry;
+          if (degraded && mode === '503') throw new HttpStatusError(503);
+          if (degraded && mode === 'provider deadline') await wait(5000);
+          if (manyUrls) {
+            // The healthy provider moves the survivor's ID from s1 to s10.
+            entry.result.items = Array.from({ length: 9 }, (_, i) => ({
+              ...entry.result.items[0],
+              link: 'https://a.example.org/' + i,
+            }));
+          }
+          if (distinct) entry.result.items[0].link += '/other';
+          if (embedding) entry.result.items[0].snippet = 's'.repeat(3480);
+          if (degraded && mode === 'empty') entry.result.items = [];
+          return entry;
+        }
+      }
+      jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new Provider([url]));
+      jest.mocked(fetchUrl).mockImplementation(async link => {
+        if (degraded && link.endsWith('/other')) {
+          if (mode === 'crawl deadline') await wait(5000);
+          if (mode === 'withheld') throw new ControlError('inspection_failed');
+        }
+        return { statusCode: 200, bodyText: text };
+      });
+      embeddings(q => {
+        if (degraded && q === failed) {
+          if (mode === 'zero') return [0, 0];
+          if (mode === 'dimension') return [1, 0, 0];
+          if (mode === 'exception') throw new Error('embedding unavailable');
+        }
+        return [1, 0];
+      });
+      const run = await timed(() =>
+        withCall(
+          () => handleWebSearch({ query: order, resultsPerQuery: manyUrls ? 10 : 5 }, log),
+          undefined,
+          { resultTokens, callMs: 3000, concurrency: 1 }
+        )
+      );
+      jest.useRealTimers();
+      if (!('content' in run)) throw new Error(run.error);
+      const { returnedAt: _time, ...reply } = run;
+      expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(4 * resultTokens);
+      const body = JSON.parse(reply.content[0].text);
+      expect(body).toEqual(reply.structuredContent);
+      const other = body.payload.queries[order.indexOf(failed)];
+      if (degraded) {
+        if (mode === '503') expect(other.error.code).toBe('http_error');
+        if (mode === 'provider deadline') expect(other.error.code).toBe('timeout');
+        if (mode === 'crawl deadline') expect(other.result.items[0].error.code).toBe('timeout');
+        if (mode === 'empty') expect(other.outcome).toBe('no_relevant_content');
+        if (mode === 'withheld') {
+          expect(body.delivery.conditions).toContain('withheld');
+          expect(other.result.items).toHaveLength(0);
+        }
+        if (embedding) expect(body.payload.warnings).toContain('embedding_unavailable');
+      }
+      const item = body.payload.queries[order.indexOf(target)].result.items[0];
+      const chunks = item?.inPageMatchingReferences?.relevantChunks ?? [];
+      const bytes: Buffer[] = chunks.map((chunk: { text: string }) =>
+        Buffer.from(chunk.text, 'utf8')
+      );
+      const { title, snippet, displayLink, formattedUrl } = item;
+      return { bytes, title, snippet, displayLink, formattedUrl };
+    }
+
+    const samples = [];
+    for (const order of [pair, [...pair].reverse()]) {
+      const healthy = await published(order, false);
+      const degraded = await published(order, true);
+      samples.push({ healthy, degraded });
+    }
+    for (const { healthy, degraded } of samples) {
+      expect(healthy).toEqual(samples[0].healthy);
+      expect(healthy.bytes[0]?.length).toBeGreaterThan(0);
+      if (resultTokens === 768 && target === 'needle') {
+        expect(healthy.bytes[0]).toHaveLength(46);
+        expect(degraded.bytes[0]).toHaveLength(46);
+      }
+      expect(degraded).toEqual(healthy);
+    }
+  });
 });

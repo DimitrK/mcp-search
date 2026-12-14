@@ -146,12 +146,7 @@ function readCapacities(plan: ReadPlan, ranks: (number | undefined)[]) {
     (q, i) =>
       cost(q) - cost(queries[i]) + (q.warnings?.includes('embedding_unavailable') ? warningCost : 0)
   );
-  return ownerCapacities(
-    frame,
-    ranks,
-    charges,
-    queries.map(() => new Set([payload.sourceId]))
-  );
+  return ownerCapacities(frame, ranks, charges);
 }
 
 function priceRead(plan: ReadPlan, ranks: (number | undefined)[], groups: Offer[][]) {
