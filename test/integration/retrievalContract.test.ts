@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { setTimeout as wait } from 'node:timers/promises';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -83,7 +84,7 @@ async function fixture(
   jest
     .spyOn(addresses, 'assertPublicHttpUrl')
     .mockImplementation(value => (new URL(value).origin === page ? value : validate(value)));
-  const replies = new Map<string, Reply[]>();
+  const replies = new Map<string, (Reply | (() => Promise<Reply>))[]>();
   const endpoint = await listen(async (req, res) => {
     if (req.method === 'POST' && req.url === '/search') {
       searches.push(req.url);
@@ -97,7 +98,12 @@ async function fixture(
     for await (const chunk of req) body += chunk;
     const input: string[] = JSON.parse(body).input;
     posts.push(...input);
-    const vectors = input.map(text => replies.get(text)?.shift() ?? vector);
+    const vectors = await Promise.all(
+      input.map(text => {
+        const reply = replies.get(text)?.shift() ?? vector;
+        return typeof reply === 'function' ? reply() : reply;
+      })
+    );
     if (vectors.includes('stall')) return res.writeHead(200).write('[');
     const failure = vectors.find(v => typeof v === 'number');
     if (typeof failure === 'number') return res.writeHead(failure).end('{}');
@@ -256,6 +262,109 @@ describe('document batch recovery', () => {
       error: { code: 'embedding_unavailable' },
     });
     expect(JSON.stringify(body)).not.toContain('semantic_coverage_partial');
+  });
+
+  test.each(['fresh', 'transient'] as const)(
+    '%s finishes the selected rows before dividing the last input',
+    async route => {
+      const { rows, replies, posts, read } = await article(3, 1, route);
+      replies.set(rows[1], [async () => wait(2200, [0, 1, 0])]);
+      replies.set(rows[2], [[1, 0, 0]]);
+      const body = await withCall(() => read('cobalt'), undefined, {
+        pageMs: 4000,
+        embeddingInputs: 4,
+      });
+      expect(posts).toEqual([...rows, 'cobalt']);
+      expect(body.payload.queries[0].results).toMatchObject([{ text: rows[2], score: 1 }]);
+    }
+  );
+
+  test('a late final write precedes both rankings and each runs once', async () => {
+    const { rows, replies, read } = await article(3, 2);
+    replies.set(rows[2], [async () => wait(2200, [1, 0, 0])]);
+    const pool = await getPool();
+    const transaction = jest.spyOn(pool, 'runInTransaction');
+    const body = await withCall(() => read('cobalt'), undefined, { pageMs: 4000 });
+    expect(body.payload.queries[0].results).toMatchObject([{ text: rows[2], score: 1 }]);
+    expect(transaction).toHaveBeenCalledTimes(4);
+  });
+
+  test('an ordinary rollback after SQL keeps the committed generation searchable', async () => {
+    const { rows, url, read } = await article(6, 4);
+    const pool = await getPool();
+    const run = pool.runInTransaction.bind(pool);
+    jest
+      .spyOn(pool, 'runInTransaction')
+      .mockImplementationOnce(run)
+      .mockImplementationOnce(fn =>
+        run(async conn => {
+          await fn(conn);
+          throw new Error('second write failed');
+        })
+      );
+    const body = await read('cobalt');
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'partial',
+      embeddedChunks: 4,
+      totalChunks: 6,
+    });
+    expect(body.payload.note).toContain('semantic_coverage_partial');
+    expect(body.payload.queries[0].results).toMatchObject([{ text: rows[3], score: 1 }]);
+    expect((await getAllChunksByUrl(url)).filter(row => row.embedded)).toHaveLength(4);
+  });
+
+  test('document expiry during a later transaction waits for rollback before ranking', async () => {
+    const { rows, url, read } = await article(6, 4);
+    const pool = await getPool();
+    const run = pool.runInTransaction.bind(pool);
+    jest
+      .spyOn(pool, 'runInTransaction')
+      .mockImplementationOnce(run)
+      .mockImplementationOnce(fn =>
+        run(async conn => {
+          await fn(conn);
+          const { signal } = scope();
+          await once(signal, 'abort');
+          throw signal.reason;
+        })
+      );
+    const body = await withCall(() => read('cobalt'), undefined, { pageMs: 4000 });
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'partial',
+      embeddedChunks: 4,
+      totalChunks: 6,
+    });
+    expect(body.payload.queries[0].results).toMatchObject([{ text: rows[3], score: 1 }]);
+    expect((await getAllChunksByUrl(url)).filter(row => row.embedded)).toHaveLength(4);
+  });
+
+  test('the next document POST can finish while a vector update is pending', async () => {
+    const { rows, replies, read, posts } = await article(6, 2);
+    const pool = await getPool();
+    const run = pool.runInTransaction.bind(pool);
+    let release!: () => void;
+    const posted = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    replies.set(rows[4], [
+      async () => {
+        release();
+        return [0, 1, 0];
+      },
+    ]);
+    let duringWrite: string[] = [];
+    jest
+      .spyOn(pool, 'runInTransaction')
+      .mockImplementationOnce(run)
+      .mockImplementationOnce(async fn => {
+        await Promise.race([posted, wait(1000)]);
+        duringWrite = posts.slice();
+        return run(fn);
+      });
+    const body = await read('cobalt');
+    expect(duringWrite).toEqual(rows);
+    expect(body.retrieval.semanticCoverage).toBe('complete');
+    expect(body.payload.queries[0].results).toMatchObject([{ text: rows[3], score: 1 }]);
   });
 
   test('a stalled second of five batches still ranks row 4 and finds row 30 lexically', async () => {

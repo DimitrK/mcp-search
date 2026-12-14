@@ -54,7 +54,7 @@ export async function unconfiguredChunks(url: string, opts?: { correlationId?: s
 
 export interface StoreWithEmbeddingsOptions {
   maxEmbeddedChunks?: number;
-  onCommitted?: (count: number) => Promise<void>;
+  onCommitted?: (generation: ReturnType<typeof indexGeneration>) => void;
   correlationId?: string;
   document?: Omit<DocumentRow, 'url' | 'last_crawled'>;
 }
@@ -115,7 +115,6 @@ export class EmbeddingIntegrationService {
         const { onCommitted, ...storage } = opts ?? {};
         const modelName = this.embeddingProvider.getModelName();
         const unique = new Set(chunkRows.map(row => row.id));
-        const total = unique.size;
         let generation: ReturnType<typeof indexGeneration>;
         const commit = async (batch: number[][], offset: number): Promise<void> => {
           requireIndex();
@@ -141,65 +140,93 @@ export class EmbeddingIntegrationService {
             await fillChunkEmbeddings(url, generation, updates, { isIncomplete: unique.size > 0 });
           }
           generation = indexGeneration(url);
-          await onCommitted?.(total - unique.size);
+          onCommitted?.(generation);
         };
-        await withTiming(
-          log,
-          'embedding-integration.embed',
-          () =>
-            withEmbeddingSource(url, chunkTexts, () =>
-              embedBatches(this.embeddingProvider, chunkTexts, commit)
-            ),
-          { chunkCount: chunkTexts.length, provider: modelName }
-        );
+        // Install the lexical rows before requesting more vectors. After that
+        // one update can run alongside the next document POST. Join it before
+        // starting another write and before returning even on provider failure.
+        let pending: Promise<void> | undefined;
+        const consume = async (batch: number[][], offset: number): Promise<void> => {
+          if (!offset) return commit(batch, offset);
+          await pending;
+          pending = commit(batch, offset);
+          // The POST may still be in flight when the transaction rejects.
+          void pending.catch(() => {});
+        };
+        try {
+          await withTiming(
+            log,
+            'embedding-integration.embed',
+            () =>
+              withEmbeddingSource(url, chunkTexts, () =>
+                embedBatches(this.embeddingProvider, chunkTexts, consume)
+              ),
+            { chunkCount: chunkTexts.length, provider: modelName }
+          );
+        } finally {
+          await pending;
+        }
       });
     });
   }
 
-  // A slow document can still advance after the query POST. Reuse its
-  // validated vector only for this read and this document identity.
-  async prepareQuery(
-    url: string,
-    queryText: string,
-    limit: number
-  ): Promise<() => Promise<SimilarChunkRow[]>> {
-    scope().budget.validateQueries(queryText);
-    requireIndex();
-    const key = 'index:' + url;
-    inspectOutbound([queryText], this.log);
-    if (!hasDecision(key)) return async () => [];
-    const document = await getDocument(url, { includeDimension: true });
-    requireIndex();
-    const identity = document?.content_hash;
-    if (!eligibleRecord(key, identity)) return async () => [];
-    if (document?.provenance) requireDecision(identity!, document.provenance, true);
-    if (admittedIndexDimension(url) === 0) throw new EmbeddingError('embedding_unavailable');
-    const dimension = document?.embeddingDimension;
-    const [vector] = await withEmbeddingSource(url, [queryText], () =>
-      dimension === undefined
-        ? this.embeddingProvider.embed([queryText], 1)
-        : this.embeddingProvider.embed([queryText], 1, dimension)
-    );
-    validateVector(vector, dimension);
-    return async () => {
-      requireIndex();
-      if (!eligibleRecord(key, identity)) return [];
-      return similaritySearch(url, vector, limit, vector.length);
-    };
-  }
-
+  /**
+   * Search for similar chunks using semantic similarity.
+   * Generates an embedding for the query text and finds the most similar stored chunks.
+   */
   async searchSimilar(
     url: string,
     queryText: string,
     limit: number,
     opts?: { correlationId?: string }
   ): Promise<SimilarChunkRow[]> {
-    const log = createChildLogger(opts?.correlationId || generateCorrelationId());
+    const correlationId = opts?.correlationId || generateCorrelationId();
+    const log = createChildLogger(correlationId);
+
     return withCall(async () => {
+      scope().budget.validateQueries(queryText);
+      requireIndex();
+      const key = 'index:' + url;
+      inspectOutbound([queryText], log);
+      if (!hasDecision(key)) return [];
       return await withTiming(log, 'embedding-integration.searchSimilar', async () => {
-        const rank = await this.prepareQuery(url, queryText, limit);
+        log.debug({ limit }, 'Starting similarity search');
+
+        // Step 1: Generate embedding for query text
+        let queryEmbedding: number[];
         try {
-          const results = await rank();
+          const document = await getDocument(url, { includeDimension: true });
+          requireIndex();
+          if (!eligibleRecord(key, document?.content_hash)) return [];
+          if (document?.provenance)
+            requireDecision(document.content_hash!, document.provenance, true);
+          if (admittedIndexDimension(url) === 0) throw new EmbeddingError('embedding_unavailable');
+          const dimension = document?.embeddingDimension;
+          const queryEmbeddings = await withEmbeddingSource(url, [queryText], () =>
+            dimension === undefined
+              ? this.embeddingProvider.embed([queryText], 1)
+              : this.embeddingProvider.embed([queryText], 1, dimension)
+          );
+          validateVector(queryEmbeddings[0], dimension);
+          if (!eligibleRecord(key, document?.content_hash)) return [];
+          queryEmbedding = queryEmbeddings[0];
+
+          log.debug(
+            {
+              dimension: queryEmbedding.length,
+              model: this.embeddingProvider.getModelName(),
+            },
+            'Generated query embedding'
+          );
+        } catch (error) {
+          log.error({ reason: 'query_embedding_failed' }, 'Failed to generate query embedding');
+          throw error;
+        }
+
+        // Step 2: Perform similarity search in vector database
+        try {
+          requireIndex();
+          const results = await similaritySearch(url, queryEmbedding, limit, queryEmbedding.length);
 
           log.info(
             {

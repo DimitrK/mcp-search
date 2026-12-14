@@ -12,7 +12,6 @@ import {
   type SemanticAttempts,
 } from '../core/similarity/retrieval';
 import { boundedCosine, unitVector } from '../core/vector/validateVector';
-import { embedWithRanking } from '../core/similarity/documentRanking';
 import { deliverEvidence } from '../core/similarity/evidence';
 import { textBytes } from '../core/content/textBytes';
 import {
@@ -22,6 +21,7 @@ import {
   withPage,
   scope,
   checkDeadline,
+  lexicalReserveMs,
 } from '../core/security/budget';
 import {
   flows,
@@ -29,6 +29,7 @@ import {
   eligibleRecord,
   hasDecision,
   indexGeneration,
+  indexCommitPending,
   admittedIndexDimension,
 } from '../core/security/policy';
 import { embedBatches } from '../core/vector/embeddingBatches';
@@ -56,7 +57,7 @@ import { getAllChunksByUrl } from '../core/vector/store/chunks';
 import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId } from '../utils/logger';
 import { getEnvironment } from '../config/environment';
-import { DatabaseError, EmbeddingError } from '../mcp/errors';
+import { DatabaseError, EmbeddingError, TimeoutError } from '../mcp/errors';
 import {
   beginRead,
   invalidateContinuations,
@@ -261,6 +262,19 @@ function outputBytes(chunks: RelevantChunkType[]) {
   );
 }
 
+// A document timeout leaves only the tail of the page. Use that page
+// duration for the normal settlement, with the original owners and shares.
+function rankAfterDocuments<T>(
+  rank: () => Promise<T>,
+  { shouldRecover }: { shouldRecover: boolean }
+): Promise<T> {
+  if (!shouldRecover) return rank();
+  checkDeadline();
+  const pageMs = Math.max(1, Math.floor(scope().end - performance.now()));
+  if (pageMs > lexicalReserveMs()) return rank();
+  return withCall(rank, undefined, { pageMs });
+}
+
 // Share document vectors, never query failures. Preserve the single-query
 // mixed POST (and its retry accounting) when no sibling can be affected.
 async function rankTransient(
@@ -286,59 +300,56 @@ async function rankTransient(
       return { unit, norm: dot(unit, unit) };
     };
     type Vector = ReturnType<typeof prepareVector>;
-    const rank = (
-      q: Vector,
-      docs: Vector[],
-      offset = 0,
-      previous: RelevantChunkType[] = []
-    ): RelevantChunkType[] => {
-      const matches = docs
+    const docs: Vector[] = [];
+    const rank = (q: Vector): RelevantChunkType[] =>
+      docs
         .map((doc, j) => ({
-          ...chunks[offset + j],
+          ...chunks[j],
           score: boundedCosine(dot(q.unit, doc.unit) / Math.sqrt(q.norm * doc.norm)),
         }))
-        .filter(c => c.score >= env.SIMILARITY_THRESHOLD);
-      return [...previous, ...matches].sort((a, b) => b.score! - a.score!).slice(0, max);
-    };
+        .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, max);
     if (queries.length === 1) {
-      // The mixed POST pays for the query once. Publish the ranking and
-      // count together before the next request can expire the query clock.
-      let attempt: RelevantChunkType[] | undefined;
-      let embeddedChunks = 0;
+      // The mixed request already pays for its query. Keep the paid vectors
+      // until the operation settles, even if a subsequent POST times out.
+      let vector: Vector | undefined;
       await settleQueries(settlement, async query => {
-        let vector: Vector;
         await embedBatches(
           provider,
           [query, ...texts],
           async (batch, offset) => {
+            checkDeadline();
             if (!offset) vector = prepareVector(batch[0]);
-            const docs = (offset ? batch : batch.slice(1)).map(prepareVector);
-            if (!docs.length) return;
-            attempt = rank(vector, docs, embeddedChunks, attempt);
-            embeddedChunks += docs.length;
+            docs.push(...(offset ? batch : batch.slice(1)).map(prepareVector));
           },
           1
         );
       });
-      return { attempts: [attempt], embeddedChunks };
+      const attempt = vector && docs.length ? rank(vector) : undefined;
+      return { attempts: [attempt], embeddedChunks: docs.length };
     }
-    const docs: Vector[] = [];
-    const prepare = async (query: string) => {
-      const [vector] = await provider.embed([query], 1, docs[0]?.unit.length);
-      const q = prepareVector(vector);
-      return async () => rank(q, docs);
-    };
-    const early = await embedWithRanking(
-      settlement,
-      committed =>
+    let didExpire = false;
+    try {
+      await settlement.embedDocuments(() =>
         embedBatches(provider, texts, async batch => {
+          checkDeadline();
           docs.push(...batch.map(prepareVector));
-          await committed(docs.length);
+        })
+      );
+    } catch (error) {
+      checkDeadline();
+      if (!docs.length || !(error instanceof TimeoutError)) throw error;
+      didExpire = true;
+    }
+    const { attempts } = await rankAfterDocuments(
+      () =>
+        settleQueries(settlement, async query => {
+          const [vector] = await provider.embed([query], 1, docs[0]?.unit.length);
+          return rank(prepareVector(vector));
         }),
-      prepare
+      { shouldRecover: didExpire }
     );
-    const attempts =
-      early ?? (await settleQueries(settlement, async query => (await prepare(query))())).attempts;
     return {
       attempts,
       embeddedChunks: attempts.some(Boolean) || docs.length < totalChunks ? docs.length : 0,
@@ -479,7 +490,7 @@ async function retrieve(
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let eligible: RelevantChunkType[] | undefined;
   let semantic: SemanticAttempts = [];
-  let hasRankedPrefix = false;
+  let shouldRecover = false;
   let capacityLimited = false;
   let unconfigured = false;
   let embeddedChunks = 0;
@@ -562,43 +573,36 @@ async function retrieve(
           checkDeadline();
           manager = await SimilaritySearchManager.create(log, { correlationId });
           if (!manager) throw new EmbeddingError('unavailable');
-          const store = (onCommitted?: (count: number) => Promise<void>) =>
-            manager!.storeWithEmbeddings(url, chunks, {
+          let committed: ReturnType<typeof indexGeneration>;
+          let storing: Promise<void> | undefined;
+          const store = (): Promise<void> => {
+            storing = manager!.storeWithEmbeddings(url, chunks, {
               correlationId,
               document: fields,
               maxEmbeddedChunks,
-              onCommitted,
+              onCommitted: current => {
+                committed = current;
+              },
             });
-          if (queries.length) {
-            let committedCount = 0;
-            const early = await embedWithRanking(
-              settlement,
-              committed =>
-                store(async count => {
-                  generation = indexGeneration(url);
-                  committedCount = count;
-                  await committed(count);
-                }),
-              query => manager!.prepareRanking(url, query, input.maxResults)
-            );
-            if (early) {
-              if (
-                !generation ||
-                generation !== indexGeneration(url) ||
-                !eligibleRecord(key, fields.content_hash)
-              )
-                throw new DatabaseError('index_invalidated');
-              // The committed count follows the first occurrence of each ID.
-              // Use these same lexical rows without reopening the database
-              // after the document clock has expired.
-              const ids = new Set<string>();
-              eligible = local.filter(row => !ids.has(row.id) && ids.add(row.id));
-              embeddedChunks = committedCount;
-              unembedded = new Set(eligible.slice(embeddedChunks).map(row => row.id));
-              semantic = early;
-              hasRankedPrefix = true;
-            }
-          } else await store();
+            return storing;
+          };
+          try {
+            if (queries.length) await settlement.embedDocuments(store);
+            else await store();
+          } catch (error) {
+            checkDeadline();
+            if (!committed || (error instanceof ControlError && error.reason !== 'limit_exceeded'))
+              throw error;
+            // A cancellation can win the timer race before DuckDB finishes
+            // rollback. The previous admission is hidden until it settles.
+            if (indexCommitPending(url)) await storing?.catch(() => {});
+            shouldRecover = error instanceof TimeoutError;
+          }
+          if (
+            committed &&
+            (committed !== indexGeneration(url) || !eligibleRecord(key, fields.content_hash))
+          )
+            throw new DatabaseError('index_invalidated');
           admitRecord(key, fields.content_hash);
           generation = indexGeneration(url);
         } catch (cause) {
@@ -628,22 +632,35 @@ async function retrieve(
       }
       // The extraction is authoritative for find even when embedding fails.
       // Keep the previous validator attached only to its committed index.
-      publish(!!eligible && !hasRankedPrefix && !!hasDecision(key));
+      publish(!!eligible && !!hasDecision(key));
     }
-    const indexed = !eligible || hasRankedPrefix;
+    const indexed = !eligible;
     if (!eligible) {
       await context?.sendProgress(70, 100, 'retrieve');
       if (!eligibleRecord(key, document.content_hash)) throw new DatabaseError('unverified_record');
       if (manager && queries.length) {
         try {
-          const matches = await manager.searchMultiple(
-            queries,
-            url,
-            input.maxResults,
-            {
-              correlationId,
-            },
-            settlement
+          if (shouldRecover) {
+            cachedChunks = await getAllChunksByUrl(url, { correlationId });
+            // Unembedded literal hits take precedence over ranked hits. Keep
+            // the normal cutoff when they already fill every result slot.
+            const tail = cachedChunks.filter(row => !row.embedded);
+            shouldRecover = queries.some(
+              query =>
+                resolveQuery(query, undefined, tail, input.maxResults).results.length <
+                input.maxResults
+            );
+          }
+          const matches = await rankAfterDocuments(
+            () =>
+              manager!.searchMultiple(
+                queries,
+                url,
+                input.maxResults,
+                { correlationId },
+                settlement
+              ),
+            { shouldRecover }
           );
           semantic = matches.attempts.map(
             chunks => chunks && RelevantChunkMapper.mapChunksToRelevant(chunks)
