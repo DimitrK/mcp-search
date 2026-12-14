@@ -241,7 +241,7 @@ export function ownerCapacities(
   return grants(ranks, (rank, i) => share(wire, count, rank) - (overhead[i] ?? 0));
 }
 
-function remainingWire(frame: Plan): number {
+export function remainingWire(frame: Plan): number {
   const limits = effectiveLimits();
   return (
     Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - assemble(frame, false).textBytes
