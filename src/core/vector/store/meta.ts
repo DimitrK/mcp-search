@@ -107,6 +107,7 @@ export async function ensureEmbeddingConfigOnConnection(
                text TEXT NOT NULL,
                tokens INTEGER NOT NULL,
                embedding FLOAT[${dimension}],
+               provenance JSON,
                created_at TIMESTAMP DEFAULT now(),
                updated_at TIMESTAMP DEFAULT now()
              );`

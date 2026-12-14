@@ -1,6 +1,15 @@
-import { resolveQuery, settleQueries } from './retrieval';
+import { resolveQuery, retrievalCoverage, retrievalMethod, settleQueries } from './retrieval';
+import { RelevantChunkMapper } from './mappers/relevantChunkMapper';
+import { flows, indexGeneration } from '../security/policy';
 import { textBytes } from '../content/textBytes';
-import { withCall, scope, type Settlement, type Budget } from '../security/budget';
+import {
+  withCall,
+  scope,
+  settleQueryBatch,
+  checkDeadline,
+  type Settlement,
+  type Budget,
+} from '../security/budget';
 import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
 import { ControlError, HttpStatusError } from '../errors';
 import type pino from 'pino';
@@ -84,28 +93,31 @@ class SearchBatch extends Map<string, ConsolidatedChunk[]> {
     queries: string[],
     readonly attempts: (ConsolidatedChunk[] | undefined)[],
     readonly budgets: (Budget | undefined)[],
-    readonly outcomes?: ReturnType<typeof resolveQuery>[]
+    readonly outcomes?: ReturnType<typeof resolveQuery>[],
+    readonly retrieval?: ReturnType<typeof retrievalCoverage>
   ) {
     super();
     this.warnings = [...new Set(outcomes?.flatMap(entry => entry.warnings ?? []))];
-    // Only the Map collapses duplicates. Keep the largest paid delivery for
-    // lexical results, or the paid submission for a semantic search.
+    // Only the Map collapses duplicates. Compare delivered evidence on both
+    // paths. A submitted query can spend its entire share without a hit.
     const payments = new Map<string, number>();
     queries.forEach((query, i) => {
       if (!budgets[i] && this.has(query)) return;
-      const owner = budgets[i];
-      if (owner) {
-        const payment = outcomes ? owner.used.textBytes : owner.used.queries;
-        if (payment < (payments.get(query) ?? 0)) return;
-        payments.set(query, payment);
-      }
-      const lexical = outcomes?.[i].results.map(({ id, text, sectionPath, score }) => ({
-        id,
-        text,
+      const resolved = outcomes?.[i].results.map(({ sectionPath, score, ...chunk }) => ({
+        ...chunk,
         section_path: sectionPath?.join('|'),
         score: score!,
       }));
-      this.set(query, attempts[i] ?? lexical ?? []);
+      const delivered = resolved ?? attempts[i] ?? [];
+      if (budgets[i]) {
+        const payment = delivered.reduce(
+          (sum, row) => sum + textBytes(row.text) + textBytes(row.section_path),
+          0
+        );
+        if (payment < (payments.get(query) ?? 0)) return;
+        payments.set(query, payment);
+      }
+      this.set(query, delivered);
     });
   }
 }
@@ -330,6 +342,7 @@ export class SimilaritySearchManager {
 
       // The page handler resolves its own lexical fallback. Direct batches
       // share one eligible read and retain the semantic attempt positions.
+      const generation = !settlement && flows().retain ? indexGeneration(url) : undefined;
       if (!settlement && queries.length && budget.remaining('queries')) {
         let chunks;
         try {
@@ -341,26 +354,47 @@ export class SimilaritySearchManager {
           chunks = null;
         }
         if (chunks !== undefined) {
-          const eligible = chunks ?? undefined;
-          const { attempts, budgets } = await settleQueries(
+          const shared = chunks;
+          const attempts = queries.map((): ConsolidatedChunk[] | undefined => undefined);
+          const { settled, budgets } = await settleQueryBatch(
             queries,
-            async query => {
+            async (query, i) => {
               const { budget: owner } = scope();
-              owner.queries(query);
-              const entry = resolveQuery(query, undefined, eligible, maxResults, true);
+              if (shared?.embeddedChunks) {
+                try {
+                  attempts[i] = await this.searchSimilar(url, query, maxResults, options, true);
+                } catch {
+                  checkDeadline();
+                }
+              }
+              if (!owner.used.queries) owner.queries(query);
+              const ranked = attempts[i];
+              const entry = resolveQuery(
+                query,
+                ranked && RelevantChunkMapper.mapChunksToRelevant(ranked),
+                shared?.eligible,
+                maxResults,
+                { isUnconfigured: !shared?.embeddedChunks, unembedded: shared?.unembedded }
+              );
               return deliverLexical(entry, owner);
             },
             concurrency
           );
-          const outcomes = attempts.map(
-            (entry, i) => entry ?? resolveQuery(queries[i], undefined, undefined, maxResults)
+          if (shared && generation !== indexGeneration(url))
+            throw new DatabaseError('index_invalidated');
+          const outcomes = settled.map((entry, i) =>
+            entry.status === 'fulfilled'
+              ? entry.value
+              : resolveQuery(queries[i], undefined, undefined, maxResults)
           );
-          return new SearchBatch(
-            queries,
-            queries.map(() => undefined),
-            budgets,
-            outcomes
-          );
+          const retrieval = shared
+            ? retrievalCoverage(
+                retrievalMethod(outcomes),
+                shared.eligible.length,
+                shared.embeddedChunks
+              )
+            : undefined;
+          return new SearchBatch(queries, attempts, budgets, outcomes, retrieval);
         }
       }
 
@@ -371,6 +405,8 @@ export class SimilaritySearchManager {
           concurrency
         )
       );
+      if (generation && generation !== indexGeneration(url))
+        throw new DatabaseError('index_invalidated');
       const results = new SearchBatch(queries, attempts, budgets);
 
       childLogger.info(

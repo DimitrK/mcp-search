@@ -1,3 +1,4 @@
+import { clearEnvironmentCache } from '../../../src/config/environment';
 import { ReadFromPageInput } from '../../../src/mcp/schemas';
 import { getPageText } from '../../../src/core/content/pageTextCache';
 import { withCall } from '../../../src/core/security/budget';
@@ -122,45 +123,70 @@ describe('Read From Page Handler', () => {
   });
 
   test('lexical evidence survives outside the 30 of 186 embedded chunks', async () => {
-    jest.mocked(semanticChunker.chunk).mockReturnValueOnce(
-      Array.from({ length: 186 }, (_, i) => ({
-        id: String(i),
-        text: i < 30 ? 'needle' : i === 185 ? 'needle outside' : 'other',
-        sectionPath: [],
-        tokens: 3,
-        overlapTokens: 0,
-      }))
-    );
-    const embed = jest.fn(async (texts: string[]) => texts.map((_, i) => (i ? [0, 1] : [1, 0])));
-    jest.mocked(createEmbeddingProvider).mockResolvedValueOnce({
-      embed,
-      getDimension: () => 2,
-      getModelName: () => 'fixture',
-      close: async () => {},
-    });
-    const output = await withCall(
-      () =>
-        handleReadFromPage(
-          { url: 'https://example.com/hybrid', query: 'needle', maxResults: 50 },
-          mockLogger
-        ),
-      undefined,
-      { embeddingInputs: 31 }
-    );
-    const body = JSON.parse(output.content[0].text);
-    expect(body).toEqual(output.structuredContent);
-    expect(embed.mock.calls[0][0]).toHaveLength(31);
-    expect(body.retrieval).toEqual({
-      method: 'hybrid',
-      semanticCoverage: 'partial',
-      lexicalCoverage: 'complete',
-      totalChunks: 186,
-      embeddedChunks: 30,
-    });
-    expect(body.delivery.conditions).toEqual(['semantic_coverage_partial']);
-    expect(body.payload.queries[0].results).toContainEqual(
-      expect.objectContaining({ text: 'needle outside' })
-    );
+    const rows = Array.from({ length: 186 }, (_, i) => ({
+      id: String(i),
+      text: i < 30 ? 'needle' : i === 185 ? 'needle outside' : 'other',
+      sectionPath: [],
+      tokens: 3,
+      overlapTokens: 0,
+    }));
+    const store = jest.spyOn(SimilaritySearchManager.prototype, 'storeWithEmbeddings');
+    const original = process.env;
+    try {
+      for (const retain of [false, true]) {
+        process.env = { ...original, ALLOW_RETENTION: String(retain) };
+        clearEnvironmentCache();
+        jest.mocked(semanticChunker.chunk).mockReturnValueOnce(rows);
+        if (retain) {
+          jest
+            .mocked(getAllChunksByUrl)
+            .mockResolvedValueOnce(rows.map(({ id, text }, i) => ({ id, text, embedded: i < 30 })));
+        }
+        const embed = jest.fn(async (texts: string[]) =>
+          texts.map((_, i) => (i ? [0, 1] : [1, 0]))
+        );
+        jest.mocked(createEmbeddingProvider).mockResolvedValueOnce({
+          embed,
+          getDimension: () => 2,
+          getModelName: () => 'fixture',
+          close: async () => {},
+        });
+        const output = await withCall(
+          () =>
+            handleReadFromPage(
+              { url: 'https://example.com/hybrid', query: 'needle', maxResults: 50 },
+              mockLogger
+            ),
+          undefined,
+          { embeddingInputs: 31 }
+        );
+        const body = JSON.parse(output.content[0].text);
+        expect(body).toEqual(output.structuredContent);
+        if (retain) {
+          expect(store).toHaveBeenCalledTimes(1);
+          expect(store.mock.calls[0][1]).toHaveLength(186);
+          expect(store.mock.calls[0][2]).toMatchObject({ maxEmbeddedChunks: 30 });
+        } else {
+          expect(store).not.toHaveBeenCalled();
+          expect(embed.mock.calls[0][0]).toHaveLength(31);
+        }
+        expect(body.retrieval).toEqual({
+          method: 'hybrid',
+          semanticCoverage: 'partial',
+          lexicalCoverage: 'complete',
+          totalChunks: 186,
+          embeddedChunks: 30,
+        });
+        expect(body.delivery.conditions).toEqual(['semantic_coverage_partial']);
+        expect(body.payload.queries[0].results).toContainEqual(
+          expect.objectContaining({ text: 'needle outside' })
+        );
+      }
+    } finally {
+      store.mockRestore();
+      process.env = original;
+      clearEnvironmentCache();
+    }
   });
 
   test('8 browser rendered document supplies runtime JSON-LD, title and lang', async () => {
@@ -464,7 +490,7 @@ describe('Read From Page Handler', () => {
           ...degraded,
           ...(results.length
             ? { outcome: 'lexical_match' }
-            : { outcome: 'no_match', note: 'no_match' }),
+            : { outcome: 'not_attempted', note: 'embedding_unavailable' }),
         },
         {
           ...degraded,

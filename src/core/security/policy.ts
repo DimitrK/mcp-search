@@ -1,3 +1,4 @@
+import { checkEmbeddingSource } from './persistence';
 import { capabilityChanged } from './capabilityEvents';
 import { lookup } from 'node:dns';
 import { isIP, type LookupFunction } from 'node:net';
@@ -7,7 +8,7 @@ import { ControlError } from '../errors';
 import { assertPublicHttpUrl, BlockedAddressError } from './publicHttpUrl';
 import { checkDeadline, scope, track } from './budget';
 
-export const policyVersion = 'i1a.1';
+export const policyVersion = 'i2a.1';
 
 // §3.1 "Authorization of an endpoint permits a particular operation at that destination.
 // Authorization to disclose the operation's payload is evaluated independently."
@@ -32,13 +33,36 @@ export function requireRetention() {
   if (!flows().retain) throw new ControlError('disclosure_denied');
 }
 
-// No durable evidence of eligibility yet. Only this deployment's successful replacements
-// can be revalidated. Eviction or restart forces fresh acquisition, including on upgrade.
+// Live admissions also bind revalidation and ranking to a committed replacement
+// in this deployment. Stored provenance is checked independently on every read.
 interface Admission {
   identity: string;
   dimension?: number;
+  incomplete?: boolean;
+  cursorHash?: string;
 }
 const decisions = new WeakMap<Environment, Map<string, Admission>>();
+// DuckDB can expose a COMMIT to other connections before the writer gets
+// its acknowledgement. Hide affected admissions during that interval without
+// destroying them on rollback. A table rebuild affects every URL.
+const committing = new Set<{ deployment: Environment; url?: string }>();
+export function beginIndexCommit(url?: string) {
+  requireRetention();
+  const entry = { deployment: getEnvironment(), url };
+  committing.add(entry);
+  return () => committing.delete(entry);
+}
+export function indexCommitPending(url: string) {
+  for (const entry of committing)
+    if (entry.deployment === getEnvironment() && (!entry.url || entry.url === url)) return true;
+  return false;
+}
+// Every committed index replacement installs a new admission, even when
+// the text, model and vector width are unchanged.
+export function indexGeneration(url: string) {
+  requireRetention();
+  if (!indexCommitPending(url)) return decisions.get(getEnvironment())?.get('index:' + url);
+}
 // Freeze membership, never authorization. Eviction, replacement (even at
 // the same hash) and deployment changes still revoke the original record.
 export function snapshotAdmissions() {
@@ -49,8 +73,7 @@ export function snapshotAdmissions() {
   };
 }
 export function admittedIndexDimension(url: string) {
-  requireRetention();
-  return decisions.get(getEnvironment())?.get('index:' + url)?.dimension;
+  return indexGeneration(url)?.dimension;
 }
 export function hasDecision(key: string) {
   checkDeadline();
@@ -59,17 +82,45 @@ export function hasDecision(key: string) {
 export function eligibleRecord(key: string, identity?: string | null) {
   checkDeadline();
   return (
-    flows().retain && !!identity && decisions.get(getEnvironment())?.get(key)?.identity === identity
+    flows().retain &&
+    !!identity &&
+    decisions.get(getEnvironment())?.get(key)?.identity === identity &&
+    !(key.startsWith('index:') && indexCommitPending(key.slice(6)))
   );
 }
+let revokeSnapshot: ((url: string) => void) | undefined;
+export function onRecordInvalidated(listener: NonNullable<typeof revokeSnapshot>) {
+  revokeSnapshot = listener;
+}
+
 export function invalidateRecord(key: string) {
   decisions.get(getEnvironment())?.delete(key);
+  revokeSnapshot?.(key.slice(key.indexOf(':') + 1));
 }
+export function reconcileDocument(url: string, hash?: string) {
+  // A text hash cannot attest to the title, metadata or heading offsets.
+  revokeSnapshot?.(url);
+  const records = decisions.get(getEnvironment());
+  for (const key of ['index:' + url, 'http:' + url]) {
+    // Revocation must finish even when the committing call has expired.
+    if (!hash || records?.get(key)?.identity !== hash) records?.delete(key);
+  }
+}
+
 export function invalidateIndexes() {
   const records = decisions.get(getEnvironment());
-  if (records) for (const key of records.keys()) if (key.startsWith('index:')) records.delete(key);
+  if (records)
+    for (const key of records.keys()) if (key.startsWith('index:')) invalidateRecord(key);
 }
-export function admitRecord(key: string, identity: string, dimension?: number) {
+export function admitRecord(
+  key: string,
+  identity: string,
+  {
+    dimension,
+    isIncomplete = false,
+    cursorHash,
+  }: { dimension?: number; isIncomplete?: boolean; cursorHash?: string } = {}
+) {
   checkDeadline();
   const env = getEnvironment();
   if (!flows(env).retain) throw new ControlError('disclosure_denied');
@@ -79,8 +130,8 @@ export function admitRecord(key: string, identity: string, dimension?: number) {
   // Legacy admissions use the original fixed-width schema. Replacements
   // supply the committed width, including zero for an empty, untyped index.
   if (dimension === undefined && key.startsWith('index:')) dimension = 1536;
-  records.set(key, { identity, dimension });
-  if (records.size > 1024) records.delete(records.keys().next().value!);
+  records.set(key, Object.freeze({ identity, dimension, incomplete: isIncomplete, cursorHash }));
+  if (records.size > 1024) invalidateRecord(records.keys().next().value!);
   decisions.set(env, records);
 }
 
@@ -285,7 +336,10 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
       const inputs = parsed.data.input;
       const prefix = inputs.slice(0, request.queryCount ?? 0);
       // The slot and every enclosing budget must admit the same POST, retries included.
-      admit = () => budget.submitEmbedding(inputs.length, prefix);
+      admit = () => {
+        checkEmbeddingSource();
+        budget.submitEmbedding(inputs.length, prefix);
+      };
     } else {
       const parsed = tavily.safeParse(data);
       if (!parsed.success) deny();

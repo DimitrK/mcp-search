@@ -1,3 +1,5 @@
+import { documentFilter } from '../core/vector/store/documents';
+import { isQuarantined } from '../core/security/persistence';
 import type { DuckDbConnectionLike } from '../core/vector/store/connection';
 import { promisifyAll } from '../core/vector/store/connection';
 
@@ -147,7 +149,8 @@ export class DatabaseInspector {
 
   async getDocumentInfo(url: string): Promise<DocumentInfo | null> {
     try {
-      // Get document details
+      if (isQuarantined(url)) return null;
+      const filter = documentFilter(url, false);
       const docResult = await promisifyAll<{
         url: string;
         title: string | null;
@@ -155,8 +158,8 @@ export class DatabaseInspector {
         content_hash: string;
       }>(
         this.connection,
-        'SELECT url, title, last_crawled, content_hash FROM documents WHERE url = ?',
-        [url]
+        'SELECT url, title, last_crawled, content_hash FROM documents WHERE ' + filter.sql,
+        filter.params
       );
 
       if (docResult.length === 0) {
@@ -183,6 +186,7 @@ export class DatabaseInspector {
       const totalTokens =
         typeof rawTotalTokens === 'bigint' ? Number(rawTotalTokens) : rawTotalTokens;
 
+      if (isQuarantined(url)) return null;
       return {
         url: doc.url,
         title: doc.title,

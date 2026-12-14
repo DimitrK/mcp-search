@@ -1,8 +1,16 @@
 import { invalidateContinuations } from '../../security/continuations';
+import { runIndexWrite } from './indexWrite';
+import { checkDocument, isQuarantined } from '../../security/persistence';
+import {
+  decide,
+  parseProvenance,
+  requireDecision,
+  type Provenance,
+} from '../../security/provenance';
 import { boundedCosine, unitVector, validateVector } from '../validateVector';
 import { EmbeddingError } from '../../../mcp/errors';
 import { chargeStoredChunks } from '../../content/chunkBudget';
-import { randomUUID } from 'node:crypto';
+import { sha256Hex } from '../../../utils/contentHash';
 import { getEnvironment } from '../../../config/environment';
 import {
   requireRetention,
@@ -12,15 +20,17 @@ import {
   hasDecision,
   invalidateRecord,
   invalidateIndexes,
+  reconcileDocument,
 } from '../../security/policy';
 import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
 import { getPool } from './pool';
 import { ensureEmbeddingConfigOnConnection, markFirstEmbeddingWrite } from './meta';
-import { getDocument, writeDocument, type DocumentRow } from './documents';
+import { documentFilter, getDocument, writeDocument, type DocumentRow } from './documents';
 
 export interface ChunkRow {
+  provenance?: Provenance;
   id: string;
   url: string;
   section_path?: string;
@@ -29,7 +39,11 @@ export interface ChunkRow {
   embedding: number[];
 }
 
+type StoredChunk = Omit<ChunkRow, 'embedding'> & { embedding: number[] | null };
+
 export interface SimilarChunkRow {
+  provenance?: Provenance;
+  embedded?: boolean;
   id: string;
   text: string;
   section_path?: string;
@@ -43,13 +57,19 @@ export async function upsertChunks(
   requireRetention();
   if (chunks.length === 0) return;
   chunks = chunks.map(chunk => ({ ...chunk }));
+  for (const url of new Set(chunks.map(chunk => chunk.url))) checkDocument(url);
   chargeStoredChunks(chunks);
+  for (const chunk of chunks)
+    chunk.provenance = requireDecision(
+      chunk.provenance?.contentHash ?? sha256Hex(chunk.text),
+      chunk.provenance
+    );
 
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
   const affected = new Set(chunks.map(chunk => chunk.url));
   await withTiming(log ?? (console as unknown as pino.Logger), 'db.upsertChunks', async () =>
-    pool.runInTransaction(async conn => {
+    runIndexWrite(pool, async conn => {
       // The primary key is the ID. Capture existing owners before any batch
       // can replace a row, even when its supplied URL differs.
       for (let start = 0; start < chunks.length; start += 100) {
@@ -62,17 +82,22 @@ export async function upsertChunks(
         for (const owner of owners) affected.add(owner.url);
       }
       await writeChunkBatches(conn, chunks, false);
+      return {
+        urls: affected,
+        invalidate: () => {
+          for (const url of affected) {
+            invalidateRecord('index:' + url);
+            invalidateContinuations(url);
+          }
+        },
+      };
     })
   );
-  for (const url of affected) {
-    invalidateRecord('index:' + url);
-    invalidateContinuations(url);
-  }
 }
 
 export async function replaceChunksForUrl(
   url: string,
-  chunks: Omit<ChunkRow, 'url'>[],
+  chunks: Omit<StoredChunk, 'url'>[],
   opts?: {
     correlationId?: string;
     embeddingConfig?: { modelName: string; dimension: number };
@@ -80,75 +105,91 @@ export async function replaceChunksForUrl(
   }
 ): Promise<void> {
   requireRetention();
+  checkDocument(url);
   const deployment = getEnvironment();
   chargeStoredChunks(chunks);
   // Snapshot the width verified by the fixed-size FLOAT column on insert.
   // Empty replacements without an embedding config have nothing to rank.
   const dimension = opts?.embeddingConfig?.dimension ?? chunks[0]?.embedding?.length ?? 0;
-  const identity = opts?.document?.content_hash ?? randomUUID();
-  const rows = new Map<string, ChunkRow>();
+  const identity =
+    opts?.document?.content_hash ??
+    chunks[0]?.provenance?.contentHash ??
+    sha256Hex(JSON.stringify(chunks.map(row => [row.section_path, row.text])));
+  let provenance = requireDecision(identity, opts?.document?.provenance);
+  const rows = new Map<string, StoredChunk>();
   for (const chunk of chunks) {
     // Repeated text in the same section has the same ID. Keep its first position.
-    validateVector(chunk.embedding, dimension);
+    if (chunk.provenance) {
+      const inherited = requireDecision(identity, chunk.provenance);
+      if (!inherited.embed) provenance = inherited;
+    }
+    if (chunk.embedding !== null) validateVector(chunk.embedding, dimension);
     if (!rows.has(chunk.id)) rows.set(chunk.id, { ...chunk, url });
   }
+  for (const row of rows.values()) row.provenance = provenance;
 
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
-  const recreated = await withTiming(
-    log ?? (console as unknown as pino.Logger),
-    'db.replaceChunksForUrl',
-    () =>
-      pool.runInTransaction(async conn => {
-        let reset = false;
-        if (opts?.embeddingConfig) {
-          const { modelName, dimension } = opts.embeddingConfig;
-          reset = await ensureEmbeddingConfigOnConnection(conn, modelName, dimension, log);
-        }
+  let reset = false;
+  const revoke = () => {
+    if (reset) invalidateIndexes();
+    else invalidateRecord('index:' + url);
+    reconcileDocument(url, identity);
+  };
+  await withTiming(log ?? (console as unknown as pino.Logger), 'db.replaceChunksForUrl', () =>
+    runIndexWrite(pool, async conn => {
+      if (opts?.embeddingConfig) {
+        const { modelName, dimension } = opts.embeddingConfig;
+        reset = await ensureEmbeddingConfigOnConnection(conn, modelName, dimension, log);
+      }
 
-        await promisifyRunParams(conn, 'DELETE FROM chunks WHERE url = $1', [url]);
-        await writeChunkBatches(conn, [...rows.values()], true);
+      await promisifyRunParams(conn, 'DELETE FROM chunks WHERE url = $1', [url]);
+      await writeChunkBatches(conn, [...rows.values()], true);
 
-        await writeDocument(conn, {
-          ...opts?.document,
-          content_hash: identity,
-          url,
-          last_crawled: new Date().toISOString(),
-        });
-        return reset;
-      })
+      await writeDocument(conn, {
+        ...opts?.document,
+        content_hash: identity,
+        provenance,
+        url,
+        last_crawled: new Date().toISOString(),
+      });
+      return { urls: [reset ? undefined : url], invalidate: revoke };
+    })
   );
-  // A later insert may roll back the table replacement. Publish only after commit.
   if (deployment === getEnvironment()) {
-    if (recreated) invalidateIndexes();
+    checkDocument(url);
     // A standalone schema installation does not attest to the model that
     // produced these rows. Keep document access separate from ranking.
-    admitRecord('index:' + url, identity, opts?.embeddingConfig ? dimension : 0);
+    admitRecord('index:' + url, identity, {
+      dimension: opts?.embeddingConfig ? dimension : 0,
+      isIncomplete: !rows.size || [...rows.values()].some(row => row.embedding === null),
+      cursorHash: opts?.document?.cursorHash,
+    });
   }
 }
 
 async function writeChunkBatches(
   conn: DuckDbConnectionLike,
-  chunks: ChunkRow[],
+  chunks: StoredChunk[],
   ordered: boolean
 ): Promise<void> {
   requireRetention();
   const batchSize = 100;
   const insert = ordered ? 'INSERT' : 'INSERT OR REPLACE';
-  const columns = `id, url, section_path, text, tokens, embedding${ordered ? ', created_at' : ''}`;
+  const columns = `id, url, section_path, text, tokens, embedding${ordered ? ', created_at, provenance' : ''}`;
 
   if (chunks.length) await markFirstEmbeddingWrite(conn);
 
   for (let start = 0; start < chunks.length; start += batchSize) {
     const batch = chunks.slice(start, start + batchSize);
-    const embeddingDim = batch[0]?.embedding?.length || 1536;
+    const embeddingDim = batch.find(row => row.embedding)?.embedding?.length || 1536;
     const values = batch
       .map((_, index) => {
         const base = index * 6;
         // DuckDB's default now() is constant within a transaction. Store the input order
         // in microsecond increments so document order is independent of physical row order.
         const timestamp = ordered
-          ? `, CURRENT_TIMESTAMP::TIMESTAMP + INTERVAL ${start + index} MICROSECOND`
+          ? `, CURRENT_TIMESTAMP::TIMESTAMP + INTERVAL ${start + index} MICROSECOND, $${batch.length * 6 + 1}`
           : '';
         const fields = Array.from({ length: 6 }, (_, i) => '$' + (base + i + 1));
         return `(${fields.join(', ')}${timestamp})`;
@@ -161,18 +202,29 @@ async function writeChunkBatches(
       chunk.text,
       chunk.tokens,
       // Unranked CRUD accepts a zero placeholder and invalidates admission.
-      !ordered && chunk.embedding.every(n => n === 0)
+      chunk.embedding === null || (!ordered && chunk.embedding.every(n => n === 0))
         ? null
         : unitVector(chunk.embedding, embeddingDim),
     ]);
+    if (ordered) params.push(JSON.stringify(batch[0].provenance));
     await promisifyRunParams(conn, `${insert} INTO chunks(${columns}) VALUES ${values}`, params);
+    if (!ordered) {
+      // Standalone edits have no verified parent index. Keep the six typed
+      // value bindings per row and stamp each text in the same transaction.
+      await promisifyAll(
+        conn,
+        `UPDATE chunks SET provenance = source.decision
+         FROM (VALUES ${batch.map(() => '(?, ?)').join(',')}) AS source(id,decision)
+         WHERE chunks.id = source.id RETURNING chunks.id`,
+        batch.flatMap(row => [row.id, JSON.stringify(row.provenance)])
+      );
+    }
   }
 }
 
 async function eligibleIndex(url: string) {
-  if (!hasDecision('index:' + url)) return;
   const document = await getDocument(url);
-  if (eligibleRecord('index:' + url, document?.content_hash)) return document!.content_hash;
+  if (eligibleRecord('index:' + url, document?.content_hash)) return document;
 }
 export async function similaritySearch(
   url: string,
@@ -181,21 +233,28 @@ export async function similaritySearch(
   _dimensionHint?: number
 ): Promise<SimilarChunkRow[]> {
   const dimension = admittedIndexDimension(url);
-  if (!dimension) return [];
+  if (!dimension || isQuarantined(url)) return [];
   const query = unitVector(embedding, dimension);
   const pool = await getPool();
   // Rebuilds use the same transaction queue. Read the hash and width in the
   // ranking snapshot, since a queued replacement can preserve the hash.
   return pool.runInTransaction(async conn => {
     if (!hasDecision('index:' + url)) return [];
-    const [document] = await promisifyAll<{ content_hash: string; embedding_dim?: string }>(
+    const filter = documentFilter(url, true);
+    const [document] = await promisifyAll<{
+      content_hash: string;
+      provenance: string;
+      embedding_dim?: string;
+    }>(
       conn,
-      `SELECT content_hash, (SELECT value FROM meta WHERE key='embedding_dim') AS embedding_dim ` +
-        'FROM documents WHERE url = ?',
-      [url]
+      `SELECT content_hash, provenance, (SELECT value FROM meta WHERE key='embedding_dim') AS embedding_dim ` +
+        'FROM documents WHERE ' +
+        filter.sql,
+      filter.params
     );
     const identity = document?.content_hash;
     if (!eligibleRecord('index:' + url, identity)) return [];
+    const provenance = parseProvenance(document.provenance);
     if (
       admittedIndexDimension(url) !== dimension ||
       (document.embedding_dim != null && Number(document.embedding_dim) !== dimension)
@@ -204,18 +263,19 @@ export async function similaritySearch(
     // Widen the two identical FLOAT representations for accumulation only.
     // Distance can round two distinct similarities to the same value.
     // Break those ties and filter thresholds with the direct cosine.
+    // documentFilter verified the provenance of every row in this snapshot.
     const sql = `WITH candidates AS (
        SELECT id, text, section_path, created_at,
               embedding::DOUBLE[${dimension}] AS doc, $3::DOUBLE[${dimension}] AS query_vector
-       FROM chunks WHERE url = $1
+       FROM chunks WHERE url = $1 AND embedding IS NOT NULL
      )
      SELECT id, text, section_path, array_cosine_similarity(doc, query_vector) AS score
      FROM candidates
      ORDER BY doc <=> query_vector, score DESC, created_at, id
      LIMIT $2`;
     const rows = await promisifyAll<SimilarChunkRow>(conn, sql, [url, limit, query]);
-    return eligibleRecord('index:' + url, identity)
-      ? rows.map(row => ({ ...row, score: boundedCosine(row.score) }))
+    return !isQuarantined(url) && eligibleRecord('index:' + url, identity)
+      ? rows.map(row => ({ ...row, provenance, score: boundedCosine(row.score) }))
       : [];
   });
 }
@@ -233,8 +293,9 @@ export async function getAllChunksByUrl(
   opts?: { correlationId?: string }
 ): Promise<Omit<SimilarChunkRow, 'score'>[]> {
   requireRetention();
-  const identity = await eligibleIndex(url);
-  if (!identity) return [];
+  const document = await eligibleIndex(url);
+  if (!document) return [];
+  const identity = document.content_hash;
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
 
@@ -243,12 +304,18 @@ export async function getAllChunksByUrl(
     'db.getAllChunksByUrl',
     async () =>
       pool.withConnection(async conn => {
-        const sql = `SELECT id, text, section_path
+        const sql = `SELECT id, text, section_path, provenance, embedding IS NOT NULL AS embedded
          FROM chunks
          WHERE url = $1
          ORDER BY created_at ASC, rowid ASC`;
         const rows = await promisifyAll<Omit<SimilarChunkRow, 'score'>>(conn, sql, [url]);
-        return eligibleRecord('index:' + url, identity) ? rows : [];
+        if (isQuarantined(url) || !eligibleRecord('index:' + url, identity)) return [];
+        return rows.map(row => {
+          const provenance = parseProvenance(row.provenance);
+          if (!provenance || !decide(identity!, provenance).retain)
+            throw new Error('unverified_record');
+          return { ...row, provenance };
+        });
       })
   );
 }

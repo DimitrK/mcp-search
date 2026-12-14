@@ -14,7 +14,8 @@ export async function runSchema(db: DuckDbDatabaseLike): Promise<void> {
          last_modified TEXT,
          last_crawled TIMESTAMP,
          content_hash TEXT,
-         metadata JSON
+         metadata JSON,
+         provenance JSON
        );`
     );
     const metadataColumn = await promisifyAll(
@@ -47,10 +48,16 @@ export async function runSchema(db: DuckDbDatabaseLike): Promise<void> {
          tokens INTEGER NOT NULL,
          embedding FLOAT[${embeddingDim}],
          created_at TIMESTAMP DEFAULT now(),
-         updated_at TIMESTAMP DEFAULT now()
+         updated_at TIMESTAMP DEFAULT now(),
+         provenance JSON
        );`
     );
+    await promisifyRun(conn, 'ALTER TABLE documents ADD COLUMN IF NOT EXISTS provenance JSON');
+    await promisifyRun(conn, 'ALTER TABLE chunks ADD COLUMN IF NOT EXISTS provenance JSON');
     await promisifyRun(conn, `CREATE INDEX IF NOT EXISTS chunks_url_idx ON chunks(url);`);
+
+    // DuckDB cannot always replay legacy ALTERs after an abrupt shutdown.
+    await promisifyRun(conn, 'CHECKPOINT');
 
     // Note: VSS extension in DuckDB uses table functions (vss_match, array_cosine_similarity)
     // instead of indexes for similarity search. No VSS index creation needed.

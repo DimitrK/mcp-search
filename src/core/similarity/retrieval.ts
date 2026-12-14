@@ -1,4 +1,4 @@
-import type { QueryResult as Entry } from '../../mcp/results/contract';
+import type { QueryResult } from '../../mcp/results/contract';
 import type { RelevantChunkType } from '../../mcp/schemas';
 import { checkDeadline, Settlement, settleQueryBatch } from '../security/budget';
 export { settleEvidence } from './evidence';
@@ -49,8 +49,11 @@ export function resolveQuery(
   semantic: SemanticChunk[] | undefined,
   eligible: RelevantChunkType[] | undefined,
   max: number,
-  unconfigured = false
-): Entry {
+  {
+    isUnconfigured = false,
+    unembedded,
+  }: { isUnconfigured?: boolean; unembedded?: ReadonlySet<string> } = {}
+): QueryResult {
   if (!eligible) return { query, ...outcomes.stopped, results: [] };
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   const lexical = eligible.filter(chunk => {
@@ -58,26 +61,45 @@ export function resolveQuery(
     const text = chunk.text.toLowerCase();
     return terms.some(term => text.includes(term));
   });
-  // An unconfigured index cannot establish absence, even on a 304.
-  if (unconfigured && !lexical.length)
+  // A completed ranking over a prefix is still an incomplete search.
+  // Keep the method that actually ran and qualify the individual miss.
+  if (
+    !semantic?.length &&
+    !lexical.length &&
+    (isUnconfigured || !eligible.length || unembedded?.size)
+  ) {
+    const partial = !isUnconfigured && !!unembedded?.size && unembedded.size < eligible.length;
     return {
       query,
       outcome: 'not_attempted',
-      method: 'lexical',
-      note: 'embedding_unavailable',
-      warnings: ['embedding_unavailable'],
+      method: partial && semantic ? 'hybrid' : 'lexical',
+      note: partial ? 'semantic_coverage_partial' : 'embedding_unavailable',
+      ...((!partial || !semantic) && { warnings: ['embedding_unavailable'] }),
       results: [],
     };
+  }
   const state = semantic === undefined ? 'unavailable' : semantic.length ? 'hit' : 'miss';
   const row = outcomes[state][lexical.length ? 'hit' : 'miss'];
   // Semantic rank and scores take precedence, even for an overlapping hit.
   // Keep provenance through the merge, but omit it from the public chunk schema.
   const seen = new Set<string>();
-  const results = (semantic ?? []).map(({ sourceChunkIds, ...chunk }) => {
+  const ranked = (semantic ?? []).map(({ sourceChunkIds, ...chunk }) => {
     seen.add(chunk.id);
     for (const id of sourceChunkIds ?? []) seen.add(id);
     return chunk;
   });
+  // A full semantic top-k must not crowd out the only literal evidence in
+  // the unindexed portion. Order this tier before applying the result cap.
+  const results: RelevantChunkType[] = [];
+  if (ranked.length && unembedded) {
+    for (const chunk of lexical) {
+      if (results.length >= max) break;
+      if (!unembedded.has(chunk.id) || seen.has(chunk.id)) continue;
+      seen.add(chunk.id);
+      results.push({ ...chunk, score: 0.5 });
+    }
+  }
+  results.push(...ranked);
   for (const chunk of lexical) {
     if (results.length >= max) break;
     if (seen.has(chunk.id)) continue;
@@ -92,7 +114,22 @@ export function resolveQuery(
   };
 }
 
-export function allPathsMissed(entries: Entry[]) {
+export function retrievalMethod(entries: QueryResult[]): QueryResult['method'] {
+  const methods = new Set(entries.flatMap(entry => (entry.method ? [entry.method] : [])));
+  return methods.size > 1 ? 'hybrid' : methods.values().next().value;
+}
+
+export function retrievalCoverage(
+  method: QueryResult['method'],
+  totalChunks: number,
+  embeddedChunks: number
+) {
+  const semanticCoverage =
+    embeddedChunks === 0 ? 'none' : embeddedChunks === totalChunks ? 'full' : 'partial';
+  return { method, semanticCoverage, totalChunks, embeddedChunks };
+}
+
+export function allPathsMissed(entries: QueryResult[]) {
   return (
     entries.length > 0 && entries.every(e => e.outcome === 'no_match' && e.method === 'hybrid')
   );

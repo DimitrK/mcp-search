@@ -1,3 +1,4 @@
+import { guardDelivery } from '../transport/deliveryGuard';
 import { onCapabilityChange } from '../core/security/capabilityEvents';
 import { capabilityState, retryBrowserProbe } from '../core/security/capabilities';
 import { withCall, checkDeadline } from '../core/security/budget';
@@ -167,8 +168,9 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
           throw new McpError(ErrorCode.MethodNotFound, 'unknown_tool', { recovery: 'none' });
       }
     }, extra?.signal);
+    // The literal-find fast path and outer timeout return separately without index claims.
     if (!isPublished(result)) return withCall(async () => failure(undefined));
-    return result;
+    return guardDelivery(result, failure);
   } catch (error) {
     childLogger.error({ error, tool: request.params.name }, 'Tool call failed');
     if (error instanceof ZodError) {

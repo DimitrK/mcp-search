@@ -1,5 +1,13 @@
+import { checkDocument, withEmbeddingSource } from '../security/persistence';
+import { requireDecision } from '../security/provenance';
 import { validateVector } from './validateVector';
-import { admittedIndexDimension, flows, hasDecision, eligibleRecord } from '../security/policy';
+import {
+  admittedIndexDimension,
+  flows,
+  hasDecision,
+  eligibleRecord,
+  indexGeneration,
+} from '../security/policy';
 import { checkDeadline, withCall, scope } from '../security/budget';
 import { ControlError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
@@ -22,21 +30,27 @@ function requireIndex() {
   if (!flows().embed || !flows().retain) throw new ControlError('disclosure_denied');
 }
 
-// Zero denotes an admitted document without a ranking model. A missing
-// admission must never trigger a read of retained text.
+// Only load shared lexical rows for an admitted index with missing vectors
+// or no verified model. A fully configured batch keeps its ranking-only cost.
 export async function unconfiguredChunks(url: string, opts?: { correlationId?: string }) {
-  if (!flows().embed || !hasDecision('index:' + url) || admittedIndexDimension(url) !== 0) return;
+  if (!flows().embed || !hasDecision('index:' + url)) return;
+  const generation = indexGeneration(url);
+  if (!generation || (generation.dimension && !generation.incomplete)) return;
   const rows = await getAllChunksByUrl(url, opts);
   requireIndex();
   const { budget } = scope();
   budget.charge('chunks', rows.length);
-  return rows.map(({ id, text, section_path }) => {
+  const unembedded = new Set<string>();
+  const eligible = rows.map(({ id, text, section_path, embedded }) => {
+    if (!generation.dimension || !embedded) unembedded.add(id);
     budget.charge('textBytes', textBytes(text) + textBytes(section_path));
     return { id, text, sectionPath: section_path?.split('|') };
   });
+  return { eligible, unembedded, embeddedChunks: rows.length - unembedded.size };
 }
 
 export interface StoreWithEmbeddingsOptions {
+  maxEmbeddedChunks?: number;
   correlationId?: string;
   document?: Omit<DocumentRow, 'url' | 'last_crawled'>;
 }
@@ -64,6 +78,11 @@ export class EmbeddingIntegrationService {
   ): Promise<void> {
     return withCall(async () => {
       requireIndex();
+      checkDocument(url);
+      const hash = opts?.document?.content_hash ?? chunks[0]?.provenance?.contentHash ?? '';
+      requireDecision(hash, opts?.document?.provenance, true);
+      for (const chunk of chunks)
+        if (chunk.provenance) requireDecision(hash, chunk.provenance, true);
       if (chunks.length === 0) {
         this.log.debug({}, 'No chunks to process, skipping embedding generation');
         await replaceChunksForUrl(url, [], opts);
@@ -82,17 +101,18 @@ export class EmbeddingIntegrationService {
           'Starting embedding generation and storage'
         );
 
-        // Step 1: Generate embeddings for all chunk texts
+        // A bounded prefix gets vectors. The paid lexical rows stay in document order.
         // Snapshot the paid representation before handing control to the provider.
         const chunkRows = prepareEmbeddingRows(chunks);
-        const chunkTexts = chunkRows.map(chunk => chunk.text);
+        const selected = chunkRows.slice(0, opts?.maxEmbeddedChunks);
+        const chunkTexts = selected.map(chunk => chunk.text);
         let embeddings: number[][];
 
         try {
           embeddings = await withTiming(
             log,
             'embedding-integration.embed',
-            () => this.embeddingProvider.embed(chunkTexts),
+            () => withEmbeddingSource(url, () => this.embeddingProvider.embed(chunkTexts)),
             {
               chunkCount: chunkTexts.length,
               provider: this.embeddingProvider.getModelName(),
@@ -106,7 +126,7 @@ export class EmbeddingIntegrationService {
         const modelName = this.embeddingProvider.getModelName();
         const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
 
-        chunkRows.forEach((row, index) => {
+        selected.forEach((row, index) => {
           validateVector(embeddings[index], dimension);
           row.embedding = embeddings[index];
         });
@@ -161,12 +181,15 @@ export class EmbeddingIntegrationService {
           const document = await getDocument(url, { includeDimension: true });
           requireIndex();
           if (!eligibleRecord(key, document?.content_hash)) return [];
+          if (document?.provenance)
+            requireDecision(document.content_hash!, document.provenance, true);
           if (admittedIndexDimension(url) === 0) throw new EmbeddingError('embedding_unavailable');
           const dimension = document?.embeddingDimension;
-          const queryEmbeddings =
+          const queryEmbeddings = await withEmbeddingSource(url, () =>
             dimension === undefined
-              ? await this.embeddingProvider.embed([queryText], 1)
-              : await this.embeddingProvider.embed([queryText], 1, dimension);
+              ? this.embeddingProvider.embed([queryText], 1)
+              : this.embeddingProvider.embed([queryText], 1, dimension)
+          );
           validateVector(queryEmbeddings[0], dimension);
           if (!eligibleRecord(key, document?.content_hash)) return [];
           queryEmbedding = queryEmbeddings[0];
