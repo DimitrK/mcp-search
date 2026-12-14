@@ -1,3 +1,4 @@
+import { inspectOutbound } from '../../security/outbound/inspector';
 import { validateVector } from '../validateVector';
 import { chargeEmbeddingBatch } from '../../content/chunkBudget';
 import { EmbeddingProvider, EmbeddingProviderConfig } from '../embeddingProvider';
@@ -86,6 +87,9 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
       const { budget } = scope();
       requireLimit(texts.length <= budget.remaining('embeddingInputs'));
       const log = createChildLogger(generateCorrelationId());
+      // Direct provider calls may not have a document source. Check the
+      // complete operation before the first of multiple HTTP submissions.
+      if (texts.length > this.batchSize) inspectOutbound(texts, log);
       const results: number[][] = [];
       for (const batch of this.createBatches(texts)) {
         const batchResult = await withTiming(log, 'embedding.batch', () =>

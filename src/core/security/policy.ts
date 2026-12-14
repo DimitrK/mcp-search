@@ -1,3 +1,5 @@
+import { inspectOutbound } from './outbound/inspector';
+import { logger } from '../../utils/logger';
 import { checkEmbeddingSource } from './persistence';
 import { capabilityChanged } from './capabilityEvents';
 import { lookup } from 'node:dns';
@@ -338,11 +340,13 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
       // The slot and every enclosing budget must admit the same POST, retries included.
       admit = () => {
         checkEmbeddingSource();
+        inspectOutbound(inputs, logger);
         budget.submitEmbedding(inputs.length, prefix);
       };
     } else {
       const parsed = tavily.safeParse(data);
       if (!parsed.success) deny();
+      inspectOutbound([parsed.data.query], logger);
       admit = () => budget.queries(parsed.data.query);
     }
     body = JSON.stringify(data);
@@ -372,6 +376,9 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
       deny();
     if (op === 'brave') headers['X-Subscription-Token'] = env.SEARCH_ENGINE_API_KEY!;
     headers.Accept = 'application/json';
+    // Only the decoded query is supplied by the caller. The operation's
+    // authentication fields are independently bound to the deployment.
+    inspectOutbound([params.q], logger);
     admit = () => budget.queries(params.q);
     target.search = url.search;
   }

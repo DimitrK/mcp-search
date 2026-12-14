@@ -1,3 +1,5 @@
+import { inspectOutbound } from './outbound/inspector';
+import { logger } from '../../utils/logger';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContext, Page } from 'playwright';
 import { BlockedAddressError } from './publicHttpUrl';
@@ -6,7 +8,7 @@ import type { LookupFunction } from 'node:net';
 import { Writable, Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
-import { ControlError, HttpStatusError, UrlInputError } from '../errors';
+import { CredentialDetectedError, ControlError, HttpStatusError, UrlInputError } from '../errors';
 import {
   browserRequest,
   claimNavigation,
@@ -143,6 +145,8 @@ export async function publicRequest(
 async function followRedirects(url: URL, headers: Record<string, string>, browser: boolean) {
   for (let hop = 0; ; hop++) {
     if (browser && hop > 0) browserRequest();
+    // Both browser and HTTP requests are rebuilt here, including each redirect.
+    inspectOutbound([url.href, ...Object.values(headers)], logger);
     const response = await exchange({
       url,
       method: 'GET',
@@ -194,13 +198,16 @@ export function serviceRequest(
 export async function guardBrowserRoutes(context: BrowserContext, userAgent: string) {
   const { budget } = scope();
   let failure: unknown;
+  const fail = (error: unknown) => {
+    if (!(failure instanceof CredentialDetectedError)) failure = error;
+  };
   let redirect: URL | undefined;
   let expected: string | undefined;
   const requestUrl = (target: string) => new URL(target).href.split('#')[0];
   context.on('page', page => {
     // One untrusted tab per operation. The image decoder runs in a separate context.
     if (context.pages().length > 1) {
-      failure = new ControlError('limit_exceeded');
+      fail(new ControlError('limit_exceeded'));
       void page.close().catch(() => {});
     }
   });
@@ -215,9 +222,11 @@ export async function guardBrowserRoutes(context: BrowserContext, userAgent: str
         (async () => {
           try {
             browserRequest();
-            failure = new BlockedAddressError();
+            // Never connect a socket or relay frames, even in observe mode.
+            inspectOutbound([socket.url()], logger);
+            fail(new BlockedAddressError());
           } catch (error) {
-            failure = error;
+            fail(error);
           }
           await socket.close().catch(() => {});
         })()
@@ -234,6 +243,8 @@ export async function guardBrowserRoutes(context: BrowserContext, userAgent: str
           try {
             check();
             const request = route.request();
+            // No Playwright continuation, request body, cookie or custom header
+            // escapes. Only the two values copied below can reach the HTTP client.
             if (request.method() !== 'GET') {
               browserRequest();
               return await route.abort();
@@ -291,7 +302,7 @@ export async function guardBrowserRoutes(context: BrowserContext, userAgent: str
               error instanceof BlockedAddressError ||
               error instanceof UrlInputError
             )
-              failure = error;
+              fail(error);
             await route.abort().catch(() => {});
           }
         })()

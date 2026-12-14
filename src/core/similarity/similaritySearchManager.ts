@@ -1,4 +1,11 @@
-import { resolveQuery, retrievalCoverage, retrievalMethod, settleQueries } from './retrieval';
+import { inspectOutbound } from '../security/outbound/inspector';
+import {
+  rethrowCredentialDenial,
+  resolveQuery,
+  retrievalCoverage,
+  retrievalMethod,
+  settleQueries,
+} from './retrieval';
 import { RelevantChunkMapper } from './mappers/relevantChunkMapper';
 import { flows, indexGeneration } from '../security/policy';
 import { textBytes } from '../content/textBytes';
@@ -11,7 +18,7 @@ import {
   type Budget,
 } from '../security/budget';
 import { TimeoutError, NetworkError, DatabaseError } from '../../mcp/errors';
-import { ControlError, HttpStatusError } from '../errors';
+import { ControlError, CredentialDetectedError, HttpStatusError } from '../errors';
 import type pino from 'pino';
 import { getEnvironment } from '../../config/environment';
 import {
@@ -287,6 +294,7 @@ export class SimilaritySearchManager {
 
         return consolidatedResults;
       } catch (error) {
+        if (error instanceof CredentialDetectedError) throw error;
         const classifiedError = this.classifyError(error);
 
         childLogger.warn(
@@ -328,6 +336,8 @@ export class SimilaritySearchManager {
       const { budget } = scope();
       if (queries.length > 1) budget.validateQueryShape(queries);
       else budget.validateQueries(queries);
+      queries = [...queries];
+      inspectOutbound(queries, this.logger);
       const concurrency = Math.min(
         options.concurrency ?? budget.limits.concurrency,
         budget.limits.concurrency
@@ -363,7 +373,8 @@ export class SimilaritySearchManager {
               if (shared?.embeddedChunks) {
                 try {
                   attempts[i] = await this.searchSimilar(url, query, maxResults, options, true);
-                } catch {
+                } catch (error) {
+                  if (error instanceof CredentialDetectedError) throw error;
                   checkDeadline();
                 }
               }
@@ -380,6 +391,7 @@ export class SimilaritySearchManager {
             },
             concurrency
           );
+          rethrowCredentialDenial(settled);
           if (shared && generation !== indexGeneration(url))
             throw new DatabaseError('index_invalidated');
           const outcomes = settled.map((entry, i) =>

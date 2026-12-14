@@ -69,6 +69,7 @@ describe('SimilaritySearchManager', () => {
       EMBEDDING_SERVER_API_KEY: 'test-embedding-api-key',
       EMBEDDING_MODEL_NAME: 'text-embedding-ada-002',
       EMBEDDING_BATCH_SIZE: 8,
+      OUTBOUND_INSPECTION_MODE: 'observe',
       NODE_ENV: 'test',
       SEARCH_PROVIDER: 'google',
       SEARCH_ENGINE_API_KEY: 'test-google-key',

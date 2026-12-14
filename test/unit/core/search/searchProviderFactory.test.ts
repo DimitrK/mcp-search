@@ -24,6 +24,7 @@ const baseEnv: Environment = {
   ENABLE_SIMILARITY_SEARCH: 'true',
   VECTOR_DB_MODE: 'inline',
   VECTOR_DB_RESTART_ON_CRASH: undefined,
+  OUTBOUND_INSPECTION_MODE: 'observe',
   NODE_ENV: 'test',
 };
 

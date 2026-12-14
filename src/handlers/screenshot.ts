@@ -1,3 +1,4 @@
+import { inspectOutbound } from '../core/security/outbound/inspector';
 import { withBrowser, capabilityState } from '../core/security/capabilities';
 import { withPage, scope } from '../core/security/budget';
 import { ControlError } from '../core/errors';
@@ -119,6 +120,7 @@ export async function handleScreenshot(args: unknown, logger: pino.Logger) {
     if (!capabilityState().capabilities.screenshots)
       return failure(undefined, { code: 'capability_unavailable' });
     try {
+      inspectOutbound([input.url], logger);
       const requestedUrl = assertPublicHttpUrl(input.url);
       return await withPage(() =>
         withBrowser(async browser => {

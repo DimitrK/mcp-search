@@ -28,7 +28,7 @@ import {
 import { extractWithRaw } from './extractors/rawExtractor';
 import type { ExtractionResult, ExtractorOptions } from './types/extraction';
 import { createChildLogger, generateCorrelationId, withTiming } from '../../utils/logger';
-import { BrowserFailureError, ControlError } from '../errors';
+import { BrowserFailureError, ControlError, CredentialDetectedError } from '../errors';
 import { TimeoutError, ExtractionError } from '../../mcp/errors';
 
 export const JS_HEAVY_HOSTS = [
@@ -107,7 +107,11 @@ async function runExtractors(
         };
       }
     } catch (cause) {
-      if (cause instanceof ControlError && cause.reason === 'limit_exceeded') throw cause;
+      if (
+        cause instanceof CredentialDetectedError ||
+        (cause instanceof ControlError && cause.reason === 'limit_exceeded')
+      )
+        throw cause;
       browserError = cause;
       logger.warn({ cause }, 'Browser extraction failed');
     }
@@ -206,6 +210,7 @@ async function isolated(
               error => {
                 if (
                   ('spa' in job && job.spa) ||
+                  error instanceof CredentialDetectedError ||
                   (error instanceof ControlError && error.reason === 'limit_exceeded')
                 )
                   reject(error);
