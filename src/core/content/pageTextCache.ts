@@ -23,7 +23,7 @@ export interface PageText {
   responseBytes?: { title: number; metadata: number };
 }
 
-type Snapshot = PageText & { bytes: number; provenance: Provenance };
+type Snapshot = PageText & { bytes: number; provenance: Provenance; fallback: boolean };
 const pages = new Map<string, Snapshot>();
 let deployment: ReturnType<typeof getEnvironment> | undefined;
 function permitted() {
@@ -40,13 +40,19 @@ const maxPages = 64;
 const maxBytes = 16 * 1024 * 1024;
 let cachedBytes = 0;
 
-function forgetPageText(url: string, replacementHash?: string) {
+function forgetPageText(url: string) {
   const page = pages.get(url);
-  if (!page || page.provenance.contentHash === replacementHash) return;
+  if (!page) return;
   cachedBytes -= page.bytes;
   pages.delete(url);
 }
 onRecordInvalidated(forgetPageText);
+
+// A 304 validates the committed index, never a later extraction whose
+// embedding or write failed. The next find must fetch its own offsets.
+export function discardFallbackPageText(url: string) {
+  if (pages.get(url)?.fallback) forgetPageText(url);
+}
 
 export function getPageText(url: string): Snapshot | undefined {
   if (!permitted()) return;
@@ -89,18 +95,18 @@ export function preparePageText(url: string, extraction: ExtractionResult, metad
   }
   return {
     page: withProvenance(page, provenance),
-    publish: () => {
-      if (getEnvironment() === owner) publishPageText(url, page, provenance);
+    publish: (fallback = false) => {
+      if (getEnvironment() === owner) publishPageText(url, page, provenance, fallback);
     },
   };
 }
 
-function publishPageText(url: string, page: PageText, provenance: Provenance) {
+function publishPageText(url: string, page: PageText, provenance: Provenance, fallback: boolean) {
   checkDocument(url);
   if (!permitted()) return;
   assertDirectoryScope();
-  forgetPageText(url);
-  reconcileDocument(url, provenance.contentHash);
+  if (fallback) forgetPageText(url);
+  else reconcileDocument(url, provenance.contentHash);
   if (!provenance.retain) return;
   const bytes = textBytes(page);
   if (bytes > maxBytes) return;
@@ -109,7 +115,7 @@ function publishPageText(url: string, page: PageText, provenance: Provenance) {
     bytes,
     responseBytes: { title: textBytes(page.metadata.title), metadata: textBytes(page.metadata) },
   });
-  const record = { ...snapshot, provenance };
+  const record = { ...snapshot, provenance, fallback };
   Object.freeze(snapshot.responseBytes);
   for (const heading of snapshot.headings) Object.freeze(heading);
   Object.freeze(snapshot.headings);

@@ -19,6 +19,7 @@ import {
   hasDecision,
   invalidateRecord,
   invalidateIndexes,
+  reconcileDocument,
 } from '../../security/policy';
 import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './connection';
 import type pino from 'pino';
@@ -151,9 +152,11 @@ export async function replaceChunksForUrl(
   if (deployment === getEnvironment()) {
     checkDocument(url);
     if (recreated) invalidateIndexes();
+    reconcileDocument(url, identity);
     // A standalone schema installation does not attest to the model that
     // produced these rows. Keep document access separate from ranking.
-    admitRecord('index:' + url, identity, opts?.embeddingConfig ? dimension : 0);
+    const incomplete = !rows.size || [...rows.values()].some(row => row.embedding === null);
+    admitRecord('index:' + url, identity, opts?.embeddingConfig ? dimension : 0, incomplete);
   }
 }
 

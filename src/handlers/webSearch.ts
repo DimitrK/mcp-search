@@ -318,6 +318,7 @@ export async function handleWebSearch(
               query,
               occurrence,
               source: normalizeUrl(item.link),
+              preferFirst: item.retrieval?.semanticCoverage === 'partial',
               chunks: refs.relevantChunks,
               truncate: () => {
                 item.truncated = true;

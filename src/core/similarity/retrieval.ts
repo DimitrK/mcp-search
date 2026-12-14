@@ -59,16 +59,23 @@ export function resolveQuery(
     const text = chunk.text.toLowerCase();
     return terms.some(term => text.includes(term));
   });
-  // An unconfigured index cannot establish absence, even on a 304.
-  if (unconfigured && !lexical.length)
+  // A completed ranking over a prefix is still an incomplete search.
+  // Keep the method that actually ran and qualify the individual miss.
+  if (
+    !semantic?.length &&
+    !lexical.length &&
+    (unconfigured || !eligible.length || unembedded?.size)
+  ) {
+    const partial = !unconfigured && !!unembedded?.size && unembedded.size < eligible.length;
     return {
       query,
       outcome: 'not_attempted',
-      method: 'lexical',
-      note: 'embedding_unavailable',
-      warnings: ['embedding_unavailable'],
+      method: partial && semantic ? 'hybrid' : 'lexical',
+      note: partial ? 'semantic_coverage_partial' : 'embedding_unavailable',
+      ...((!partial || !semantic) && { warnings: ['embedding_unavailable'] }),
       results: [],
     };
+  }
   const state = semantic === undefined ? 'unavailable' : semantic.length ? 'hit' : 'miss';
   const row = outcomes[state][lexical.length ? 'hit' : 'miss'];
   // Semantic rank and scores take precedence, even for an overlapping hit.
@@ -81,12 +88,15 @@ export function resolveQuery(
   });
   // A full semantic top-k must not crowd out the only literal evidence in
   // the unindexed portion. Order this tier before applying the result cap.
-  const results: RelevantChunkType[] = lexical
-    .filter(chunk => ranked.length && unembedded?.has(chunk.id) && !seen.has(chunk.id))
-    .map(chunk => {
+  const results: RelevantChunkType[] = [];
+  if (ranked.length && unembedded) {
+    for (const chunk of lexical) {
+      if (results.length >= max) break;
+      if (!unembedded.has(chunk.id) || seen.has(chunk.id)) continue;
       seen.add(chunk.id);
-      return { ...chunk, score: 0.5 };
-    });
+      results.push({ ...chunk, score: 0.5 });
+    }
+  }
   results.push(...ranked);
   for (const chunk of lexical) {
     if (results.length >= max) break;
@@ -113,7 +123,7 @@ export function retrievalCoverage(
   embeddedChunks: number
 ) {
   const semanticCoverage =
-    embeddedChunks === 0 ? 'none' : embeddedChunks < totalChunks ? 'partial' : 'full';
+    embeddedChunks === 0 ? 'none' : embeddedChunks === totalChunks ? 'full' : 'partial';
   return { method, semanticCoverage, totalChunks, embeddedChunks };
 }
 

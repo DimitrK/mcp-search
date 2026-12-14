@@ -1,7 +1,13 @@
 import { checkDocument, withEmbeddingSource } from '../security/persistence';
 import { requireDecision } from '../security/provenance';
 import { validateVector } from './validateVector';
-import { admittedIndexDimension, flows, hasDecision, eligibleRecord } from '../security/policy';
+import {
+  admittedIndexDimension,
+  flows,
+  hasDecision,
+  eligibleRecord,
+  indexGeneration,
+} from '../security/policy';
 import { checkDeadline, withCall, scope } from '../security/budget';
 import { ControlError } from '../errors';
 import { EmbeddingProvider } from './embeddingProvider';
@@ -24,18 +30,23 @@ function requireIndex() {
   if (!flows().embed || !flows().retain) throw new ControlError('disclosure_denied');
 }
 
-// Zero denotes an admitted document without a ranking model. A missing
-// admission must never trigger a read of retained text.
+// Only load shared lexical rows for an admitted index with missing vectors
+// or no verified model. A fully configured batch keeps its ranking-only cost.
 export async function unconfiguredChunks(url: string, opts?: { correlationId?: string }) {
-  if (!flows().embed || !hasDecision('index:' + url) || admittedIndexDimension(url) !== 0) return;
+  if (!flows().embed || !hasDecision('index:' + url)) return;
+  const generation = indexGeneration(url);
+  if (!generation || (generation.dimension && !generation.incomplete)) return;
   const rows = await getAllChunksByUrl(url, opts);
   requireIndex();
   const { budget } = scope();
   budget.charge('chunks', rows.length);
-  return rows.map(({ id, text, section_path }) => {
+  const unembedded = new Set<string>();
+  const eligible = rows.map(({ id, text, section_path, embedded }) => {
+    if (!generation.dimension || !embedded) unembedded.add(id);
     budget.charge('textBytes', textBytes(text) + textBytes(section_path));
     return { id, text, sectionPath: section_path?.split('|') };
   });
+  return { eligible, unembedded, embeddedChunks: rows.length - unembedded.size };
 }
 
 export interface StoreWithEmbeddingsOptions {

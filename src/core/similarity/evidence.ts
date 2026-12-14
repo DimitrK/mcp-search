@@ -134,6 +134,7 @@ export function settleEvidence(rows: Evidence[], capacity: Capacity) {
 }
 
 interface Group {
+  preferFirst?: boolean;
   occurrence: number;
   query: string;
   source: string;
@@ -149,12 +150,17 @@ export function deliverEvidence<T>(
   owners: (Budget | undefined)[],
   compact: (occurrence: number, omitEvidence: boolean) => T
 ) {
-  const rows = groups.flatMap(({ occurrence, query, source, chunks, truncate }) =>
-    chunks.map(chunk => ({
+  const rows = groups.flatMap(({ occurrence, query, source, chunks, truncate, preferFirst }) =>
+    chunks.map((chunk, index) => ({
       query,
       source,
       occurrence,
-      score: chunk.score ?? 0,
+      // Tie the leading literal hit with this source's best score. Stable
+      // allocation preserves its position without changing any public score.
+      score:
+        preferFirst && index === 0
+          ? Math.max(...chunks.map(row => row.score ?? 0))
+          : chunk.score ?? 0,
       text: chunk.text,
       chunk,
       truncate,

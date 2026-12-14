@@ -1,17 +1,20 @@
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { DuckDBInstance } from '@duckdb/node-api';
+import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { clearEnvironmentCache, getDatabasePath } from '../../src/config/environment';
 import * as http from '../../src/core/content/httpContentFetcher';
 import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPersist';
 import { getPageText } from '../../src/core/content/pageTextCache';
+import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
+import { GoogleClient } from '../../src/core/search/googleClient';
 import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
 import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
 import * as store from '../../src/core/vector/store';
 import { promisifyAll } from '../../src/core/vector/store/connection';
 import { closeGlobalPool, getPool } from '../../src/core/vector/store/pool';
 import { handleReadFromPage } from '../../src/handlers/readFromPage';
+import { handleWebSearch } from '../../src/handlers/webSearch';
 import { createLogger } from '../../src/utils/logger';
 import { sha256Hex } from '../../src/utils/contentHash';
 
@@ -87,6 +90,304 @@ async function restart() {
   expect(result.pid).not.toBe(process.pid);
   return result;
 }
+
+test('round 2 #1 rejects a same-hash replacement during 304 ranking', async () => {
+  await index();
+  jest.mocked(http.fetchUrl).mockResolvedValue(unchanged);
+  jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockImplementationOnce(async () => {
+    await store.replaceChunksForUrl(url, [{ ...chunk, embedding: null }], {
+      document: { content_hash: sha256Hex(text), etag: 'v1' },
+      embeddingConfig: config,
+    });
+    return [[1, 0]];
+  });
+  const result = await read({ query: 'missing' });
+  expect(await store.getAllChunksByUrl(url)).toMatchObject([{ embedded: false }]);
+  expect(result).toHaveProperty('error');
+  expect(result).not.toHaveProperty('retrieval');
+});
+
+test('round 2 #2 sole unembedded hit survives source allocation', async () => {
+  process.env.ALLOW_SEARCH_DISCLOSURE = 'true';
+  clearEnvironmentCache();
+  const ranked = Array.from({ length: 5 }, (_, i) => ({
+    id: 'ranked' + i,
+    text: 'garden '.repeat(130) + i,
+    section_path: 'Section ' + i,
+    tokens: 230,
+    embedding: [1, 0],
+  }));
+  await store.replaceChunksForUrl(
+    url,
+    [...ranked, { id: 'last', text: 'saffron', tokens: 2, embedding: null }],
+    { document: { etag: 'v1' }, embeddingConfig: config }
+  );
+  jest.mocked(http.fetchUrl).mockResolvedValue(unchanged);
+  jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockResolvedValue([[1, 0]]);
+  const result = await read({ query: 'saffron', maxResults: 6 });
+  const entry = result.queries[0];
+  expect(entry.note).toBe('truncated');
+  expect(entry.results[0]).toMatchObject({ id: 'last', text: 'saffron', score: 0.5 });
+  expect(entry.results[1].score).toBe(1);
+  const search = jest.spyOn(GoogleClient.prototype, 'search');
+  for (const query of ['saffron', 'missing']) {
+    search.mockResolvedValueOnce({
+      queries: [
+        {
+          query,
+          result: {
+            provider: 'google',
+            items: [
+              { title: 'Flowers', link: url, displayLink: url, formattedUrl: url, snippet: '' },
+            ],
+          },
+        },
+      ],
+    });
+    if (query === 'missing')
+      jest.mocked(HttpEmbeddingProvider.prototype.embed).mockResolvedValue([[0, 1]]);
+    const response = await handleWebSearch({ query }, logger);
+    const item = JSON.parse(response.content[0].text).queries[0].result.items[0];
+    expect(item.retrieval.semanticCoverage).toBe('partial');
+    if (query === 'missing') expect(item.retrieval.outcome).toBe('not_attempted');
+    else
+      expect(item.inPageMatchingReferences.relevantChunks[0]).toMatchObject({
+        text: 'saffron',
+        score: 0.5,
+      });
+  }
+});
+
+test('round 2 #3 immediate find sees all 14 saffron matches after failed embedding', async () => {
+  const submit = jest
+    .spyOn(HttpEmbeddingProvider.prototype, 'embed')
+    .mockImplementation(async texts => texts.map(() => [1, 0]));
+  await read();
+  expect(await store.getDocument(url)).toMatchObject({ etag: 'v1' });
+  submit.mockRejectedValue(new Error('offline'));
+  jest.mocked(http.fetchUrl).mockResolvedValue({
+    ...body,
+    etag: 'v2',
+    bodyText: body.bodyText.replaceAll('marigold', 'saffron'),
+  });
+  const result = await read({ query: 'saffron' });
+  expect(result.queries[0]).toMatchObject({ outcome: 'lexical_match' });
+  expect(result.queries[0].results[0].text).toContain('saffron');
+  const find = { pattern: 'saffron' };
+  const immediate = await read({ find });
+  expect(immediate.totalMatches).toBe(14);
+  expect(http.fetchUrl).toHaveBeenCalledTimes(2);
+  expect(await store.getDocument(url)).toMatchObject({ etag: 'v1' });
+  jest.mocked(http.fetchUrl).mockResolvedValueOnce(unchanged);
+  const revalidated = await read();
+  expect(revalidated.queries[0].results[0].text).toContain('marigold');
+  expect(getPageText(url)).toBeUndefined();
+  const forced = await read({ find, forceRefresh: true });
+  expect(forced.totalMatches).toBe(14);
+  expect(immediate).toEqual(forced);
+});
+
+test('round 2 #4 direct partial batch merges the unembedded hit and reports coverage', async () => {
+  await store.replaceChunksForUrl(
+    url,
+    [
+      { ...chunk, embedding: [1, 0] },
+      { id: 'last', text: 'saffron', tokens: 2, embedding: null },
+    ],
+    { document: { etag: 'v1' }, embeddingConfig: config }
+  );
+  jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockResolvedValue([[1, 0]]);
+  const manager = (await SimilaritySearchManager.create(logger))!;
+  try {
+    const batch = await manager.searchMultiple(['saffron'], url, 2);
+    expect(batch.get('saffron')).toMatchObject([
+      { id: 'last', text: 'saffron', score: 0.5 },
+      { id: 'one', score: 1 },
+    ]);
+    expect(batch.attempts).toMatchObject([[{ id: 'one', score: 1 }]]);
+    expect(batch).toMatchObject({
+      retrieval: {
+        method: 'hybrid',
+        semanticCoverage: 'partial',
+        totalChunks: 2,
+        embeddedChunks: 1,
+      },
+      outcomes: [{ outcome: 'hybrid_match' }],
+    });
+  } finally {
+    await manager.close();
+  }
+});
+
+test('round 2 #5 same-text replacement evicts the old find title', async () => {
+  const page = (title: string) => ({
+    ...body,
+    bodyText:
+      '<html><head><title>' + title + '</title></head><body>' + body.bodyText + '</body></html>',
+  });
+  const find = { pattern: 'marigold' };
+  jest
+    .mocked(http.fetchUrl)
+    .mockResolvedValueOnce(page('Old title'))
+    .mockResolvedValue(page('New title'));
+  expect(await read({ find })).toMatchObject({ title: 'Old title', totalMatches: 14 });
+  const hash = sha256Hex(getPageText(url)!.text);
+  await store.replaceChunksForUrl(url, [{ ...chunk, embedding: [1, 0] }], {
+    document: { content_hash: hash, title: 'New title' },
+    embeddingConfig: config,
+  });
+  expect(await read({ find })).toMatchObject({ title: 'New title', totalMatches: 14 });
+  expect(http.fetchUrl).toHaveBeenCalledTimes(2);
+});
+
+test.each([0, 1])('round 2 #6 qualifies misses with %i of two vectors', async count => {
+  await store.replaceChunksForUrl(
+    url,
+    [
+      { ...chunk, embedding: count ? [1, 0] : null },
+      { id: 'last', text: 'saffron', tokens: 2, embedding: null },
+    ],
+    { document: { etag: 'v1' }, embeddingConfig: config }
+  );
+  jest.mocked(http.fetchUrl).mockResolvedValue(unchanged);
+  jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockResolvedValue([[0, 1]]);
+  const page = await read({ query: 'missing' });
+  expect(page.retrieval.semanticCoverage).toBe(count ? 'partial' : 'none');
+  expect(page.note ?? '').not.toContain('no_relevant_content');
+  expect(page.queries[0]).toMatchObject({
+    outcome: 'not_attempted',
+    note: count ? 'semantic_coverage_partial' : 'embedding_unavailable',
+    results: [],
+  });
+});
+
+test.each(['replace', 'upsert', 'delete'])(
+  'round 2 #8 failed %s commit preserves admission and find',
+  async action => {
+    await index();
+    await read({ find: { pattern: 'marigold' } });
+    const snapshot = getPageText(url);
+    expect(snapshot?.text).toContain('marigold');
+    const run = DuckDBConnection.prototype.run;
+    let rejected = false;
+    jest.spyOn(DuckDBConnection.prototype, 'run').mockImplementation(function (
+      this: DuckDBConnection,
+      sql,
+      ...params
+    ) {
+      if (sql === 'COMMIT') {
+        rejected = true;
+        return Promise.reject(new Error('commit failed'));
+      }
+      return run.call(this, sql, ...params);
+    });
+    const write =
+      action === 'replace'
+        ? index('replacement')
+        : action === 'upsert'
+          ? store.upsertDocument({ url, content_hash: 'replacement' })
+          : store.deleteDocument(url);
+    await expect(write).rejects.toThrow();
+    expect(rejected).toBe(true);
+    jest.mocked(DuckDBConnection.prototype.run).mockRestore();
+    expect(await physical('SELECT etag FROM documents')).toEqual([{ etag: 'v1' }]);
+    expect(getPageText(url)).toBe(snapshot);
+    expect(await store.getDocument(url)).toMatchObject({ etag: 'v1' });
+    expect(await store.getAllChunksByUrl(url)).toMatchObject([{ id: 'one', embedded: true }]);
+  }
+);
+
+test('round 2 #9 changed 200 clears both validators on the next request', async () => {
+  const validators = { etag: 'v1', lastModified: 'Mon, 01 Jan 2024 00:00:00 GMT' };
+  const fetch = jest
+    .mocked(http.fetchUrl)
+    .mockResolvedValueOnce({ ...body, ...validators })
+    .mockResolvedValue({ bodyText: 'replacement', statusCode: 200 });
+  await fetchAndPersistDocument(url);
+  await fetchAndPersistDocument(url);
+  expect(fetch.mock.calls[1][1]).toEqual(validators);
+  await fetchAndPersistDocument(url);
+  expect(fetch.mock.calls[2][1]?.etag).toBeFalsy();
+  expect(fetch.mock.calls[2][1]?.lastModified).toBeFalsy();
+  expect(await store.getDocument(url)).toMatchObject({ etag: null, last_modified: null });
+});
+
+function expectMissCoverage(
+  result: {
+    retrieval?: unknown;
+    note?: string;
+    queries?: { outcome?: string; note?: string }[];
+    outcomes?: { outcome?: string; note?: string }[];
+  },
+  total: number,
+  embedded: number
+) {
+  const full = total > 0 && embedded === total;
+  expect(result.retrieval).toMatchObject({
+    totalChunks: total,
+    embeddedChunks: embedded,
+    semanticCoverage: full ? 'full' : embedded ? 'partial' : 'none',
+  });
+  const entries = result.queries ?? result.outcomes;
+  expect(entries).toHaveLength(1);
+  if (full) {
+    expect(entries![0].outcome).toBe('no_match');
+    expect(result.note).toContain('no_relevant_content');
+  } else {
+    expect(entries![0].outcome).toBe('not_attempted');
+    expect(entries![0].note).not.toBe('no_match');
+    expect(result.note ?? '').not.toContain('no_relevant_content');
+  }
+}
+
+test('coverage property across every three-row vector mask on 304 and incomplete direct batches', async () => {
+  jest.mocked(http.fetchUrl).mockResolvedValue(unchanged);
+  jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockResolvedValue([[0, 1]]);
+  const manager = (await SimilaritySearchManager.create(logger))!;
+  try {
+    for (let mask = 0; mask < 8; mask++) {
+      const rows = ['one', 'two', 'three'].map((id, i) => ({
+        id,
+        text: id,
+        tokens: 1,
+        embedding: mask & (1 << i) ? [1, 0] : null,
+      }));
+      await store.replaceChunksForUrl(url, rows, {
+        document: { etag: 'v1', content_hash: 'same' },
+        embeddingConfig: config,
+      });
+      const count = rows.filter(row => row.embedding).length;
+      expectMissCoverage(await read({ query: 'missing' }), rows.length, count);
+      if (count < rows.length)
+        expectMissCoverage(await manager.searchMultiple(['missing'], url, 2), rows.length, count);
+    }
+  } finally {
+    await manager.close();
+  }
+});
+
+test.each([true, false])('coverage property for fresh reads with retention=%s', async retain => {
+  const paragraphs = ['first', 'second', 'third'].map(
+    id => '<p>The ' + id + ' flower in the garden is marigold.</p>'
+  );
+  jest
+    .mocked(http.fetchUrl)
+    .mockResolvedValue({ ...body, bodyText: '<article>' + paragraphs.join('') + '</article>' });
+  const submit = jest
+    .spyOn(HttpEmbeddingProvider.prototype, 'embed')
+    .mockImplementation(async texts => texts.map(t => (t === 'missing' ? [0, 1] : [1, 0])));
+  for (const count of [0, 1, 2, 3]) {
+    process.env.ALLOW_RETENTION = String(retain);
+    process.env.MAX_EMBEDDING_INPUTS = String(count + 1);
+    clearEnvironmentCache();
+    submit.mockClear();
+    const page = await read({ query: 'missing', forceRefresh: true });
+    expect(
+      submit.mock.calls.flatMap(([inputs]) => inputs).filter(t => t !== 'missing')
+    ).toHaveLength(count);
+    expectMissCoverage(page, paragraphs.length, count);
+  }
+});
 
 test('1 document, chunks and embedding inherit the same durable decision', async () => {
   jest

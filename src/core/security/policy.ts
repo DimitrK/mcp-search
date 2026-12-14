@@ -38,8 +38,15 @@ export function requireRetention() {
 interface Admission {
   identity: string;
   dimension?: number;
+  incomplete?: boolean;
 }
 const decisions = new WeakMap<Environment, Map<string, Admission>>();
+// Every committed index replacement installs a new admission, even when
+// the text, model and vector width are unchanged.
+export function indexGeneration(url: string) {
+  requireRetention();
+  return decisions.get(getEnvironment())?.get('index:' + url);
+}
 // Freeze membership, never authorization. Eviction, replacement (even at
 // the same hash) and deployment changes still revoke the original record.
 export function snapshotAdmissions() {
@@ -50,8 +57,7 @@ export function snapshotAdmissions() {
   };
 }
 export function admittedIndexDimension(url: string) {
-  requireRetention();
-  return decisions.get(getEnvironment())?.get('index:' + url)?.dimension;
+  return indexGeneration(url)?.dimension;
 }
 export function hasDecision(key: string) {
   checkDeadline();
@@ -63,18 +69,21 @@ export function eligibleRecord(key: string, identity?: string | null) {
     flows().retain && !!identity && decisions.get(getEnvironment())?.get(key)?.identity === identity
   );
 }
-let revokeSnapshot: ((url: string, replacementHash?: string) => void) | undefined;
+let revokeSnapshot: ((url: string) => void) | undefined;
 export function onRecordInvalidated(listener: NonNullable<typeof revokeSnapshot>) {
   revokeSnapshot = listener;
 }
 
-export function invalidateRecord(key: string, replacementHash?: string) {
+export function invalidateRecord(key: string) {
   decisions.get(getEnvironment())?.delete(key);
-  revokeSnapshot?.(key.slice(key.indexOf(':') + 1), replacementHash);
+  revokeSnapshot?.(key.slice(key.indexOf(':') + 1));
 }
 export function reconcileDocument(url: string, hash?: string) {
+  // A text hash cannot attest to the title, metadata or heading offsets.
+  revokeSnapshot?.(url);
+  const records = decisions.get(getEnvironment());
   for (const key of ['index:' + url, 'http:' + url]) {
-    if (!eligibleRecord(key, hash)) invalidateRecord(key, hash);
+    if (!eligibleRecord(key, hash)) records?.delete(key);
   }
 }
 
@@ -83,7 +92,7 @@ export function invalidateIndexes() {
   if (records)
     for (const key of records.keys()) if (key.startsWith('index:')) invalidateRecord(key);
 }
-export function admitRecord(key: string, identity: string, dimension?: number) {
+export function admitRecord(key: string, identity: string, dimension?: number, incomplete = false) {
   checkDeadline();
   const env = getEnvironment();
   if (!flows(env).retain) throw new ControlError('disclosure_denied');
@@ -93,7 +102,7 @@ export function admitRecord(key: string, identity: string, dimension?: number) {
   // Legacy admissions use the original fixed-width schema. Replacements
   // supply the committed width, including zero for an empty, untyped index.
   if (dimension === undefined && key.startsWith('index:')) dimension = 1536;
-  records.set(key, { identity, dimension });
+  records.set(key, Object.freeze({ identity, dimension, incomplete }));
   if (records.size > 1024) invalidateRecord(records.keys().next().value!);
   decisions.set(env, records);
 }
