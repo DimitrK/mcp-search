@@ -236,25 +236,57 @@ export function ownerCapacities(
   ranks: (number | undefined)[],
   overhead: number[] = []
 ): Take[] {
+  const count = ranks.filter(rank => rank !== undefined).length;
+  const wire = remainingWire(frame);
+  return grants(ranks, (rank, i) => share(wire, count, rank) - (overhead[i] ?? 0));
+}
+
+function remainingWire(frame: Plan): number {
+  const limits = effectiveLimits();
+  return (
+    Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - assemble(frame, false).textBytes
+  );
+}
+
+function share(total: number, count: number, rank: number): number {
+  return Math.floor(total / count) + Number(rank < total % count);
+}
+
+// On a tight read, the frame already contains every query outcome. Hold
+// each affordable first scalar (including its chunk) before dividing the
+// remaining wire. Source and evidence grants still use the original ranks.
+export function openingCapacities(frame: Plan, ranks: (number | undefined)[], prices: number[]) {
+  let wire = remainingWire(frame);
+  const admitted = new Map<number, number>();
+  // A scalar needs one token on each ledger, even when wire is plentiful.
+  const probe = grants(ranks, () => wire);
+  const ordered = ranks
+    .flatMap((rank, i) => (rank === undefined || !prices[i] ? [] : [{ rank, i }]))
+    .sort((a, b) => a.rank - b.rank);
+  for (const { i } of ordered) {
+    if (prices[i] > wire || !probe[i]('s1', 1, prices[i])) continue;
+    wire -= prices[i];
+    admitted.set(i, admitted.size);
+  }
+  const owners = grants(ranks, (_, i) => {
+    const index = admitted.get(i);
+    return index === undefined ? 0 : prices[i] + share(wire, admitted.size, index);
+  });
+  return { owners, count: admitted.size };
+}
+
+function grants(ranks: (number | undefined)[], wire: (rank: number, i: number) => number): Take[] {
   const limits = effectiveLimits();
   const count = ranks.filter(rank => rank !== undefined).length;
-  const wire =
-    Math.min(limits.resultTextBytes, 4 * limits.resultTokens) - assemble(frame, false).textBytes;
   // Every admitted owner could return the same URL. Reserve its share even
   // if it later produces no links, or its only link is withheld.
   return ranks.map((rank, i) => {
     if (rank === undefined) return () => false;
-    const share = (total: number) => Math.floor(total / count) + Number(rank < total % count);
     // Settlement grants the first owner the surplus above the 100-token
     // preference. A lower operator ceiling can reduce that preference.
     const preference = Math.min(100, Math.floor(limits.sourceTokens / count));
     const grant = rank ? preference : limits.sourceTokens - preference * (count - 1);
-    return allowance(
-      share(wire) - (overhead[i] ?? 0),
-      share(limits.evidenceTokens),
-      grant,
-      new Map()
-    );
+    return allowance(wire(rank, i), share(limits.evidenceTokens, count, rank), grant, new Map());
   });
 }
 

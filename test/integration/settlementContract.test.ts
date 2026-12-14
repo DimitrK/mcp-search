@@ -1459,6 +1459,24 @@ test('§9 short evidence is never padded and escaped text fits remaining capacit
   expect(output.map(row => row.text)).toEqual(['π', '"""']);
 });
 
+// Record the actual grant requests, including unsuccessful display attempts.
+// Whole ASCII characters alone cannot distinguish adjacent wire prices.
+function observeSearchDebits() {
+  const reserve = selection.reserveSearch;
+  const debits: { rank: number; bytes: number; wire: number; accepted: boolean }[] = [];
+  jest.spyOn(selection, 'reserveSearch').mockImplementation(input =>
+    reserve(input).map(grant => ({
+      ...grant,
+      take(...args) {
+        const accepted = grant.take(...args);
+        debits.push({ rank: grant.rank, bytes: args[1], wire: args[2], accepted });
+        return accepted;
+      },
+    }))
+  );
+  return debits;
+}
+
 describe.each(pair)('enriched search when %s fails', failed => {
   const target = pair.find(q => q !== failed)!;
   test.each([
@@ -1554,9 +1572,16 @@ describe.each(pair)('enriched search when %s fails', failed => {
       return { bytes, title, snippet, displayLink, formattedUrl };
     }
 
+    const debits = observeSearchDebits();
     const samples = [];
     for (const order of [pair, [...pair].reverse()]) {
+      debits.length = 0;
       const healthy = await published(order, { isDegraded: false });
+      if (resultTokens === 768 && target === 'sibling') {
+        // URL plus first scalar. The 678-byte frame includes the second source.
+        const opening = debits.find(d => d.rank === 1 && d.accepted && d.bytes > 0);
+        expect(opening).toMatchObject({ bytes: 28, wire: 680 });
+      }
       const degraded = await published(order, { isDegraded: true });
       samples.push({ healthy, degraded });
     }
@@ -1624,7 +1649,7 @@ describe.each([pair, [...pair].reverse()])('owner grants, %s then %s', (first, s
     });
 
     test.each(pair)('%s keeps fallback fields through a sibling 503', async target => {
-      async function sample({ isFailed }: { isFailed: boolean }) {
+      async function sample({ isFailed, isWithheld = false }: { isFailed: boolean; isWithheld?: boolean }) {
         class Provider extends FixtureProvider {
           protected async searchSingle(q: string) {
             const entry = await super.searchSingle(q);
@@ -1644,6 +1669,7 @@ describe.each([pair, [...pair].reverse()])('owner grants, %s then %s', (first, s
         jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new Provider([url]));
         jest.mocked(fetchUrl).mockImplementation(async link => {
           if (link === url) await wait(5000);
+          else if (isWithheld) throw new ControlError('disclosure_denied');
           return { statusCode: 200, bodyText: 'needle sibling third '.repeat(210) };
         });
         const run = await timed(() =>
@@ -1662,7 +1688,11 @@ describe.each([pair, [...pair].reverse()])('owner grants, %s then %s', (first, s
         const index = order.indexOf(target);
         const other = body.payload.queries[1 - index];
         if (isFailed) expect(other.error.code).toBe('http_error');
-        else expect(other.result.items[0].retrieval.outcome).toBe('hybrid_match');
+        else if (isWithheld) {
+          expect(body.delivery.conditions).toContain('withheld');
+          expect(body.delivery.withheldSources).toBe(1);
+          expect(other.result.items).toHaveLength(0);
+        } else expect(other.result.items[0].retrieval.outcome).toBe('hybrid_match');
         const item = body.payload.queries[index].result.items[0];
         expect(item.error.code).toBe('timeout');
         expect(item.snippet.length).toBeGreaterThan(0);
@@ -1671,6 +1701,8 @@ describe.each([pair, [...pair].reverse()])('owner grants, %s then %s', (first, s
       }
       const healthy = await sample({ isFailed: false });
       const failed = await sample({ isFailed: true });
+      const withheld = await sample({ isFailed: false, isWithheld: true });
+      expect(withheld).toEqual(healthy);
       expect(Buffer.byteLength(failed.snippet)).toBe(Buffer.byteLength(healthy.snippet));
       expect(failed).toEqual(healthy);
     });
@@ -1734,6 +1766,7 @@ describe.each([pair, [...pair].reverse()])('owner grants, %s then %s', (first, s
 });
 
 test('enriched search prices both nonempty display labels against the owner grant', async () => {
+  const debits = observeSearchDebits();
   const labels = { displayLink: 'www.example.org', formattedUrl: 'example.org/article' };
   const fields = { title: 'résumé', snippet: 's'.repeat(75) };
   jest.mocked(fetchUrl).mockResolvedValue({ statusCode: 200, bodyText: 'needle sibling' });
@@ -1750,8 +1783,13 @@ test('enriched search prices both nonempty display labels against the owner gran
       // The labels and their JSON framing cost 146 bytes across both copies.
       for (const resultTokens of [873, 874]) {
         jest.mocked(createSearchProviderFromEnvironment).mockReturnValue(new Provider([url]));
+        debits.length = 0;
         const reply = await withCall(() => handleWebSearch({ query: order }, log), undefined, {
           resultTokens,
+        });
+        expect(debits.find(d => d.rank === 0 && d.bytes === 34)).toMatchObject({
+          wire: 146,
+          accepted: resultTokens === 874,
         });
         const body = JSON.parse(reply.content[0].text);
         expect(body).toEqual(reply.structuredContent);
@@ -1773,4 +1811,46 @@ test('enriched search prices both nonempty display labels against the owner gran
       }
     }
   }
+});
+
+test('a complete four-query read fits at 768 tokens without a cursor reserve', async () => {
+  const { pageRecord } = await import('../../src/mcp/results/envelope');
+  const { publish } = await import('../../src/mcp/results/publish');
+  process.env.ALLOW_RETENTION = 'true';
+  clearEnvironmentCache();
+  const id = 'chunk-12345678901234567890123456';
+  const text = 'aaa bbb ccc saffron';
+  const query = ['aaa', 'bbb', 'ccc', 'SAFFRON'];
+  await replaceChunksForUrl(url, [{ id, text, tokens: 10, embedding: [1, 0] }], {
+    embeddingConfig: { modelName: process.env.EMBEDDING_MODEL_NAME!, dimension: 2 },
+    document: { content_hash: 'contract', etag: 'v1' },
+  });
+  const spy = jest.spyOn(pages, 'readPage');
+  const limit = { resultTokens: 768 };
+  const actual = await withCall(
+    () => handleReadFromPage({ url, query, maxResults: 8 }, log),
+    undefined,
+    limit
+  );
+  expect(jest.mocked(fetchUrl).mock.calls.at(-1)?.[1]?.etag).toBe('v1');
+  const state = spy.mock.calls.at(-1)![0];
+  expect(state.ownerRanks).toEqual([1, 2, 3, 0]);
+  expect(state.payload.queries.map(q => q.results.length)).toEqual([1, 1, 1, 1]);
+  const complete = await withCall(
+    async () => publish({
+      sources: [pageRecord()],
+      payload: state.payload,
+      retrieval: state.retrieval,
+    }),
+    undefined,
+    limit
+  );
+  expect(Buffer.byteLength(JSON.stringify(complete))).toBeLessThanOrEqual(3072);
+  expect(complete.structuredContent.delivery.outcome).toBe('complete');
+  expect(JSON.parse(actual.content[0].text)).toEqual(actual.structuredContent);
+  const body = JSON.parse(actual.content[0].text);
+  expect(body.payload.queries.map((q: { results: unknown[] }) => q.results.length)).toEqual([
+    1, 1, 1, 1,
+  ]);
+  expect(body).toEqual(complete.structuredContent);
 });
