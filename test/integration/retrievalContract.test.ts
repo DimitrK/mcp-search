@@ -41,7 +41,7 @@ const orders = [
   ['sibling', 'needle'],
 ];
 type Route = (typeof routes)[number];
-type Reply = number[] | 400 | 503 | 'stall';
+type Reply = number[] | 302 | 400 | 503 | 'stall';
 
 async function listen(handler: RequestListener) {
   const server = createServer(handler).listen(0, '127.0.0.1');
@@ -381,6 +381,75 @@ describe('document batch recovery', () => {
     expect(body.retrieval.semanticCoverage).toBe('complete');
     expect(body.payload.queries[0].results).toMatchObject([{ text: rows[3], score: 1 }]);
   });
+
+  test.each(
+    (['304', 'transient'] as const).flatMap(route => [
+      { route, third: 'fails', embeddedChunks: 6, submitted: 18, hit: 3 },
+      { route, third: 'succeeds', embeddedChunks: 24, submitted: 30, hit: 12 },
+    ])
+  )(
+    '$route ranks committed rows after a refused second POST when the third $third',
+    async ({ route, third, embeddedChunks, submitted, hit }) => {
+      const { rows, url, replies, read, posts, responses } = await article(30, 6, route);
+      replies.set(rows[6], [302]);
+      if (third === 'fails') replies.set(rows[12], [400]);
+      else {
+        replies.set(rows[3], [[0, 1, 0]]);
+        replies.set(rows[12], [[1, 0, 0]]);
+      }
+      const fresh = await read('cobalt', true);
+      expect(fresh.retrieval).toMatchObject({
+        semanticCoverage: 'partial',
+        embeddedChunks,
+        totalChunks: 30,
+      });
+      expect(fresh.payload.queries).toMatchObject([
+        { outcome: 'semantic_match', results: [{ text: rows[hit], score: 1 }] },
+        { outcome: 'lexical_match', results: [{ text: rows[29], score: 0.5 }] },
+      ]);
+      expect(posts.slice(0, submitted)).toEqual(rows.slice(0, submitted));
+      expect(posts.slice(submitted).sort()).toEqual(['cobalt', 'saffron']);
+      if (route === '304') {
+        expect(await getAllChunksByUrl(url)).toMatchObject(
+          rows.map((text, i) => ({ text, embedded: i < 6 || (i >= 12 && third === 'succeeds') }))
+        );
+        replies.set('cobalt', [[1, 0, 0]]);
+        replies.set('saffron', [[0, 0, 1]]);
+        const replay = await read('cobalt');
+        expect(responses.slice(-2)).toEqual([200, 304]);
+        expect(posts.slice(submitted + 2).sort()).toEqual(['cobalt', 'saffron']);
+        expect(replay.retrieval).toEqual(fresh.retrieval);
+        expect(replay.payload.queries).toEqual(fresh.payload.queries);
+      }
+    }
+  );
+
+  test.each(['304', 'transient'] as const)(
+    '%s keeps a single query aligned across a refused document on three rows',
+    async route => {
+      const { rows, url, replies, posts, responses } = await article(3, 1, route);
+      replies.set(rows[0], [[1, 0, 0]]);
+      replies.set('cobalt', [
+        [1, 0, 0],
+        [1, 0, 0],
+      ]);
+      replies.set(rows[1], [302]);
+      for (const forceRefresh of route === '304' ? [true, false] : [true]) {
+        const reply = await handleReadFromPage(
+          { url, query: 'cobalt', maxResults: 1, forceRefresh },
+          logger
+        );
+        expect(reply.structuredContent).toMatchObject({
+          retrieval: { semanticCoverage: 'partial', embeddedChunks: 2, totalChunks: 3 },
+          payload: { queries: [{ results: [{ text: rows[0], score: 1 }] }] },
+        });
+      }
+      if (route === '304') {
+        expect(responses.slice(-2)).toEqual([200, 304]);
+        expect(posts).toEqual([...rows, 'cobalt', 'cobalt']);
+      } else expect(posts).toEqual(['cobalt', ...rows]);
+    }
+  );
 
   test('a stalled second batch preserves 6/30 and the literal until ranking on 304', async () => {
     const { rows, replies, read, posts, responses } = await article(30, 6, '304');

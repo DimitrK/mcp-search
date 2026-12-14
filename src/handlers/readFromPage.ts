@@ -265,10 +265,10 @@ function outputBytes(chunks: RelevantChunkType[]) {
 // mixed POST (and its retry accounting) when no sibling can be affected.
 async function rankTransient(
   chunks: RelevantChunkType[],
+  texts: string[],
   settlement: Settlement,
-  max: number,
-  totalChunks: number
-): Promise<{ attempts: SemanticAttempts; embeddedChunks: number }> {
+  max: number
+) {
   const { queries } = settlement;
   const env = getEnvironment();
   const provider = await createEmbeddingProvider({
@@ -280,19 +280,27 @@ async function rankTransient(
   });
   const dot = (a: number[], b: number[]) => a.reduce((sum, n, i) => sum + n * b[i], 0);
   try {
-    const texts = chunks.map(c => c.text);
     const prepareVector = (vector: number[]) => {
       const unit = unitVector(vector);
       return { unit, norm: dot(unit, unit) };
     };
     type Vector = ReturnType<typeof prepareVector>;
-    const docs: Vector[] = [];
+    // A later batch can succeed after a refused one. Keep the original
+    // document positions for both ranking and unembedded literal matches.
+    const docs = new Map<number, Vector>();
+    const accept = (batch: number[][], offset: number) => {
+      batch.map(prepareVector).forEach((doc, i) => docs.set(offset + i, doc));
+    };
+    const finish = (attempts: SemanticAttempts) => ({
+      attempts,
+      embeddedChunks: attempts.some(Boolean) || docs.size < chunks.length ? docs.size : 0,
+      unembedded: new Set(chunks.filter((_, i) => !docs.has(i)).map(row => row.id)),
+    });
     const rank = (q: Vector): RelevantChunkType[] =>
-      docs
-        .map((doc, j) => ({
-          ...chunks[j],
-          score: boundedCosine(dot(q.unit, doc.unit) / Math.sqrt(q.norm * doc.norm)),
-        }))
+      Array.from(docs, ([j, doc]) => ({
+        ...chunks[j],
+        score: boundedCosine(dot(q.unit, doc.unit) / Math.sqrt(q.norm * doc.norm)),
+      }))
         .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
         .sort((a, b) => b.score - a.score)
         .slice(0, max);
@@ -306,34 +314,34 @@ async function rankTransient(
           [query, ...texts],
           async (batch, offset) => {
             checkDeadline();
-            if (!offset) vector = prepareVector(batch[0]);
-            docs.push(...(offset ? batch : batch.slice(1)).map(prepareVector));
+            if (offset) accept(batch, offset - 1);
+            else {
+              vector = prepareVector(batch[0]);
+              accept(batch.slice(1), 0);
+            }
           },
           1
         );
       });
-      const attempt = vector && docs.length ? rank(vector) : undefined;
-      return { attempts: [attempt], embeddedChunks: docs.length };
+      const attempt = vector && docs.size ? rank(vector) : undefined;
+      return finish([attempt]);
     }
     try {
       await settlement.embedDocuments(() =>
-        embedBatches(provider, texts, async batch => {
+        embedBatches(provider, texts, async (batch, offset) => {
           checkDeadline();
-          docs.push(...batch.map(prepareVector));
+          accept(batch, offset);
         })
       );
     } catch (error) {
       checkDeadline();
-      if (!docs.length || !(error instanceof TimeoutError)) throw error;
+      if (!docs.size || !(error instanceof TimeoutError)) throw error;
     }
     const { attempts } = await settleQueries(settlement, async query => {
-      const [vector] = await provider.embed([query], 1, docs[0]?.unit.length);
+      const [vector] = await provider.embed([query], 1, docs.get(0)?.unit.length);
       return rank(prepareVector(vector));
     });
-    return {
-      attempts,
-      embeddedChunks: attempts.some(Boolean) || docs.length < totalChunks ? docs.length : 0,
-    };
+    return finish(attempts);
   } finally {
     await provider.close();
   }
@@ -600,16 +608,13 @@ async function retrieve(
         capacityLimited = !!page.provenance?.embed && maxEmbeddedChunks < local.length;
         if (canEmbed && queries.length) {
           try {
-            const selected = local.slice(0, maxEmbeddedChunks);
-            const ranked = await withEmbeddingSource(
-              url,
-              [...queries, ...selected.map(row => row.text)],
-              () => rankTransient(selected, settlement, input.maxResults, local.length)
+            const texts = local.slice(0, maxEmbeddedChunks).map(row => row.text);
+            const ranked = await withEmbeddingSource(url, [...queries, ...texts], () =>
+              rankTransient(local, texts, settlement, input.maxResults)
             );
             semantic = ranked.attempts;
             embeddedChunks = ranked.embeddedChunks;
-            if (embeddedChunks)
-              unembedded = new Set(local.slice(embeddedChunks).map(row => row.id));
+            if (embeddedChunks) unembedded = ranked.unembedded;
           } catch (cause) {
             embeddingFailed(cause);
           }

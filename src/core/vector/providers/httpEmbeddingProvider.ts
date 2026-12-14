@@ -8,7 +8,7 @@ import { serviceRequest } from '../../security/fetchGuard';
 import { embeddingUrl } from '../../security/policy';
 import { withCall, delay, scope, requireLimit, lexicalReserveMs } from '../../security/budget';
 import { ceilings } from '../../security/limits';
-import { ControlError } from '../../errors';
+import { ControlError, ServiceRedirectError } from '../../errors';
 
 interface EmbeddingRequest {
   model: string;
@@ -104,11 +104,15 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
           );
           chargeEmbeddingBatch(batchResult, offset === 0);
         } catch (error) {
-          // Only a consumer that has already accepted documents can
-          // finish with a prefix. Array callers still require every vector.
+          // A refused redirect leaves a gap. The next batch goes through
+          // normal admission at the original endpoint, with its own offset.
+          if (!consume || !offset || offset < queryCount) throw error;
+          if (error instanceof ServiceRedirectError) {
+            offset += batch.length;
+            continue;
+          }
           if (
-            !consume ||
-            offset <= queryCount ||
+            offset === queryCount ||
             error instanceof TimeoutError ||
             (error instanceof ControlError && error.reason !== 'limit_exceeded')
           )

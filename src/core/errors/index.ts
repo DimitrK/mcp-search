@@ -99,6 +99,12 @@ export class ControlError extends Error {
   }
 }
 
+export class ServiceRedirectError extends ControlError {
+  constructor() {
+    super('endpoint_denied');
+  }
+}
+
 export class CredentialDetectedError extends ControlError {
   constructor() {
     super('credential_detected');
