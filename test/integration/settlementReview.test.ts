@@ -354,6 +354,50 @@ describe.each(['inline', 'thread', 'process'])('%s direct lexical delivery', mod
   );
 });
 
+test.each([
+  [
+    [1, 0],
+    [0, 1],
+  ],
+  [
+    [0, 1],
+    [1, 0],
+  ],
+  [[1, 0], [1]],
+])(
+  'round 4 B3 complete duplicate submissions %j then %j keep the delivered hit',
+  async (first, second) => {
+    await configured('evidence');
+    const vectors = [first, second];
+    jest.mocked(serviceRequest).mockImplementation(async (_, req) => {
+      const input: string[] = JSON.parse(req.body!).input;
+      scope().budget.submitEmbedding(input.length, input.slice(0, req.queryCount));
+      const data = [{ index: 0, embedding: vectors.shift() }];
+      return { statusCode: 200, body: { json: async () => ({ data }) } } as Awaited<
+        ReturnType<typeof serviceRequest>
+      >;
+    });
+    const manager = (await SimilaritySearchManager.create(log))!;
+    try {
+      const batch = await withCall(() =>
+        manager.searchMultiple(['saffron', 'saffron'], url, 1, { concurrency: 1 })
+      );
+      expect(batch.outcomes).toBeUndefined();
+      expect(batch.budgets.map(b => b?.used)).toMatchObject([
+        { textBytes: 7, embeddingInputs: 1 },
+        { textBytes: second.length === 2 ? 7 : 0, embeddingInputs: 1 },
+      ]);
+      const hit = [{ text: 'evidence', score: 1 }];
+      expect(batch.attempts[first[0] ? 0 : 1]).toMatchObject(hit);
+      if (second.length === 1) expect(batch.attempts[1]).toBeUndefined();
+      else expect(batch.attempts[first[0] ? 1 : 0]).toEqual([]);
+      expect(batch.get('saffron')).toMatchObject(hit);
+    } finally {
+      await manager.close();
+    }
+  }
+);
+
 test('round 3 B3 duplicate vector spending cannot displace paid literal evidence', async () => {
   await replaceChunksForUrl(
     url,

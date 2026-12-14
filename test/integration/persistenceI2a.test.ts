@@ -8,7 +8,11 @@ import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPers
 import { getPageText } from '../../src/core/content/pageTextCache';
 import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
 import { indexGeneration } from '../../src/core/security/policy';
-import { withCall } from '../../src/core/security/budget';
+import { track, withCall } from '../../src/core/security/budget';
+import { PassThrough } from 'node:stream';
+import { once } from 'node:events';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { mcpServer } from '../../src/mcp/mcpServer';
 import { GoogleClient } from '../../src/core/search/googleClient';
 import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
 import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
@@ -93,6 +97,214 @@ async function restart() {
   expect(result.pid).not.toBe(process.pid);
   return result;
 }
+
+describe.each(['inline', 'thread', 'process'])('round 4 B4 %s cancellation', mode => {
+  test.each(['same hash', 'changed hash', 'delete', 'chunks'])('after %s COMMIT', async action => {
+    process.env.VECTOR_DB_MODE = mode;
+    process.env.VECTOR_DB_RESTART_ON_CRASH = 'true';
+    process.env.VECTOR_DB_WORKER_PATH = join(
+      process.cwd(),
+      'src/core/vector/store/worker/db-worker.js'
+    );
+    clearEnvironmentCache();
+    const connect = jest.spyOn(worker, 'connectToWorker');
+    const page = (title: string) => ({
+      ...body,
+      bodyText:
+        '<html><head><title>' + title + '</title></head><body>' + body.bodyText + '</body></html>',
+    });
+    jest
+      .mocked(http.fetchUrl)
+      .mockResolvedValueOnce(page('Old title'))
+      .mockResolvedValue(page('New title'));
+    jest
+      .spyOn(HttpEmbeddingProvider.prototype, 'embed')
+      .mockImplementation(async texts => texts.map(() => [1, 0]));
+    await read();
+    const old = indexGeneration(url)!;
+    expect(old.incomplete).toBe(false);
+    expect(getPageText(url)?.metadata.title).toBe('Old title');
+    const controller = new AbortController();
+    if (mode === 'inline') {
+      const run = DuckDBConnection.prototype.run;
+      jest.spyOn(DuckDBConnection.prototype, 'run').mockImplementation(async function (
+        this: DuckDBConnection,
+        sql,
+        ...params
+      ) {
+        const result = await run.call(this, sql, ...params);
+        if (sql === 'COMMIT') controller.abort();
+        return result;
+      });
+    } else {
+      const session = await worker.connectToWorker();
+      connect.mockResolvedValueOnce({
+        ...session,
+        dbRun: async (sql, params) => {
+          await session.dbRun(sql, params);
+          if (sql === 'COMMIT') controller.abort();
+        },
+      });
+    }
+    const hash = action === 'changed hash' ? 'replacement' : old.identity;
+    await expect(
+      withCall(() => {
+        if (action === 'delete') return store.deleteDocument(url);
+        if (action === 'chunks') return store.upsertChunks([{ ...chunk, url, embedding: [0, 1] }]);
+        return store.upsertDocument({ url, content_hash: hash, title: 'New title' });
+      }, controller.signal)
+    ).rejects.toThrow();
+    expect(controller.signal.aborted).toBe(true);
+    if (action === 'delete') {
+      expect(
+        await physical(
+          'SELECT count(*)::INT AS docs, (SELECT count(embedding)::INT FROM chunks) AS n FROM documents'
+        )
+      ).toEqual([{ docs: 0, n: 0 }]);
+    } else if (action === 'chunks') {
+      expect(await physical("SELECT id FROM chunks WHERE id = 'one'")).toEqual([{ id: 'one' }]);
+    } else {
+      expect(await physical('SELECT title, content_hash FROM documents')).toEqual([
+        { title: 'New title', content_hash: hash },
+      ]);
+    }
+    const admission = indexGeneration(url);
+    const cached = getPageText(url)?.metadata.title;
+    const result = await read({ find: { pattern: 'marigold' } });
+    expect({
+      cached,
+      title: result.title,
+      fetches: jest.mocked(http.fetchUrl).mock.calls.length,
+    }).toEqual({ cached: undefined, title: 'New title', fetches: 2 });
+    if (action !== 'same hash') expect(admission).toBeUndefined();
+  });
+});
+
+test.each(['alpha', 'bravo'])(
+  'round 4 B2 equal literal hits with more escaping on %s',
+  async escaped => {
+    const path = (query: string) => '"'.repeat(query === escaped ? 2100 : 1350).padEnd(2100, 'x');
+    await store.replaceChunksForUrl(
+      url,
+      [
+        { ...chunk, text: 'unrelated', embedding: [1, 0] },
+        ...['alpha', 'bravo'].map(id => ({
+          id,
+          text: id,
+          section_path: path(id),
+          tokens: 2,
+          embedding: null,
+        })),
+      ],
+      { document: { etag: 'v1' }, embeddingConfig: config }
+    );
+    jest.mocked(http.fetchUrl).mockResolvedValue(unchanged);
+    jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockResolvedValue([[0, 1]]);
+    const winners = [];
+    for (const query of [
+      ['alpha', 'bravo'],
+      ['bravo', 'alpha'],
+    ]) {
+      const page = await read({ query, maxResults: 1 });
+      expect(JSON.stringify(page).length).toBeLessThanOrEqual(8000);
+      winners.push(
+        page.queries.flatMap((entry: { results: { text: string }[] }) =>
+          entry.results.map(c => c.text)
+        )
+      );
+    }
+    expect(winners).toEqual([['alpha'], ['alpha']]);
+  }
+);
+
+test.each([768, 2000])('round 4 B2 configured response ceiling %i', async limit => {
+  process.env.MAX_RESPONSE_TOKENS = String(limit);
+  clearEnvironmentCache();
+  await store.replaceChunksForUrl(
+    url,
+    [{ ...chunk, text: 'marigold'.repeat(500), embedding: [1, 0] }],
+    { document: { etag: 'v1' }, embeddingConfig: config }
+  );
+  jest.mocked(http.fetchUrl).mockResolvedValue(unchanged);
+  jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockResolvedValue([[1, 0]]);
+  const page = await read();
+  expect(page.queries[0].results[0].text).toContain('marigold');
+  expect(JSON.stringify(page).length).toBeLessThanOrEqual(4 * limit);
+});
+
+test.each(['release', 'send', 'stable'])(
+  'round 4 B1 stdio serialization during %s',
+  async phase => {
+    process.env.CONCURRENCY = '2';
+    clearEnvironmentCache();
+    await index();
+    jest.mocked(http.fetchUrl).mockResolvedValue(unchanged);
+    const old = indexGeneration(url)!;
+    const closed = barrier();
+    const drained = barrier();
+    const close = SimilaritySearchManager.prototype.close;
+    jest.spyOn(SimilaritySearchManager.prototype, 'close').mockImplementationOnce(async function (
+      this: SimilaritySearchManager
+    ) {
+      await close.call(this);
+      setImmediate(closed.open);
+    });
+    jest.spyOn(HttpEmbeddingProvider.prototype, 'embed').mockImplementation(async () => {
+      if (phase === 'release') track(drained.wait);
+      return [[0, 1]];
+    });
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const transport = new StdioServerTransport(input, output);
+    const sending = barrier();
+    const send = transport.send.bind(transport);
+    const pool = await getPool();
+    const observer = await pool.acquire();
+    let vectors;
+    transport.send = async message => {
+      sending.open();
+      if (phase === 'send') await drained.wait;
+      vectors = await promisifyAll(observer, 'SELECT count(embedding)::INT AS n FROM chunks');
+      return send(message);
+    };
+    await mcpServer.connect(transport);
+    try {
+      const reply = once(output, 'data');
+      input.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'web.readFromPage', arguments: { url, query: 'absent' } },
+        }) + '\n'
+      );
+      if (phase !== 'stable') {
+        await Promise.race([phase === 'release' ? closed.wait : sending.wait, reply]);
+        await store.replaceChunksForUrl(url, [{ ...chunk, embedding: null }], {
+          document: { content_hash: old.identity, etag: 'v1' },
+          embeddingConfig: config,
+        });
+      }
+      drained.open();
+      const [wire] = await reply;
+      const { result } = JSON.parse(wire.toString());
+      const page = JSON.parse(result.content[0].text);
+      expect(vectors).toEqual([{ n: phase === 'stable' ? 1 : 0 }]);
+      if (phase === 'stable') {
+        expect(page.retrieval.semanticCoverage).toBe('full');
+        expect(page.note).toContain('no_relevant_content');
+      } else {
+        expect(page).toHaveProperty('error');
+        expect(result.isError).toBe(true);
+        expect(wire.toString()).not.toMatch(/no_match|no_relevant_content|semanticCoverage/);
+      }
+    } finally {
+      drained.open();
+      pool.release(observer);
+      await mcpServer.close();
+    }
+  }
+);
 
 test('round 3 B1 discards a full miss superseded during manager close', async () => {
   await index();

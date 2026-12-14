@@ -1,7 +1,6 @@
 import { invalidateContinuations } from '../../security/continuations';
 import { checkDocument, isQuarantined, markQuarantined } from '../../security/persistence';
 import { randomUUID } from 'node:crypto';
-import { getEnvironment } from '../../../config/environment';
 import {
   decide,
   parseProvenance,
@@ -18,6 +17,7 @@ import { promisifyRunParams, promisifyAll, type DuckDbConnectionLike } from './c
 import type pino from 'pino';
 import { createChildLogger, withTiming } from '../../../utils/logger';
 import { getPool } from './pool';
+import { runIndexWrite } from './indexWrite';
 import type { PageMetadata } from '../../content/metadata';
 
 export interface DocumentRow {
@@ -48,15 +48,14 @@ export async function upsertDocument(
   opts?: { correlationId?: string }
 ): Promise<void> {
   requireRetention();
-  const deployment = getEnvironment();
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
-  const hash = await withTiming(
-    log ?? (console as unknown as pino.Logger),
-    'db.upsertDocument',
-    async () => pool.runInTransaction(conn => writeDocument(conn, doc))
+  await withTiming(log ?? (console as unknown as pino.Logger), 'db.upsertDocument', () =>
+    runIndexWrite(pool, async conn => {
+      const hash = await writeDocument(conn, doc);
+      return { urls: [doc.url], invalidate: () => reconcileDocument(doc.url, hash) };
+    })
   );
-  if (deployment === getEnvironment()) reconcileDocument(doc.url, hash);
 }
 
 // Apply the same decision before materializing any retained content or
@@ -183,14 +182,16 @@ export async function deleteDocument(
   url: string,
   opts?: { correlationId?: string }
 ): Promise<void> {
-  const deployment = getEnvironment();
   const pool = await getPool(opts);
-  await pool.runInTransaction(async conn => {
+  await runIndexWrite(pool, async conn => {
     await promisifyRunParams(conn, `DELETE FROM documents WHERE url = ?`, [url]);
     await promisifyRunParams(conn, `DELETE FROM chunks WHERE url = ?`, [url]);
+    return {
+      urls: [url],
+      invalidate: () => {
+        invalidateContinuations(url);
+        reconcileDocument(url);
+      },
+    };
   });
-  if (deployment === getEnvironment()) {
-    invalidateContinuations(url);
-    reconcileDocument(url);
-  }
 }

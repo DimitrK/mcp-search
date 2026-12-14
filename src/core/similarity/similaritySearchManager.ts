@@ -98,8 +98,8 @@ class SearchBatch extends Map<string, ConsolidatedChunk[]> {
   ) {
     super();
     this.warnings = [...new Set(outcomes?.flatMap(entry => entry.warnings ?? []))];
-    // Only the Map collapses duplicates. Keep the largest paid delivery for
-    // lexical results, or the paid submission for a semantic search.
+    // Only the Map collapses duplicates. Compare delivered evidence on both
+    // paths. A submitted query can spend its entire share without a hit.
     const payments = new Map<string, number>();
     queries.forEach((query, i) => {
       if (!budgets[i] && this.has(query)) return;
@@ -108,19 +108,16 @@ class SearchBatch extends Map<string, ConsolidatedChunk[]> {
         section_path: sectionPath?.join('|'),
         score: score!,
       }));
-      const owner = budgets[i];
-      if (owner) {
-        // A query vector spends text bytes without delivering any evidence.
-        const payment = resolved
-          ? resolved.reduce(
-              (sum, row) => sum + textBytes(row.text) + textBytes(row.section_path),
-              0
-            )
-          : owner.used.queries;
+      const delivered = resolved ?? attempts[i] ?? [];
+      if (budgets[i]) {
+        const payment = delivered.reduce(
+          (sum, row) => sum + textBytes(row.text) + textBytes(row.section_path),
+          0
+        );
         if (payment < (payments.get(query) ?? 0)) return;
         payments.set(query, payment);
       }
-      this.set(query, resolved ?? attempts[i] ?? []);
+      this.set(query, delivered);
     });
   }
 }

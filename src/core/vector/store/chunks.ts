@@ -1,5 +1,5 @@
 import { invalidateContinuations } from '../../security/continuations';
-import { currentSignal } from '../../security/budget';
+import { runIndexWrite } from './indexWrite';
 import { checkDocument, isQuarantined } from '../../security/persistence';
 import {
   decide,
@@ -15,7 +15,6 @@ import { getEnvironment } from '../../../config/environment';
 import {
   requireRetention,
   admitRecord,
-  beginIndexCommit,
   admittedIndexDimension,
   eligibleRecord,
   hasDecision,
@@ -70,7 +69,7 @@ export async function upsertChunks(
   const pool = await getPool(opts);
   const affected = new Set(chunks.map(chunk => chunk.url));
   await withTiming(log ?? (console as unknown as pino.Logger), 'db.upsertChunks', async () =>
-    pool.runInTransaction(async conn => {
+    runIndexWrite(pool, async conn => {
       // The primary key is the ID. Capture existing owners before any batch
       // can replace a row, even when its supplied URL differs.
       for (let start = 0; start < chunks.length; start += 100) {
@@ -83,12 +82,17 @@ export async function upsertChunks(
         for (const owner of owners) affected.add(owner.url);
       }
       await writeChunkBatches(conn, chunks, false);
+      return {
+        urls: affected,
+        invalidate: () => {
+          for (const url of affected) {
+            invalidateRecord('index:' + url);
+            invalidateContinuations(url);
+          }
+        },
+      };
     })
   );
-  for (const url of affected) {
-    invalidateRecord('index:' + url);
-    invalidateContinuations(url);
-  }
 }
 
 export async function replaceChunksForUrl(
@@ -126,51 +130,33 @@ export async function replaceChunksForUrl(
 
   const log = opts?.correlationId ? createChildLogger(opts.correlationId) : undefined;
   const pool = await getPool(opts);
-  let finishCommit: (() => void) | undefined;
   let reset = false;
   const revoke = () => {
     if (reset) invalidateIndexes();
     else invalidateRecord('index:' + url);
     reconcileDocument(url, identity);
   };
-  try {
-    await withTiming(log ?? (console as unknown as pino.Logger), 'db.replaceChunksForUrl', () =>
-      pool.runInTransaction(async conn => {
-        if (opts?.embeddingConfig) {
-          const { modelName, dimension } = opts.embeddingConfig;
-          reset = await ensureEmbeddingConfigOnConnection(conn, modelName, dimension, log);
-        }
+  await withTiming(log ?? (console as unknown as pino.Logger), 'db.replaceChunksForUrl', () =>
+    runIndexWrite(pool, async conn => {
+      if (opts?.embeddingConfig) {
+        const { modelName, dimension } = opts.embeddingConfig;
+        reset = await ensureEmbeddingConfigOnConnection(conn, modelName, dimension, log);
+      }
 
-        await promisifyRunParams(conn, 'DELETE FROM chunks WHERE url = $1', [url]);
-        await writeChunkBatches(conn, [...rows.values()], true);
+      await promisifyRunParams(conn, 'DELETE FROM chunks WHERE url = $1', [url]);
+      await writeChunkBatches(conn, [...rows.values()], true);
 
-        await writeDocument(conn, {
-          ...opts?.document,
-          content_hash: identity,
-          provenance,
-          url,
-          last_crawled: new Date().toISOString(),
-        });
-        finishCommit = beginIndexCommit(reset ? undefined : url);
-      })
-    );
-  } catch (error) {
-    // A cancelled worker retires its session and can lose the acknowledgement
-    // of an already-visible COMMIT. Never reuse that uncertain generation.
-    if (
-      finishCommit &&
-      deployment === getEnvironment() &&
-      (deployment.VECTOR_DB_MODE ?? 'inline') !== 'inline' &&
-      currentSignal()?.aborted
-    )
-      revoke();
-    throw error;
-  } finally {
-    finishCommit?.();
-  }
+      await writeDocument(conn, {
+        ...opts?.document,
+        content_hash: identity,
+        provenance,
+        url,
+        last_crawled: new Date().toISOString(),
+      });
+      return { urls: [reset ? undefined : url], invalidate: revoke };
+    })
+  );
   if (deployment === getEnvironment()) {
-    // Eviction is unconditional. Only the new admission needs a live caller.
-    revoke();
     checkDocument(url);
     // A standalone schema installation does not attest to the model that
     // produced these rows. Keep document access separate from ranking.

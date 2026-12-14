@@ -1,4 +1,4 @@
-import { Settlement, checkDeadline, requireLimit, type Budget } from '../security/budget';
+import { Settlement, checkDeadline, requireLimit, scope, type Budget } from '../security/budget';
 import type { RelevantChunkType } from '../../mcp/schemas';
 
 interface Evidence {
@@ -21,7 +21,6 @@ interface Portion {
 }
 
 const responseBytes = 24 * 1024;
-const responseTokens = 2000;
 const poolTokens = 2400;
 const sourceTokens = 800;
 const preference = 100;
@@ -36,6 +35,7 @@ function allocate(
   sourceLimit = sourceTokens
 ): Portion[] {
   let bytes = Math.min(responseBytes, capacity.bytes);
+  const responseTokens = scope().budget.limits.resultTokens;
   let unitsLeft = Math.min(responseTokens, poolTokens, capacity.tokens) * charsPerToken;
   const bySource = new Map<string, number>();
   const byQuery = new Map<number, Map<string, number>>();
@@ -167,6 +167,23 @@ export function deliverEvidence<T>(
       truncate,
     }))
   );
+  // Decide priority before measuring any frames. Only delivery capacity
+  // is shared here. Each occurrence keeps its original work and source caps.
+  const ranked = owners.flatMap((owner, occurrence) => {
+    if (!owner) return [];
+    const selected = rows.filter(row => row.occurrence === occurrence);
+    selected.sort((a, b) => b.score - a.score);
+    return [{ owner, occurrence, selected }];
+  });
+  ranked.sort((a, b) => {
+    const left = a.selected[0];
+    const right = b.selected[0];
+    if (!left || !right) return Number(!!right) - Number(!!left);
+    return (
+      right.score - left.score ||
+      (left.query < right.query ? -1 : left.query > right.query ? 1 : a.occurrence - b.occurrence)
+    );
+  });
   // Measure the exact response skeleton. Reserve the larger of the two
   // truncation markers for each group before admitting any evidence.
   const chunks = new Set(rows.map(row => row.chunk));
@@ -176,8 +193,7 @@ export function deliverEvidence<T>(
       return typeof value === 'bigint' ? value.toString() : value;
     });
   // A sibling may add a degradation notice or return no chunks at all.
-  // Reserve common fields once, then measure each entry against only its
-  // own share. Missing owners still require space for their failure records.
+  // Reserve common fields and every owner's omission record first.
   const header = frame({
     ...payload,
     queries: [],
@@ -188,51 +204,68 @@ export function deliverEvidence<T>(
     Math.max(0, payload.queries.length - 1) +
     Math.max(160, Buffer.byteLength(frame(payload.note ?? '')) + 8);
   let bytes = responseBytes - Buffer.byteLength(header) - common;
+  const responseTokens = scope().budget.limits.resultTokens;
   let units = responseTokens * charsPerToken - header.length - common;
-  const entries = payload.queries.map((_, i) => frame(compact(i, false)));
-  entries.forEach((entry, i) => {
+  const minimum = payload.queries.map((_, i) => frame(compact(i, !!owners[i])));
+  minimum.forEach((entry, i) => {
     if (owners[i]) return;
     bytes -= Buffer.byteLength(entry);
     units -= entry.length;
   });
-  const count = owners.filter(Boolean).length;
-  entries.forEach((entry, occurrence) => {
-    const owner = owners[occurrence];
-    if (!owner) return;
-    const selected = rows.filter(row => row.occurrence === occurrence);
-    const byteShare = Math.floor(bytes / count);
-    const unitShare = Math.floor(units / count);
+  const count = ranked.length;
+  const byteTarget = Math.floor(bytes / count);
+  const unitTarget = Math.floor(units / count);
+  for (const { occurrence } of ranked) {
+    bytes -= Buffer.byteLength(minimum[occurrence]);
+    units -= minimum[occurrence].length;
+  }
+  requireLimit(bytes >= 0 && units >= 0);
+  ranked.forEach(({ owner, occurrence, selected }) => {
+    bytes += Buffer.byteLength(minimum[occurrence]);
+    units += minimum[occurrence].length;
+    const entry = frame(compact(occurrence, false));
     const markers =
       groups.filter(group => group.occurrence === occurrence).length * ',"note":"truncated"'.length;
-    let freeBytes = byteShare - Buffer.byteLength(entry) - markers;
-    let freeUnits = unitShare - entry.length - markers;
+    let frameBytes = Buffer.byteLength(entry) + markers;
+    let frameUnits = entry.length + markers;
     // A lower-ranked candidate's frame must not displace the leading text.
     // Price the escaped prefix that could actually use this source's grant.
     const sourceLimit = owner.allowance?.rank
       ? preference
       : sourceTokens - preference * (count - 1);
-    selected.sort((a, b) => b.score - a.score);
     const first = JSON.stringify(selected[0]?.text.slice(0, preference * charsPerToken) ?? '');
     const neededBytes = Buffer.byteLength(first) - 2;
     const neededUnits = Math.ceil((first.length - 2) / charsPerToken) * charsPerToken;
-    while (selected.length > 1 && (freeBytes < neededBytes || freeUnits < neededUnits)) {
+    while (
+      selected.length > 1 &&
+      (frameBytes + neededBytes > Math.min(bytes, byteTarget) ||
+        frameUnits + neededUnits > Math.min(units, unitTarget))
+    ) {
       const row = selected.pop()!;
       const removed = frame(row.chunk);
       const comma = Number(row.group.length > 1);
       row.group.splice(row.group.indexOf(row.chunk), 1);
       row.truncate();
-      freeBytes += Buffer.byteLength(removed) + comma;
-      freeUnits += removed.length + comma;
+      frameBytes -= Buffer.byteLength(removed) + comma;
+      frameUnits -= removed.length + comma;
     }
+    // A leading hit can exceed an equal share. Fund it in the already
+    // determined order, before a cheaper sibling can consume its space.
+    const byteShare = Math.min(bytes, Math.max(byteTarget, frameBytes + neededBytes));
+    const unitShare = Math.min(units, Math.max(unitTarget, frameUnits + neededUnits));
+    const freeBytes = byteShare - frameBytes;
+    const freeUnits = unitShare - frameUnits;
     const capacity = { bytes: freeBytes, tokens: Math.floor(freeUnits / charsPerToken) };
     if (capacity.bytes < 0 || capacity.tokens < 0) {
       // Oversized mandatory fields must not revoke a sibling's success.
       const minimal = compact(occurrence, true);
-      const encoded = frame(minimal);
-      requireLimit(encoded.length <= unitShare && Buffer.byteLength(encoded) <= byteShare);
+      bytes -= Buffer.byteLength(minimum[occurrence]);
+      units -= minimum[occurrence].length;
       payload.queries[occurrence] = minimal;
       return;
     }
+    bytes -= byteShare;
+    units -= unitShare;
     const portions = allocate(selected, capacity, sourceLimit);
     portions.forEach(({ text, truncated }, i) => {
       if (!truncated) return;
