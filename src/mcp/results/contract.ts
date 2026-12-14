@@ -138,7 +138,13 @@ const outcome = z.enum([
   'not_attempted',
 ]);
 const method = z.enum(['semantic', 'lexical', 'hybrid']);
-const note = z.enum(['no_match', 'limit_exceeded', 'embedding_unavailable', 'truncated']);
+const note = z.enum([
+  'no_match',
+  'limit_exceeded',
+  'embedding_unavailable',
+  'truncated',
+  'semantic_coverage_partial',
+]);
 const queryFields = { outcome, method: method.optional(), note: note.optional() };
 const readQuery = z.strictObject({
   query: z.string(),
@@ -157,6 +163,8 @@ function validOutcome(q: Pick<QueryResult, 'outcome' | 'method' | 'note' | 'warn
   if (q.outcome === 'not_attempted')
     return (
       (!q.method && q.note === 'limit_exceeded') ||
+      (q.note === 'semantic_coverage_partial' &&
+        (q.method === 'hybrid' || (q.method === 'lexical' && degraded))) ||
       (q.method === 'lexical' && q.note === 'embedding_unavailable' && degraded)
     );
   if (q.outcome === 'no_match')
@@ -167,6 +175,27 @@ function validOutcome(q: Pick<QueryResult, 'outcome' | 'method' | 'note' | 'warn
     (!q.note || q.note === 'truncated' || q.note === 'limit_exceeded')
   );
 }
+
+// Only the containing page or enriched item can substantiate a query's note.
+function validCoverageNote(
+  value: string | undefined,
+  r?: Partial<RetrievalInfo>,
+  partial = r?.semanticCoverage === 'partial'
+): boolean {
+  if (value === 'semantic_coverage_partial')
+    return (
+      r?.semanticCoverage === 'partial' &&
+      r.embeddedChunks !== undefined &&
+      r.embeddedChunks > 0 &&
+      r.totalChunks !== undefined &&
+      r.embeddedChunks < r.totalChunks
+    );
+  if (value === 'semantic_coverage_complete')
+    return !partial && r?.semanticCoverage === 'complete' && r.embeddedChunks === r.totalChunks;
+  if (value === 'no_match' || value === 'no_relevant_content') return !partial;
+  return true;
+}
+
 const checkedQuery = readQuery.refine(q => {
   if (!q.query && !q.outcome) return !q.method && !q.warnings && !q.note;
   // Admission redacts an overlong query, retaining its unfunded position.
@@ -193,6 +222,10 @@ export const literalRetrieval = Object.freeze({
 } as const);
 export const find = z.strictObject({
   ...readBase,
+  // The literal fast path validates this payload directly, without Result.
+  note: readBase.note.refine(
+    value => value?.split('. ').every(part => validCoverageNote(part, literalRetrieval)) ?? true
+  ),
   totalMatches: count,
   truncated: z.boolean(),
   matches: z.array(
@@ -246,7 +279,9 @@ export const item = z
   })
   .refine(
     ({ retrieval, warnings }) =>
-      !retrieval || !('outcome' in retrieval) || validOutcome({ ...retrieval, warnings })
+      !retrieval ||
+      !('outcome' in retrieval) ||
+      (validOutcome({ ...retrieval, warnings }) && validCoverageNote(retrieval.note, retrieval))
   );
 export type Item = z.infer<typeof item>;
 const search = z.strictObject({
@@ -283,14 +318,26 @@ export type FindPayload = z.infer<typeof find>;
 export type SearchPayload = z.infer<typeof search>;
 export type ScreenshotPayload = z.infer<typeof screenshot>;
 export type Payload = ReadPayload | FindPayload | SearchPayload | ScreenshotPayload;
-export const Result = z.strictObject({
-  security,
-  delivery,
-  notice: z.string(),
-  retrieval: Retrieval.optional(),
-  error: Failure.optional(),
-  payload: z.union([find, read, search, screenshot, z.null()]),
-});
+export const Result = z
+  .strictObject({
+    security,
+    delivery,
+    notice: z.string(),
+    retrieval: Retrieval.optional(),
+    error: Failure.optional(),
+    payload: z.union([find, read, search, screenshot, z.null()]),
+  })
+  .refine(({ payload, retrieval, delivery }) => {
+    if (!payload || !('lastCrawled' in payload)) return true;
+    const partial =
+      retrieval?.semanticCoverage === 'partial' ||
+      delivery.conditions?.includes('semantic_coverage_partial');
+    const valid = (value?: string) => validCoverageNote(value, retrieval, partial);
+    // Page notices are joined with ". " and can carry several independent claims.
+    return (
+      (payload.note?.split('. ').every(valid) ?? true) && payload.queries.every(q => valid(q.note))
+    );
+  });
 export type Body = z.infer<typeof Result>;
 export const Meta = z.strictObject({
   capabilities: z.strictObject({
