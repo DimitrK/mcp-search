@@ -295,6 +295,7 @@ test.each(['release', 'send', 'stable'])(
         expect(page.note).toContain('no_relevant_content');
       } else {
         expect(page).toHaveProperty('error');
+        expect(page.error.code).toBe('internal_error');
         expect(result.isError).toBe(true);
         expect(wire.toString()).not.toMatch(/no_match|no_relevant_content|semanticCoverage/);
       }

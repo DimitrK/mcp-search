@@ -1,3 +1,4 @@
+import { holdClaim } from '../transport/deliveryGuard';
 import { withProvenance, type Provenance } from '../core/security/provenance';
 import { checkDocument, withEmbeddingSource } from '../core/security/persistence';
 import {
@@ -152,7 +153,7 @@ export function loadPage(
 
 type Retrieved = (PageState | FindPayload) & { readonly provenance?: Provenance };
 
-function readWith<T>(
+function readWith<T extends object>(
   input: ReadFromPageInputType,
   logger: pino.Logger,
   project: (page: Retrieved) => T,
@@ -223,8 +224,11 @@ function readWith<T>(
     },
     { cached, signal, started }
   ).then(({ result, url, generation }) => {
-    if (generation && generation !== indexGeneration(url))
-      throw new DatabaseError('index_invalidated');
+    if (generation) {
+      holdClaim(result, () => {
+        if (generation !== indexGeneration(url)) throw new DatabaseError('index_invalidated');
+      });
+    }
     return result;
   });
 }
