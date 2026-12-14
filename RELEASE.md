@@ -4,9 +4,16 @@ This guide explains how to create releases with automatic version bumping and ta
 
 ## 🖱️ Release from GitHub
 
-1. Open **Actions → Release → Run workflow** on `master`.
-2. Pick the bump: `patch`, `minor` or `major`.
-3. The workflow bumps `package.json`, commits `chore: bump version to vX.Y.Z` to `master`, pushes tag `vX.Y.Z`, and starts the CI/CD pipeline on that tag, which tests and publishes to npm, Docker Hub and GitHub Releases.
+`master` only accepts changes through pull requests, so a release goes through a PR you review:
+
+1. Open **Actions → Release → Run workflow** on `master` and pick the bump: `patch`, `minor` or `major`.
+2. The workflow pushes a `release/vX.Y.Z` branch with the version bump and opens a **draft** PR.
+3. Review it and click **Ready for review**. That starts CI and CodeQL (they don't start on PRs a workflow opens). Merge when green.
+4. The merge changes the version in `package.json`, so the Release workflow tags `vX.Y.Z` and starts the CI/CD pipeline on the tag, which publishes to npm, Docker Hub and GitHub Releases.
+
+To cancel, close the PR and delete its branch. Bumping the version in any other PR releases it the same way once merged.
+
+Requires **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**.
 
 The local flow below still works.
 

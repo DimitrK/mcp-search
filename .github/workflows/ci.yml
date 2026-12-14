@@ -8,6 +8,8 @@ on:
   workflow_dispatch:
   pull_request:
     branches: [main, master, develop]
+    # ready_for_review: release PRs are opened as drafts by release.yml, whose own pushes and PRs don't trigger workflows
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     # Weekly dependency audit
     - cron: '0 2 * * 1'
