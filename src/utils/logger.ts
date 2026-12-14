@@ -45,7 +45,7 @@ const inboundFields = [
 export function logInbound(
   values: Partial<Record<(typeof inboundFields)[number], number>>,
   log = getLogger()
-) {
+): void {
   const event: Record<string, string | number> = { reason: 'inbound' };
   for (const field of inboundFields) {
     const value = values[field];

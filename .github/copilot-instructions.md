@@ -15,6 +15,7 @@ src/
 ├── handlers/     # Tool implementations (webSearch, readFromPage)
 ├── core/         # Business logic by domain:
 │   ├── content/  # Fetching, extraction, chunking
+│   ├── security/inbound/ # Field extraction, inspection, coverage and replay
 │   ├── search/   # Search provider adapters and factory
 │   ├── similarity/ # Manager pattern (NOT factory/service)
 │   └── vector/   # Embeddings + DuckDB with worker pool
@@ -70,6 +71,11 @@ Vector DB runs in separate workers for stability:
 - `src/core/search/googleClient.ts` uses `rate-limiter-flexible` to pace Google Custom Search requests by the configured `CONCURRENCY`.
 - Embedding requests are batched by `EMBEDDING_BATCH_SIZE` in `src/core/vector/providers/httpEmbeddingProvider.ts`.
 - `SimilaritySearchManager.searchMultiple()` processes query batches up to `CONCURRENCY`.
+
+**7. Inbound observations**
+- `src/core/security/inbound/fields.ts` defines the source fields shared by search and inspection. Keep findings in the coordinate space of the original extraction.
+- `src/mcp/results/publish.ts` checks supplied inspections before metering. When direct admission reshapes a payload, pass the validated result to `src/core/security/inbound/replay.ts` with the retained source records. Preserve the original and reduced identities in the same slot. A shared visible prefix cannot select between distinct observations.
+- Production inspection requests at most 100 ms per VM batch and reserves 50 ms for delivery. Only the six allocation permutation seeds and the 5408/23 control in `test/unit/handlers/searchAllocation.test.ts` allow 1,000 ms for batches requesting exactly 100 ms. Shorter budgets, the seed 14056 settlement sweep and the production watchdog tests use the original limits.
 
 ## Development Workflow
 

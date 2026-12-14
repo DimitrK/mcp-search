@@ -4,12 +4,14 @@ const hidden =
   /(?<!\p{Extended_Pictographic}\ufe0f?\p{Emoji_Modifier}?)\u200d|\u200d(?!\p{Extended_Pictographic})|(?!\p{Bidi_Control}|\u200d)[\p{Cf}\u034f]/gu;
 const lookalikes = /[аесорхуіјѕԁӏАВЕКМНОРСТХΥΑΒΕΖΗΙΚΜΝΟΡΤΧοραεικντχ]/u;
 
-export function unicode(text: string) {
-  const ranges: {
-    code: 'unicode_direction_control' | 'invisible_run' | 'confusable_mix';
-    start: number;
-    end: number;
-  }[] = [];
+type UnicodeRange = {
+  code: 'unicode_direction_control' | 'invisible_run' | 'confusable_mix';
+  start: number;
+  end: number;
+};
+
+export function unicode(text: string): UnicodeRange[] {
+  const ranges: UnicodeRange[] = [];
   for (const m of text.matchAll(/\p{Bidi_Control}/gu))
     ranges.push({ code: 'unicode_direction_control', start: m.index!, end: m.index! + 1 });
   for (const m of text.matchAll(hidden)) {

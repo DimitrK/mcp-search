@@ -263,10 +263,10 @@ async function withInspectionTrace(
 
 function allocationSearch(
   { groups, shuffled, queryOrder, limits, enrich }: AllocationFixture,
-  permuted = false
+  { isPermuted = false }: { isPermuted?: boolean } = {}
 ): Promise<Reply> {
   const options = { display: true, enrich };
-  return permuted
+  return isPermuted
     ? searchFixture(shuffled, limits, { ...options, queryOrder })
     : searchFixture(groups, limits, options);
 }
@@ -275,7 +275,7 @@ async function compareOrders(
   fixture: AllocationFixture
 ): Promise<{ baseline: Reply; actual: Reply }> {
   const baseline = await allocationSearch(fixture);
-  const actual = await allocationSearch(fixture, true);
+  const actual = await allocationSearch(fixture, { isPermuted: true });
   return { baseline, actual };
 }
 
@@ -1928,6 +1928,8 @@ function canAdmitSnippet(fixture: Settlement, v: Variant, pool: number) {
 
 async function checkPermutations() {
   const seed = 14056;
+  // Observe the real watchdog here, including fixture 74 at pool 11.
+  const inspections = jest.spyOn(inbound, 'inspectSearch');
   const trace = jest.spyOn(order, 'rankSearch');
   const limits = budget.effectiveLimits;
   const effective = jest.spyOn(budget, 'effectiveLimits');
@@ -1962,6 +1964,8 @@ async function checkPermutations() {
           failures.get(why)!.add(index + '/' + pool);
         };
         let delivery: string | undefined;
+        let baseline: (() => unknown) | undefined;
+        let captured = false;
         if (!pool) effective.mockImplementation(() => ({ ...limits(), evidenceTokens: 0 }));
         for (const variant of variants) {
           jest.clearAllMocks();
@@ -1974,8 +1978,28 @@ async function checkPermutations() {
           if (JSON.stringify(trace.mock.results.at(-1)?.value) !== ranking) fail('rank');
           const actual = byQuery(reply);
           const visible = JSON.stringify([actual, reply.structuredContent.delivery]);
+          const result = inspections.mock.results.at(-1);
+          const inspection = result?.type === 'return' ? result.value : undefined;
+          const snapshot = () => ({
+            variant: variants.indexOf(variant),
+            items: actual,
+            delivery: reply.structuredContent.delivery,
+            inspection: diagnostic(reply, inspection),
+            reports:
+              inspection &&
+              Array.from(inspection.reports.values(), ({ digest: _digest, ...report }) => report),
+          });
           delivery ??= visible;
-          if (visible !== delivery) fail('permutation');
+          baseline ??= snapshot;
+          if (visible !== delivery) {
+            fail('permutation');
+            if (!captured) {
+              console.error(
+                JSON.stringify({ seed, index, pool, baseline: baseline(), differing: snapshot() })
+              );
+              captured = true;
+            }
+          }
           if (!prefixOf(actual, full)) fail('prefix');
           // A higher-ranked opening can replace a cheaper one at the next pool.
           const expected = rankedCharges(fixture, variant, pool, room(pool));
@@ -2007,6 +2031,7 @@ async function checkPermutations() {
       });
     }
   } finally {
+    inspections.mockRestore();
     effective.mockRestore();
     trace.mockRestore();
   }

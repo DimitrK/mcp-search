@@ -412,7 +412,7 @@ export function tryPublish(plan: Plan, jpeg?: string): Published | undefined {
   if (plan.inspection && !matchesInspection(plan)) throw new ControlError('inspection_failed');
   const original = plan;
   const inspection = plan.inspection ?? inspect(plan);
-  let sources = plan.sources.map(s => reported(s, inspection, true));
+  let sources = plan.sources.map(s => reported(s, inspection, { shouldIncludeCoordinates: true }));
   if (
     plan.retrieval === literalRetrieval &&
     sources.length === 1 &&
@@ -441,7 +441,8 @@ export function tryPublish(plan: Plan, jpeg?: string): Published | undefined {
   budget.meter('resultTokens', tokens(textBytes));
   budget.meter('envelopeBytes', bytes);
   budget.meter('evidenceTokens', cost.tokens);
-  recordObservation(plan.sources, inspection, original);
+  const delivered = plan === original ? undefined : output.structuredContent.payload;
+  recordObservation(plan.sources, inspection, original, delivered);
   issued.add(output);
   return output;
 }

@@ -144,7 +144,7 @@ export function pageRecord(coverage?: Source['coverage']): Source {
   }
   return source;
 }
-export function mandatory(plan: Plan) {
+export function mandatory(plan: Plan): Source[] {
   const { inspection, sources } = plan;
   return inspection ? sources.map(s => reported(s, inspection)) : sources;
 }

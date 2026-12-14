@@ -355,6 +355,14 @@ web.readFromPage({
 - [ ] Memory usage can be monitored during operation
 - [ ] Request replay works for debugging complex scenarios
 
+### I3 inbound observations
+
+- [x] Inspect extracted text and metadata before selection, preserve original coordinates and report aggregate metrics.
+- [x] Reject mismatched inspections before recording or charging a publication.
+- [x] Bind clipped and reduced deliveries to their original observation. Refresh and evict all views together and leave shared prefixes ambiguous.
+
+The [inspection tests](test/integration/inboundObservation.test.ts) cover the production watchdog and ledger. The [admission tests](test/integration/inboundAdmission.test.ts) check the delivered fields, the five charges and the 1,024-slot boundary. This replay window is local to the process and stores observation details and keyed fingerprints.
+
 ### Verification:
 
 ```bash

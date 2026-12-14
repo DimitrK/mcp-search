@@ -1,4 +1,5 @@
-import { bindProjection, inspectSearch, type Fields } from '../../core/security/inbound/coverage';
+import { bindProjection, inspectSearch } from '../../core/security/inbound/coverage';
+import type { InspectionLink } from '../../core/security/inbound/fields';
 import { rankSearch, compare, type SearchKey } from './searchOrder';
 import { effectiveLimits } from '../../core/security/budget';
 import { boundedText, boundedPath } from './fields';
@@ -9,12 +10,8 @@ import type { Condition, Item, SearchPayload, Source } from './contract';
 import { eligible, envelope, mandatory, record, security, type Plan } from './envelope';
 import { bothCopies, capacity, fits, ownerCapacities, type Take } from './publish';
 
-export interface SearchLink {
-  extraction?: Fields;
-  source: Source;
+export interface SearchLink extends InspectionLink {
   group: number;
-  item: Item;
-  display: Pick<Item, 'displayLink' | 'formattedUrl'>;
 }
 type SearchPlan = Plan & { payload: SearchPayload };
 type Reference = NonNullable<Item['inPageMatchingReferences']>['relevantChunks'][number];

@@ -795,9 +795,11 @@ Findings in `security.sources[].findings` use `instruction_like_text` or `unicod
 
 The optional scanner considers up to 65,536 UTF-16 units per source and modality, subject to a time budget. Any finding, including a pre-existing omission, records a positive would-withhold decision. A complete clean text and metadata scan records a negative. Otherwise the decision is unknown.
 
-The server retains the latest 1,024 distinct observations in memory. Replay matches the policy version, ordered source records and extracted fields, inspection coverage, ordered findings and omission counts. Object property order and elapsed time do not affect identity. A skipped inspection cannot replace a completed inspection of the same content. If direct admission removes sources, the original and admitted source lists identify the same observation. A reconstruction without an inspection must match exactly one retained observation.
+The server retains the latest 1,024 distinct observations in memory. Replay matches the policy version, ordered source records and extracted fields, inspection coverage, ordered findings and omission counts. Object property order and elapsed time do not affect identity. A skipped inspection cannot replace a completed inspection of the same content.
 
-A supplied inspection must match the source and its original extraction. The selectors also bind a clipped result to that inspection so that findings outside the delivered text retain their original coordinates. Restart clears these records. Only aggregate counts, rates and timing measurements enter logs. See the [I3 fixture report](test/integration/security-i3.md) and [round-five replay checks](test/integration/security-i3-r5.md).
+Direct admission can remove one source and shorten another. The original plan, the retained source records with their original fields, and those same records with the delivered fields all point to one observation. They refresh and expire together. If two originals produce the same visible prefix, replay of that prefix alone returns no match. Each original still identifies its own observation.
+
+A supplied inspection must match the source and its original extraction. The selectors also bind a clipped result to that inspection so that findings outside the delivered text retain their original coordinates. Restart clears these records. Only aggregate counts, rates and timing measurements enter logs. See the [I3 fixture report](test/integration/security-i3.md), [round-five replay checks](test/integration/security-i3-r5.md) and [direct admission checks](test/integration/security-i3-r7.md).
 
 #### Evidence field limits
 

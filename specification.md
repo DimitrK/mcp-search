@@ -353,7 +353,15 @@ A failed crawl retains its provider item fields and adds `error`, including `sta
 
 - Logging: `pino` debug level in development; redact secrets; log fetches, cache hits, embedding batches, DB init. Correlation IDs for request tracing.
 - Security: only `http(s)` URLs; strip scripts/styles; ignore robots as specified; no auth flows.
-- Observability: No-op metrics collector interface with hooks for future monitoring integration.
+- Inbound observations emit aggregate counts, rates and scanner timing through the logger. Source content, fingerprints and per-source findings stay out of these events.
+
+#### Inbound inspection and replay
+
+Handlers inspect eligible extracted text and metadata before selecting evidence. The [coverage module](src/core/security/inbound/coverage.ts) records inspection completeness and findings independently of the source decision. Coordinates refer to the original fields in UTF-16 units. The [coverage and field table](README.md#inbound-observations) describes the inputs for each tool.
+
+The [publisher](src/mcp/results/publish.ts) validates supplied inspections against the original extraction and any selector-bound projection before metering. After successful direct admission it passes the validated payload to the [replay store](src/core/security/inbound/replay.ts) if the frame changed. The store fingerprints the delivered fields using the retained source records. This lookup cannot authorize an inspection for different content.
+
+One slot holds the original identity, the retained sources with original fields and any distinct delivered view. Replay requires a unique matching slot. Equal visible prefixes from different originals remain ambiguous. Repeating the same admission refreshes the slot. The process keeps at most 1,024 slots and evicts all identities of the oldest slot together. Replay neither rescans evidence nor charges the call.
 
 ### Development Approach & Code Quality
 
@@ -400,6 +408,7 @@ src/
     constants.ts                   # Application constants
   mcp/
     schemas.ts                     # Zod schemas for tool inputs/outputs
+    results/                       # Evidence selection, envelopes and publication
     errors.ts                      # MCP-compliant error classes
     mcpServer.ts                   # Tool registration and MCP protocol setup
   handlers/
@@ -408,6 +417,7 @@ src/
     screenshot.ts                  # web.screenshot tool implementation
   core/
     errors/                       # Tool error codes, mapping, and envelopes
+    security/inbound/              # Field extraction, scanning, coverage and private replay
     search/
       googleClient.ts              # Google Custom Search API client
       searchProvider.ts            # Provider-neutral search adapter contract
