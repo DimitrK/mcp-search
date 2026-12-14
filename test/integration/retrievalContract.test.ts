@@ -226,11 +226,24 @@ describe('document batch recovery', () => {
       error: { code: 'embedding_unavailable' },
     });
     expect(body.payload.queries).toMatchObject([
-      { outcome: 'not_attempted', note: 'embedding_unavailable', results: [] },
+      { outcome: 'no_match', method: 'lexical', note: 'no_match', results: [] },
       { outcome: 'lexical_match', results: [{ text: rows[23], score: 0.5 }] },
     ]);
     expect(JSON.stringify(body)).not.toContain('semantic_coverage_partial');
     expect(body.delivery.conditions ?? []).not.toContain('no_relevant_content');
+  });
+
+  test('two failed transient queries do not publish full coverage', async () => {
+    const { replies, read } = await article(24, 8, 'transient');
+    replies.set('absent', [400]);
+    replies.set('saffron', [400]);
+    const body = await read();
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'failed',
+      embeddedChunks: 0,
+      totalChunks: 24,
+      error: { code: 'embedding_unavailable' },
+    });
   });
 
   test('zero document capacity with a lexical hit is failed, never partial', async () => {
@@ -266,6 +279,77 @@ describe('document batch recovery', () => {
       },
       undefined,
       { pageMs: 4000 }
+    );
+  });
+
+  test('a delayed prefix write expires before lexical publication and before POST two', async () => {
+    const { rows, url, posts, replies } = await article(3, 2);
+    replies.set(rows[2], ['stall']);
+    const pool = await getPool();
+    jest.spyOn(pool, 'runInTransaction').mockImplementationOnce(async () => {
+      const { signal } = scope();
+      await once(signal, 'abort');
+      throw signal.reason;
+    });
+    const reply = await withCall(
+      () => handleReadFromPage({ url, query: 'saffron', maxResults: 1 }, logger),
+      undefined,
+      { pageMs: 4000 }
+    );
+    expect(reply.structuredContent).toMatchObject({
+      payload: {
+        queries: [{ outcome: 'lexical_match', results: [{ text: rows[2], score: 0.5 }] }],
+      },
+    });
+    expect(posts).toEqual(rows.slice(0, 2));
+  });
+
+  test('a single transient query keeps its mixed batch when the next POST stalls', async () => {
+    const { rows, url, replies } = await article(30, 6, 'transient');
+    replies.set(rows[5], ['stall']);
+    await withCall(
+      async () => {
+        const reply = await handleReadFromPage({ url, query: 'cobalt', maxResults: 1 }, logger);
+        expect(reply.structuredContent).toMatchObject({
+          retrieval: { semanticCoverage: 'partial', embeddedChunks: 5, totalChunks: 30 },
+          payload: {
+            queries: [{ outcome: 'semantic_match', results: [{ text: rows[3], score: 1 }] }],
+          },
+        });
+        expect(scope().budget.used).toMatchObject({ queries: 1, embeddingInputs: 12 });
+      },
+      undefined,
+      { pageMs: 4000 }
+    );
+  });
+
+  test('a later byte limit leaves the first transaction paid and committed', async () => {
+    const { url, posts } = await fixture('fresh');
+    const provider = new HttpEmbeddingProvider({
+      type: 'http',
+      serverUrl: process.env.EMBEDDING_SERVER_URL,
+      apiKey: process.env.EMBEDDING_SERVER_API_KEY,
+      modelName: process.env.EMBEDDING_MODEL_NAME,
+      batchSize: 2,
+    });
+    const chunks = Array.from('abcdef', text => ({
+      id: text,
+      text,
+      tokens: 1,
+      sectionPath: [],
+      overlapTokens: 0,
+    }));
+    await withCall(
+      async () => {
+        await new EmbeddingIntegrationService(provider).storeWithEmbeddings(url, chunks);
+        expect(posts).toEqual(['a', 'b', 'c', 'd']);
+        expect(scope().budget.used).toMatchObject({ embeddingInputs: 4, chunks: 6, textBytes: 19 });
+        expect(await getAllChunksByUrl(url)).toMatchObject(
+          chunks.map(({ text }, i) => ({ text, embedded: i < 2 }))
+        );
+      },
+      undefined,
+      { textBytes: 25 }
     );
   });
 

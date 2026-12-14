@@ -52,22 +52,26 @@ function vectorBytes(vector: number[], first: boolean) {
 
 export function chargeEmbeddingBatch(batch: number[][], first: boolean) {
   const { budget } = scope();
-  for (const vector of batch) {
-    const bytes = vectorBytes(vector, first);
-    budget.charge('textBytes', bytes);
-    vectors.set(vector, { budget, bytes });
-    first = false;
-  }
+  // An unaffordable batch must leave the preceding hit's output bytes intact.
+  const sizes = batch.map((vector, i) => vectorBytes(vector, first && i === 0));
+  budget.charge(
+    'textBytes',
+    sizes.reduce((sum, bytes) => sum + bytes, 0)
+  );
+  batch.forEach((vector, i) => vectors.set(vector, { budget, bytes: sizes[i] }));
+}
+
+export function chargeStoredVector(vector: number[], first: boolean, budget = scope().budget) {
+  const prior = vectors.get(vector);
+  vectors.delete(vector);
+  const bytes = vectorBytes(vector, first);
+  budget.charge('textBytes', Math.max(0, bytes - (prior?.budget === budget ? prior.bytes : 0)));
 }
 
 export function chargeStoredChunks(rows: Row[]) {
   const budget = currentSignal() ? scope().budget : new Budget();
   for (const row of rows) {
     charge(budget, row, row.text, row.section_path ?? '');
-    if (row.embedding === null) continue;
-    const prior = vectors.get(row.embedding);
-    vectors.delete(row.embedding);
-    const bytes = vectorBytes(row.embedding, row === rows[0]);
-    budget.charge('textBytes', Math.max(0, bytes - (prior?.budget === budget ? prior.bytes : 0)));
+    if (row.embedding !== null) chargeStoredVector(row.embedding, row === rows[0], budget);
   }
 }

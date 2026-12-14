@@ -2,18 +2,20 @@
  * Abstract base class for embedding providers
  */
 export abstract class EmbeddingProvider {
+  readonly batchSize?: number;
+
   /**
    * Generate embeddings for an array of texts
    * @param texts Array of text strings to embed
    * @param queryCount Leading query inputs to debit on each submission
-   * @param onBatch Receives each validated, paid batch before the next submission
-   * @returns Vectors in input order, possibly a prefix if a later document batch fails
+   * @param consume Receives paid batches in order before the next submission
+   * @returns Vectors not delivered to the consumer, in input order
    */
   abstract embed(
     texts: string[],
     queryCount?: number,
     indexDimension?: number,
-    onBatch?: (batch: number[][]) => void
+    consume?: (batch: number[][], offset: number) => Promise<void>
   ): Promise<number[][]>;
 
   /**

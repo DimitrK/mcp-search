@@ -36,7 +36,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   private readonly apiKey: string;
   private readonly modelName: string;
   private dimension: number | null = null; // Auto-detected on first request
-  private readonly batchSize: number;
+  readonly batchSize: number;
   private readonly timeoutMs: number;
 
   constructor(config: EmbeddingProviderConfig) {
@@ -74,19 +74,14 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
     return this.modelName;
   }
 
-  /**
-   * Generate embeddings for an array of texts using batching
-   */
   async embed(
     texts: string[],
     queryCount = 0,
     indexDimension?: number,
-    onBatch?: (batch: number[][]) => void
+    consume?: (batch: number[][], offset: number) => Promise<void>
   ): Promise<number[][]> {
     requireLimit(Number.isSafeInteger(queryCount) && queryCount >= 0 && queryCount <= texts.length);
-    if (texts.length === 0) {
-      return [];
-    }
+    if (!texts.length) return [];
 
     return withCall(async () => {
       const { budget } = scope();
@@ -96,29 +91,33 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
       // complete operation before the first of multiple HTTP submissions.
       if (texts.length > this.batchSize) inspectOutbound(texts, log);
       const results: number[][] = [];
+      let offset = 0;
       for (const batch of this.createBatches(texts)) {
         let batchResult: number[][];
         try {
           batchResult = await withTiming(log, 'embedding.batch', () =>
             this.embedBatch(
               batch,
-              Math.min(batch.length, Math.max(0, queryCount - results.length)),
+              Math.min(batch.length, Math.max(0, queryCount - offset)),
               indexDimension
             )
           );
+          chargeEmbeddingBatch(batchResult, offset === 0);
         } catch (error) {
-          // A query alone cannot rank anything. Never mask a policy denial.
+          // Only a consumer that has already accepted documents can
+          // finish with a prefix. Array callers still require every vector.
           if (
-            results.length <= queryCount ||
+            !consume ||
+            offset <= queryCount ||
             error instanceof TimeoutError ||
             (error instanceof ControlError && error.reason !== 'limit_exceeded')
           )
             throw error;
           break;
         }
-        chargeEmbeddingBatch(batchResult, results.length === 0);
-        results.push(...batchResult);
-        onBatch?.(batchResult);
+        if (consume) await consume(batchResult, offset);
+        else results.push(...batchResult);
+        offset += batchResult.length;
       }
       return results;
     });

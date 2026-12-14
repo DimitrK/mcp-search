@@ -5,6 +5,7 @@ import {
   retrievalCoverage,
   retrievalMethod,
   settleQueries,
+  type SemanticChunk,
 } from './retrieval';
 import { RelevantChunkMapper } from './mappers/relevantChunkMapper';
 import { flows, indexGeneration } from '../security/policy';
@@ -228,6 +229,21 @@ export class SimilaritySearchManager {
       childLogger.debug('Storing content with embeddings');
       await this.embeddingService.storeWithEmbeddings(url, chunks, options);
     });
+  }
+
+  async prepareRanking(
+    url: string,
+    query: string,
+    maxResults: number
+  ): Promise<() => Promise<SemanticChunk[]>> {
+    const rank = await this.embeddingService.prepareQuery(url, query, maxResults);
+    const threshold = getEnvironment().SIMILARITY_THRESHOLD;
+    return async () => {
+      const rows = await rank();
+      return RelevantChunkMapper.mapChunksToRelevant(
+        consolidateRanked(rows.filter(row => row.score >= threshold))
+      );
+    };
   }
 
   /**
