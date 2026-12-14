@@ -1,3 +1,5 @@
+import { ReadFromPageInput } from '../../../src/mcp/schemas';
+import { getPageText } from '../../../src/core/content/pageTextCache';
 import { withCall } from '../../../src/core/security/budget';
 import { semanticChunker } from '../../../src/core/content/chunker';
 import { createEmbeddingProvider } from '../../../src/core/vector/embeddingProvider';
@@ -10,7 +12,7 @@ import { fetchUrl } from '../../../src/core/content/httpContentFetcher';
 import { SimilaritySearchManager } from '../../../src/core/similarity/similaritySearchManager';
 import { EmbeddingServiceError } from '../../../src/core/similarity/types';
 import { EmbeddingError, TimeoutError } from '../../../src/mcp/errors';
-import { extractContent } from '../../../src/core/content/htmlContentExtractor';
+import { extractWithReadability } from '../../../src/core/content/extractors/readabilityExtractor';
 import { getAllChunksByUrl } from '../../../src/core/vector/store/chunks';
 import { upsertDocument, type DocumentRow } from '../../../src/core/vector/store/documents';
 import type { StoreWithEmbeddingsOptions } from '../../../src/core/vector/embeddingIntegrationService';
@@ -28,8 +30,8 @@ jest.mock('../../../src/core/content/httpContentFetcher', () => ({
   }),
 }));
 
-jest.mock('../../../src/core/content/htmlContentExtractor', () => ({
-  extractContent: jest.fn().mockResolvedValue({
+jest.mock('../../../src/core/content/extractors/readabilityExtractor', () => ({
+  extractWithReadability: jest.fn().mockResolvedValue({
     title: 'Test Page',
     textContent: 'Test content for embedding',
     markdownContent: '# Test\n\nContent',
@@ -162,7 +164,7 @@ describe('Read From Page Handler', () => {
   });
 
   test('8 browser rendered document supplies runtime JSON-LD, title and lang', async () => {
-    const mocked = extractContent as jest.MockedFunction<typeof extractContent>;
+    const mocked = extractWithReadability as jest.MockedFunction<typeof extractWithReadability>;
     mocked.mockResolvedValueOnce({
       title: 'Extractor title',
       textContent: 'long rendered content',
@@ -177,6 +179,12 @@ describe('Read From Page Handler', () => {
       (await handleReadFromPage({ url: 'https://example.com' }, mockLogger)).content[0].text
     ).payload;
     expect(response.title).toBe('Runtime headline');
+    expect(getPageText('https://example.com/')?.metadata).toMatchObject({
+      title: 'Runtime headline',
+      lang: 'fr',
+      publishedAt: '2026-03-04T00:00:00Z',
+      truncated: false,
+    });
     expect(response).not.toHaveProperty('metadata');
   });
 
@@ -184,6 +192,10 @@ describe('Read From Page Handler', () => {
     const included = JSON.parse(
       (await handleReadFromPage({ url: 'https://example.com' }, mockLogger)).content[0].text
     ).payload;
+    expect(ReadFromPageInput.parse({ url: 'https://example.com' }).includeMetadata).toBe(true);
+    const metadata = getPageText('https://example.com/')?.metadata;
+    expect(metadata).toBeDefined();
+    expect(included.title).toBe(metadata?.title);
     expect(included).not.toHaveProperty('metadata');
     const omitted = JSON.parse(
       (await handleReadFromPage({ url: 'https://example.com', includeMetadata: false }, mockLogger))
@@ -359,6 +371,7 @@ describe('Read From Page Handler', () => {
 
   describe('query term fallback', () => {
     const url = 'https://example.com/';
+    const degraded = { method: 'lexical', warnings: ['embedding_unavailable'] };
     const matchingChunk = {
       sourceId: 's1',
       id: 'alpha',
@@ -399,7 +412,7 @@ describe('Read From Page Handler', () => {
       const result = await handleReadFromPage({ url, query, maxResults: 3 }, mockLogger);
 
       expect(JSON.parse(result.content[0].text).payload.queries).toEqual([
-        { query, results: [matchingChunk] },
+        { query, results: [matchingChunk], ...degraded, outcome: 'lexical_match' },
       ]);
     });
 
@@ -441,9 +454,21 @@ describe('Read From Page Handler', () => {
 
       expect(result).not.toHaveProperty('isError');
       expect(payload.warnings).toEqual(['embedding_unavailable']);
+      expect(result.structuredContent.delivery.conditions ?? []).not.toContain(
+        'no_relevant_content'
+      );
       expect(payload.queries).toEqual([
-        { query, results, ...(!results.length && { outcome: 'no_relevant_content' }) },
         {
+          query,
+          results,
+          ...degraded,
+          ...(results.length
+            ? { outcome: 'lexical_match' }
+            : { outcome: 'no_match', note: 'no_match' }),
+        },
+        {
+          ...degraded,
+          outcome: 'lexical_match',
           query: 'beta',
           results: [{ sourceId: 's1', id: 'beta', text: 'Beta content', score: 0.5 }],
         },
@@ -494,6 +519,7 @@ describe('Read From Page Handler', () => {
     const parsedResponse = JSON.parse(result.content[0].text).payload;
     expect(parsedResponse).toHaveProperty('url');
     expect(parsedResponse).toHaveProperty('lastCrawled');
+    expect(parsedResponse).not.toHaveProperty('metadata');
   });
   test('7. Unsupported schemes and invalid URLs never reach the network', async () => {
     const mockedFetch = fetchUrl as jest.MockedFunction<typeof fetchUrl>;
@@ -531,8 +557,8 @@ describe('Read From Page Handler', () => {
     }
   });
 
-  test('Raw fallback keeps its note without page metadata', async () => {
-    jest.mocked(extractContent).mockResolvedValueOnce({
+  test('Raw fallback keeps its note and metadata.truncated null', async () => {
+    jest.mocked(extractWithReadability).mockResolvedValueOnce({
       title: 'Raw title',
       textContent: 'Raw text content',
       markdownContent: 'Raw text content',
@@ -540,11 +566,23 @@ describe('Read From Page Handler', () => {
       extractionMethod: 'raw',
       note: 'Content extraction severely degraded - raw text only, no HTML structure preserved',
     });
+    jest
+      .mocked(semanticChunker.chunk)
+      .mockReturnValueOnce([
+        { id: 'raw', text: 'Raw text content', sectionPath: [], tokens: 4, overlapTokens: 0 },
+      ]);
+    jest.mocked(getAllChunksByUrl).mockResolvedValueOnce([{ id: 'raw', text: 'Raw text content' }]);
     const result = await handleReadFromPage({ url: 'https://example.com' }, mockLogger);
     const payload = JSON.parse(result.content[0].text).payload;
     expect(result).not.toHaveProperty('isError');
     expect(payload.warnings).toContain('raw_fallback');
-    expect(payload.note).toContain('raw text only');
+    expect(payload.note).toBe(
+      'Content extraction severely degraded - raw text only, no HTML structure preserved'
+    );
+    expect(getPageText('https://example.com/')?.metadata.truncated).toBeNull();
+    expect(payload.queries[0].results).toMatchObject([
+      { sourceId: 's1', text: 'Raw text content' },
+    ]);
     expect(payload).not.toHaveProperty('metadata');
   });
 

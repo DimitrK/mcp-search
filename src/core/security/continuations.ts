@@ -16,6 +16,7 @@ export interface PageState {
   hash: string;
   payload: ReadPayload;
   retrieval: RetrievalInfo;
+  continuation?: ReadPayload['queries'];
 }
 export interface Position {
   index: number;

@@ -1,3 +1,4 @@
+import { checkDeadline, trackStartup } from '../../../security/budget';
 import { Worker } from 'worker_threads';
 import { spawn, ChildProcess } from 'child_process';
 import { once } from 'node:events';
@@ -11,6 +12,7 @@ const workerDirectory = dirname(fileURLToPath(import.meta.url));
 const CLOSE_GRACE_MS = 500;
 
 let worker: Worker | ChildProcess | null;
+const startupCancellation = new WeakMap<Worker, Int32Array>();
 let isInitialized = false;
 let initPromise: Promise<boolean> | null = null;
 let stoppingWorker: Promise<void> | undefined;
@@ -108,6 +110,7 @@ function getWorker() {
     const cp = spawn(process.execPath, [workerPath], {
       env: { ...process.env, DB_PATH: dbPath },
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      serialization: 'advanced',
     });
     cp.on('error', () => {
       rejectAllInflightOperations();
@@ -144,12 +147,14 @@ function getWorker() {
       allowRestart = restart;
     });
   } else {
+    const cancelled = new Int32Array(new SharedArrayBuffer(4));
     const wt = new Worker(workerPath, {
-      workerData: { dbPath },
+      workerData: { dbPath, cancelled },
       env: { ...process.env },
       stdout: true,
       stderr: true,
     });
+    startupCancellation.set(wt, cancelled);
     wt.stdout?.resume();
     wt.stderr?.resume();
     worker = wt;
@@ -185,8 +190,9 @@ async function ensureInitialized() {
   if (isInitialized) return;
   if (initPromise) return initPromise;
 
+  const session = getWorker();
   initPromise = new Promise<boolean>((resolve, reject) => {
-    const w = getWorker() as unknown as MinimalMessenger;
+    const w = session as unknown as MinimalMessenger;
 
     // Worker initialization can legitimately take time due to:
     // - DuckDB database file creation/opening
@@ -202,7 +208,16 @@ async function ensureInitialized() {
       );
     }, WORKER_INIT_TIMEOUT_MS);
 
+    const interrupted = () => {
+      clearTimeout(timeout);
+      w.off?.('message', onInit);
+      reject(new Error('database_interrupted'));
+    };
+    session.once('exit', interrupted);
     const onInit = (msg: { type: string; error?: string }) => {
+      if (worker !== session) return interrupted();
+      if (msg.type === 'init-success' || msg.type === 'init-error')
+        session.off('exit', interrupted);
       if (msg.type === 'init-success') {
         isInitialized = true;
         clearTimeout(timeout);
@@ -215,6 +230,11 @@ async function ensureInitialized() {
       }
     };
     w.on('message', onInit);
+  }).catch(async error => {
+    // Initialization can fail before the pool has a session handle. Keep the
+    // lease until this worker has exited, including on the startup timeout.
+    if (worker === session) await retireOpeningWorker();
+    throw error;
   });
 
   return initPromise;
@@ -227,6 +247,7 @@ function sendToWorker(
   params?: unknown[]
 ): Promise<unknown> {
   return new Promise<unknown>((resolve, reject) => {
+    checkDeadline();
     if (worker !== session) {
       reject(new Error('Database worker terminated during operation'));
       return;
@@ -258,6 +279,7 @@ function sendToWorker(
 async function getInitializedWorker(): Promise<Worker | ChildProcess> {
   if (stoppingWorker) await stoppingWorker;
   if (!allowRestart && !worker) throw new Error('DB worker not available');
+  checkDeadline();
   await ensureInitialized();
   if (!worker) throw new Error('DB worker not available');
   return worker;
@@ -285,7 +307,11 @@ export const dbRun = (sql: string, params?: unknown[]): Promise<void> =>
 export const dbAll = (sql: string, params?: unknown[]): Promise<unknown[]> =>
   postMessage('all', sql, params) as Promise<unknown[]>;
 
-async function stopWorker(session: Worker | ChildProcess, retire: boolean): Promise<void> {
+async function stopWorker(
+  session: Worker | ChildProcess,
+  retire: boolean,
+  opening = false
+): Promise<void> {
   if (worker !== session) return stoppingWorker;
 
   // Invalidate the session immediately and wait for it to release the database file.
@@ -321,7 +347,19 @@ async function stopWorker(session: Worker | ChildProcess, retire: boolean): Prom
   })();
 
   // Keep the failed promise as the connection gate until the worker actually exits.
-  stoppingWorker = withShutdownDeadline(stopped, retire ? 'retirement' : 'close');
+  const shutdown = withShutdownDeadline(stopped, retire ? 'retirement' : 'close');
+  stoppingWorker = opening
+    ? trackStartup(
+        shutdown.catch(async error => {
+          // Only force a thread that has not crossed into native startup.
+          // Otherwise let the queued retire close DuckDB before acknowledging exit.
+          if (session instanceof Worker && Atomics.load(startupCancellation.get(session)!, 0) === 1)
+            await session.terminate();
+          await exited;
+          throw error;
+        })
+      )
+    : shutdown;
   return stoppingWorker;
 }
 
@@ -341,6 +379,16 @@ function withShutdownDeadline(
 
 function retireWorker(session: Worker | ChildProcess): Promise<void> {
   return stopWorker(session, true);
+}
+
+// The exclusive pool lease owns startup before connectToWorker can return a session.
+export async function retireOpeningWorker() {
+  if (worker instanceof Worker) {
+    const cancelled = startupCancellation.get(worker);
+    if (cancelled) Atomics.compareExchange(cancelled, 0, 0, 1);
+  }
+  if (worker) await stopWorker(worker, true, true);
+  else await stoppingWorker;
 }
 
 export async function closeDb(): Promise<void> {

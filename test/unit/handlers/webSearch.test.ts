@@ -1166,10 +1166,10 @@ describe('search projection and admission', () => {
       .fn<SearchProvider['search']>()
       .mockResolvedValue(mockProviderResponse('test', { provider: 'tavily', items }));
     MockedCreateSearchProvider.mockReturnValue({ name: 'tavily', displayName: 'Tavily', search });
-    for (const letter of letters)
-      mockLoadPage.mockResolvedValueOnce(
-        page({ queries: [{ results: fixture[letter] }], lastCrawled: '2026' })
-      );
+    mockLoadPage.mockImplementation(async ({ url }) => {
+      const letter = letters.find(key => url.includes('/doc' + key))!;
+      return page({ queries: [{ results: fixture[letter] }], lastCrawled: '2026' });
+    });
     const run = () => handleWebSearch({ query: 'test', ...(minimal && { minimal }) }, log);
     const result = await withCall(run, undefined, limits);
     const body = JSON.parse(result.content[0].text);
@@ -1305,10 +1305,10 @@ describe('search projection and admission', () => {
       [b, a],
     ]) {
       fixture(pair);
-      for (const link of pair) {
-        const results = link === a ? [hit] : [oversized, { ...later, score: 0.9 }];
-        mockLoadPage.mockResolvedValueOnce(page({ queries: [{ results }], lastCrawled: '2026' }));
-      }
+      mockLoadPage.mockImplementation(async ({ url }) => {
+        const results = url === a.link ? [hit] : [oversized, { ...later, score: 0.9 }];
+        return page({ queries: [{ results }], lastCrawled: '2026' });
+      });
       const result = await handleWebSearch({ query: 'test', minimal: true }, log);
       const body = JSON.parse(result.content[0].text);
       expect(body).toEqual(result.structuredContent);

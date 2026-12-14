@@ -14,6 +14,8 @@ export interface PageText {
   metadata: PageMetadata;
   raw: boolean;
   note?: string;
+  // Only immutable snapshots carry precomputed response costs.
+  responseBytes?: { title: number; metadata: number };
 }
 
 type Snapshot = PageText & { bytes: number };
@@ -60,7 +62,12 @@ export function rememberPageText(
   pages.delete(url);
   const bytes = textBytes(page);
   if (bytes > maxBytes) return page;
-  const snapshot = structuredClone({ ...page, bytes });
+  const snapshot = structuredClone({
+    ...page,
+    bytes,
+    responseBytes: { title: textBytes(metadata.title), metadata: textBytes(metadata) },
+  });
+  Object.freeze(snapshot.responseBytes);
   for (const heading of snapshot.headings) Object.freeze(heading);
   Object.freeze(snapshot.headings);
   Object.freeze(snapshot.metadata.sources);

@@ -1,3 +1,4 @@
+import { capabilityChanged } from './capabilityEvents';
 import { lookup } from 'node:dns';
 import { isIP, type LookupFunction } from 'node:net';
 import { z } from 'zod';
@@ -33,24 +34,52 @@ export function requireRetention() {
 
 // No durable evidence of eligibility yet. Only this deployment's successful replacements
 // can be revalidated. Eviction or restart forces fresh acquisition, including on upgrade.
-const decisions = new WeakMap<Environment, Map<string, string>>();
+interface Admission {
+  identity: string;
+  dimension?: number;
+}
+const decisions = new WeakMap<Environment, Map<string, Admission>>();
+// Freeze membership, never authorization. Eviction, replacement (even at
+// the same hash) and deployment changes still revoke the original record.
+export function snapshotAdmissions() {
+  const atStart = new WeakSet(decisions.get(getEnvironment())?.values() ?? []);
+  return (key: string) => {
+    const current = decisions.get(getEnvironment())?.get(key);
+    return !!current && atStart.has(current);
+  };
+}
+export function admittedIndexDimension(url: string) {
+  requireRetention();
+  return decisions.get(getEnvironment())?.get('index:' + url)?.dimension;
+}
 export function hasDecision(key: string) {
   checkDeadline();
   return flows().retain && decisions.get(getEnvironment())?.has(key);
 }
 export function eligibleRecord(key: string, identity?: string | null) {
   checkDeadline();
-  return flows().retain && !!identity && decisions.get(getEnvironment())?.get(key) === identity;
+  return (
+    flows().retain && !!identity && decisions.get(getEnvironment())?.get(key)?.identity === identity
+  );
 }
 export function invalidateRecord(key: string) {
   decisions.get(getEnvironment())?.delete(key);
 }
-export function admitRecord(key: string, identity: string) {
+export function invalidateIndexes() {
+  const records = decisions.get(getEnvironment());
+  if (records) for (const key of records.keys()) if (key.startsWith('index:')) records.delete(key);
+}
+export function admitRecord(key: string, identity: string, dimension?: number) {
   checkDeadline();
   const env = getEnvironment();
   if (!flows(env).retain) throw new ControlError('disclosure_denied');
-  const records = decisions.get(env) ?? new Map<string, string>();
-  records.set(key, identity);
+  const records = decisions.get(env) ?? new Map<string, Admission>();
+  // Reaffirming the same document after storage must preserve its width.
+  if (dimension === undefined && records.get(key)?.identity === identity) return;
+  // Legacy admissions use the original fixed-width schema. Replacements
+  // supply the committed width, including zero for an empty, untyped index.
+  if (dimension === undefined && key.startsWith('index:')) dimension = 1536;
+  records.set(key, { identity, dimension });
   if (records.size > 1024) records.delete(records.keys().next().value!);
   decisions.set(env, records);
 }
@@ -112,8 +141,10 @@ export async function authorizeEndpoints() {
       const endpoint = await pin(url);
       // Publish only resolved operations. Never change an existing pin on retry.
       const resolved = approved.get(env) ?? {};
-      resolved[op] ??= endpoint;
+      if (resolved[op] || env !== getEnvironment()) return;
+      resolved[op] = endpoint;
       approved.set(env, resolved);
+      await capabilityChanged();
     } catch {
       return op;
     }
@@ -130,16 +161,41 @@ export async function authorizeEndpoints() {
 // the exact URL match. No connection pooling across operations or retry attempts.
 function socketLookup(check: (addresses: string[]) => void): LookupFunction {
   return (name, options, callback) => {
-    const { signal } = scope();
+    const { signal, page } = scope();
     let finish!: () => void;
     track(
       new Promise<void>(resolve => {
         finish = resolve;
       })
     );
-    lookup(name, { all: true }, (err, records) => {
+    // dns.lookup cannot be interrupted. Revoke its socket callback immediately
+    // on page cancellation so a delayed answer cannot spend fallback time.
+    let revoked = false;
+    const revoke = () => {
+      revoked = true;
       finish();
-      if (signal.aborted) return callback(new ControlError('endpoint_denied'), []);
+      callback(new ControlError('endpoint_denied'), []);
+    };
+    if (signal.aborted) return revoke();
+    // Standalone calls allow an already-running lookup a short grace period.
+    // The aborted signal always forbids a late connection.
+    let grace: NodeJS.Timeout | undefined;
+    const abort = () => {
+      if (page) revoke();
+      else grace = setTimeout(revoke, 100);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    lookup(name, { all: true }, (err, records) => {
+      if (revoked) return;
+      clearTimeout(grace);
+      signal.removeEventListener('abort', abort);
+      finish();
+      if (signal.aborted) return revoke();
+      try {
+        checkDeadline();
+      } catch {
+        return revoke();
+      }
 
       if (err || !records.length) return callback(new ControlError('endpoint_denied'), []);
       try {
@@ -165,6 +221,7 @@ export function publicDestination(url: URL) {
 }
 
 export interface ServiceRequest {
+  queryCount?: number;
   method: 'GET' | 'POST';
   headers?: Record<string, string>;
   body?: string;
@@ -208,6 +265,7 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
   const headers: Record<string, string> = {};
   const { budget } = scope();
   let body: string | undefined;
+  let admit: (() => void) | undefined;
   if (op === 'embedding' || op === 'tavily') {
     if (
       request.method !== 'POST' ||
@@ -224,11 +282,14 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
         })
         .safeParse(data);
       if (!parsed.success) deny();
-      budget.charge('embeddingInputs', parsed.data.input.length);
+      const inputs = parsed.data.input;
+      const prefix = inputs.slice(0, request.queryCount ?? 0);
+      // The slot and every enclosing budget must admit the same POST, retries included.
+      admit = () => budget.submitEmbedding(inputs.length, prefix);
     } else {
       const parsed = tavily.safeParse(data);
       if (!parsed.success) deny();
-      budget.queries(parsed.data.query);
+      admit = () => budget.queries(parsed.data.query);
     }
     body = JSON.stringify(data);
     headers.Authorization =
@@ -257,11 +318,12 @@ export function serviceDestination(op: Operation, raw: string, request: ServiceR
       deny();
     if (op === 'brave') headers['X-Subscription-Token'] = env.SEARCH_ENGINE_API_KEY!;
     headers.Accept = 'application/json';
-    budget.queries(params.q);
+    admit = () => budget.queries(params.q);
     target.search = url.search;
   }
   return {
     url: target,
+    admit,
     method: request.method,
     headers,
     body,

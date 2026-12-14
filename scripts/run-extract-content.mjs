@@ -1,12 +1,14 @@
 #!/usr/bin/env node
+import { chargePreparedChunks } from '../dist/core/content/chunkBudget.js';
+import { scope, withCall } from '../dist/core/security/budget.js';
+import { authorizeEndpoints } from '../dist/core/security/policy.js';
 import { extractContent } from '../dist/core/content/htmlContentExtractor.js';
 import { semanticChunker } from '../dist/core/content/chunker.js';
 import { fetchUrl } from '../dist/core/content/httpContentFetcher.js';
 import { generateCorrelationId } from '../dist/utils/logger.js';
 import { createEmbeddingProvider } from '../dist/core/vector/embeddingProvider.js';
 import { EmbeddingIntegrationService } from '../dist/core/vector/embeddingIntegrationService.js';
-import { deleteChunksByUrl } from '../dist/core/vector/store/chunks.js';
-import { closeGlobalPool } from '../dist/core/vector/store/pool.js';
+import { withTemporaryDatabase } from './temporary-database.mjs';
 import { normalizeUrl } from '../dist/utils/urlValidator.js';
 import { getEnvironment } from '../dist/config/environment.js';
 import dotenv from 'dotenv';
@@ -284,7 +286,7 @@ function printEmbeddingReport(url, embeddings, chunks, options) {
     console.log(`\n🎯 VECTOR STORAGE VERIFICATION:`);
     console.log(`   • Database storage: ✅ Verified`);
     console.log(`   • Similarity search: ✅ Functional`);
-    console.log(`   • Data cleanup: ✅ Completed`);
+    console.log(`   • Storage: temporary invocation database`);
     console.log(`   • Pipeline status: 🟢 FULLY OPERATIONAL`);
   }
 
@@ -297,7 +299,8 @@ async function main() {
 
   if (!url || url === '--help') {
     printUsage();
-    process.exit(url === '--help' ? 0 : 1);
+    process.exitCode = url === '--help' ? 0 : 1;
+    return;
   }
 
   const correlationId = generateCorrelationId();
@@ -318,11 +321,12 @@ async function main() {
     let embeddings = null;
     if (options.chunk) {
       console.error(`[extract-content] Chunking content...`);
-      const chunkingOptions = {};
+      const chunkingOptions = { maxChunks: scope().budget.remaining('chunks') };
       if (options.maxTokens) chunkingOptions.maxTokens = options.maxTokens;
       if (options.overlapPercentage) chunkingOptions.overlapPercentage = options.overlapPercentage;
 
       chunks = semanticChunker.chunk(extractionResult, chunkingOptions, url);
+      chargePreparedChunks(chunks);
       console.error(`[extract-content] Generated ${chunks.length} chunks`);
 
       // Generate embeddings and store in vector database if requested
@@ -333,6 +337,7 @@ async function main() {
 
         try {
           const env = getEnvironment();
+          await authorizeEndpoints();
           const embeddingProvider = await createEmbeddingProvider({
             type: 'http',
             serverUrl: env.EMBEDDING_SERVER_URL,
@@ -398,42 +403,11 @@ async function main() {
           console.error(
             `[extract-content] Throughput: ${Math.round((chunkTexts.length / embeddingDuration) * 1000)} texts/second`
           );
-
-          // Step 3: Cleanup test data (this is a development script)
-          console.error(`[extract-content] Cleaning up test data...`);
-          const cleanupStartTime = Date.now();
-          await deleteChunksByUrl(normalizedUrl);
-          const cleanupDuration = Date.now() - cleanupStartTime;
-
-          console.error(`[extract-content] ✅ Cleanup completed in ${cleanupDuration}ms`);
         } catch (error) {
           console.error(`[extract-content] Embedding pipeline failed: ${error.message}`);
-
-          // Attempt cleanup even on failure
-          try {
-            if (normalizedUrl) {
-              console.error(`[extract-content] Attempting cleanup after failure...`);
-              await deleteChunksByUrl(normalizedUrl);
-              console.error(`[extract-content] ✅ Cleanup completed after failure`);
-            }
-          } catch (cleanupError) {
-            console.error(`[extract-content] ⚠️  Cleanup failed: ${cleanupError.message}`);
-          }
-
-          process.exit(1);
+          throw error;
         } finally {
-          // Proper resource cleanup sequence
-          console.error(`[extract-content] Cleaning up resources...`);
-
-          // 1. Close embedding provider
-          if (integrationService) {
-            await integrationService.close();
-            console.error(`[extract-content] ✅ Embedding provider closed`);
-          }
-
-          // 2. Close global database pool (this will properly terminate worker threads)
-          await closeGlobalPool();
-          console.error(`[extract-content] ✅ Database pool closed`);
+          await integrationService?.close();
         }
       }
     }
@@ -503,37 +477,15 @@ async function main() {
     }
   } catch (error) {
     console.error(`[extract-content] Error: ${error.message}`);
-
-    // Clean up resources even on error
-    try {
-      console.error(`[extract-content] Cleaning up resources after error...`);
-      await closeGlobalPool();
-      console.error(`[extract-content] ✅ Database pool closed after error`);
-    } catch (cleanupError) {
-      console.error(`[extract-content] ⚠️  Resource cleanup failed: ${cleanupError.message}`);
-    }
-
-    process.exit(1);
+    throw error;
   }
 
   console.error(`[extract-content] Done`);
-
-  // Final cleanup - close global database pool to terminate worker threads
-  try {
-    console.error(`[extract-content] Final cleanup - closing database pool...`);
-    await closeGlobalPool();
-    console.error(`[extract-content] ✅ All resources cleaned up successfully`);
-  } catch (cleanupError) {
-    console.error(`[extract-content] ⚠️  Final cleanup failed: ${cleanupError.message}`);
-  }
 }
 
-main()
-  .then(() => {
-    console.error(`[extract-content] Process completed successfully`);
-    // Resources should be properly closed by now - no force exit needed
-  })
-  .catch(err => {
-    console.error(err);
-    process.exit(1);
-  });
+const run = () => withCall(main);
+const task = process.argv.includes('--embed') ? withTemporaryDatabase(run) : run();
+task.catch(() => {
+  console.error('[extract-content] Operation or database cleanup failed');
+  process.exitCode = 1;
+});

@@ -1,55 +1,66 @@
+import { capabilityChanged } from './capabilityEvents';
 import type { Browser } from 'playwright';
 import { getEnvironment, type Environment } from '../../config/environment';
 import { BrowserFailureError, ControlError } from '../errors';
 import { flows, pinned } from './policy';
-import { checkDeadline, scope } from './budget';
+import { checkDeadline, scope, onCancel, track, boundedCleanup, CleanupError } from './budget';
 
 type BrowserStatus = 'sandbox_unverified' | 'browser_missing' | 'verified' | 'probe_pending';
 const status = new WeakMap<Environment, BrowserStatus>();
-// Every input that can change within a deployment participates in the key.
-const states = new WeakMap<Environment, ReturnType<typeof makeState>>();
-export function capabilityState() {
-  const env = getEnvironment();
-  const reason = status.get(env) ?? 'sandbox_unverified';
-  const embedding = pinned('embedding');
-  const provider = pinned(env.SEARCH_PROVIDER);
-  let state = states.get(env);
-  if (
-    !state ||
-    state.reason !== reason ||
-    state.embedding !== embedding ||
-    state.provider !== provider
-  ) {
-    state = makeState(env, reason, embedding, provider);
-    states.set(env, state);
-  }
-  return state.meta;
-}
-function makeState(env: Environment, reason: BrowserStatus, embedding: boolean, provider: boolean) {
+function buildState(
+  env: Environment,
+  reason: BrowserStatus,
+  embeddingPinned: boolean,
+  searchPinned: boolean
+) {
   const browser = reason === 'verified';
   const { embed, search } = flows(env);
-  const meta = {
-    capabilities: {
+  return Object.freeze({
+    capabilities: Object.freeze({
       httpExtraction: true,
       browserExtraction: browser,
       screenshots: browser,
-      semanticSearch: embed && embedding,
-    },
-    reasons: {
+      semanticSearch: embed && embeddingPinned,
+    }),
+    reasons: Object.freeze({
       ...(reason !== 'verified' && { browserExtraction: reason, screenshots: reason }),
-      ...(embed && !embedding && { semanticSearch: 'endpoint_denied' }),
-      ...(search && !provider && { search: 'endpoint_denied' }),
+      ...(embed && !embeddingPinned && { semanticSearch: 'endpoint_denied' }),
+      ...(search && !searchPinned && { search: 'endpoint_denied' }),
       ...(!embed && { semanticSearch: 'disclosure_denied' }),
       ...(!search && { search: 'disclosure_denied' }),
-    },
-  };
-  Object.freeze(meta.capabilities);
-  Object.freeze(meta.reasons);
-  return { reason, embedding, provider, meta: Object.freeze(meta) };
+    }),
+  });
+}
+
+const published = new WeakMap<
+  Environment,
+  {
+    reason: BrowserStatus;
+    embeddingPinned: boolean;
+    searchPinned: boolean;
+    state: ReturnType<typeof buildState>;
+  }
+>();
+export function capabilityState() {
+  const env = getEnvironment();
+  const reason = status.get(env) ?? 'sandbox_unverified';
+  const embeddingPinned = pinned('embedding');
+  const searchPinned = pinned(env.SEARCH_PROVIDER);
+  const previous = published.get(env);
+  if (
+    previous?.reason === reason &&
+    previous.embeddingPinned === embeddingPinned &&
+    previous.searchPinned === searchPinned
+  )
+    return previous.state;
+  const state = buildState(env, reason, embeddingPinned, searchPinned);
+  published.set(env, { reason, embeddingPinned, searchPinned, state });
+  return state;
 }
 
 async function launch(timeout = 10000): Promise<Browser> {
   const { chromium } = await import('playwright');
+  checkDeadline();
   return chromium.launch({
     // Full Chromium supports chrome://sandbox, unlike the default headless shell.
     channel: 'chromium',
@@ -108,15 +119,23 @@ export async function probeBrowser() {
   if (previous && previous !== 'probe_pending') return;
   if (probing.has(env)) return probing.get(env);
   const probe = (async () => {
-    let browser: Browser | undefined;
     try {
-      browser = await launch();
-      await assertSandbox(browser);
+      const browser = await launch();
+      try {
+        await assertSandbox(browser);
+      } finally {
+        await boundedCleanup(() => browser.close());
+      }
       status.set(env, 'verified');
+      if (env === getEnvironment()) await capabilityChanged();
     } catch (error) {
-      status.set(env, permanentFailure(error) ?? 'probe_pending');
+      status.set(
+        env,
+        error instanceof CleanupError
+          ? 'sandbox_unverified'
+          : permanentFailure(error) ?? 'probe_pending'
+      );
     } finally {
-      await browser?.close().catch(() => {});
       probing.delete(env);
     }
   })();
@@ -124,29 +143,35 @@ export async function probeBrowser() {
   return probe;
 }
 
-let changed: (() => Promise<void>) | undefined;
-export function onBrowserChange(notify: () => Promise<void>) {
-  changed = notify;
-}
 export async function retryBrowserProbe() {
   if (status.get(getEnvironment()) === 'probe_pending') {
     await probeBrowser();
-    if (capabilityState().capabilities.screenshots) await changed?.().catch(() => {});
   }
 }
 
 export async function withBrowser<T>(work: (browser: Browser) => Promise<T>) {
   if (!capabilityState().capabilities.browserExtraction)
     throw new ControlError('capability_unavailable');
-  const { signal } = scope();
   checkDeadline();
 
+  const env = getEnvironment();
   let closing: Promise<void> | undefined;
-  const close = () => (closing ??= launching.then(browser => browser.close()).catch(() => {}));
-  signal.addEventListener('abort', close, { once: true });
+  const close = () =>
+    (closing ??= track(
+      boundedCleanup(() =>
+        launching.then(
+          browser => browser.close(),
+          () => undefined
+        )
+      ).catch(error => {
+        status.set(env, 'sandbox_unverified');
+        if (getEnvironment() === env) void capabilityChanged();
+        throw error;
+      })
+    ));
   const launching = launch(Math.max(1, Math.min(10000, scope().end - performance.now())));
+  const detach = onCancel(close);
   try {
-    const env = getEnvironment();
     let browser: Browser;
     try {
       browser = await launching;
@@ -159,13 +184,16 @@ export async function withBrowser<T>(work: (browser: Browser) => Promise<T>) {
       if (!reason) throw new BrowserFailureError();
       if (status.get(env) === 'verified') {
         status.set(env, reason);
-        await changed?.().catch(() => {});
+        await capabilityChanged();
       }
       throw new ControlError('capability_unavailable');
     }
     return await work(browser);
   } finally {
-    signal.removeEventListener('abort', close);
-    await close();
+    try {
+      await close();
+    } finally {
+      detach();
+    }
   }
 }

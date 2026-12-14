@@ -1,9 +1,11 @@
+import { validateVector } from '../validateVector';
+import { chargeEmbeddingBatch } from '../../content/chunkBudget';
 import { EmbeddingProvider, EmbeddingProviderConfig } from '../embeddingProvider';
 import { EmbeddingError } from '../../../mcp/errors';
 import { withTiming, createChildLogger, generateCorrelationId } from '../../../utils/logger';
 import { serviceRequest } from '../../security/fetchGuard';
 import { embeddingUrl } from '../../security/policy';
-import { withCall, delay, scope, requireLimit } from '../../security/budget';
+import { withCall, delay, scope, requireLimit, lexicalReserveMs } from '../../security/budget';
 import { ceilings } from '../../security/limits';
 import { ControlError } from '../../errors';
 
@@ -74,7 +76,8 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   /**
    * Generate embeddings for an array of texts using batching
    */
-  async embed(texts: string[]): Promise<number[][]> {
+  async embed(texts: string[], queryCount = 0, indexDimension?: number): Promise<number[][]> {
+    requireLimit(Number.isSafeInteger(queryCount) && queryCount >= 0 && queryCount <= texts.length);
     if (texts.length === 0) {
       return [];
     }
@@ -85,7 +88,14 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
       const log = createChildLogger(generateCorrelationId());
       const results: number[][] = [];
       for (const batch of this.createBatches(texts)) {
-        const batchResult = await withTiming(log, 'embedding.batch', () => this.embedBatch(batch));
+        const batchResult = await withTiming(log, 'embedding.batch', () =>
+          this.embedBatch(
+            batch,
+            Math.min(batch.length, Math.max(0, queryCount - results.length)),
+            indexDimension
+          )
+        );
+        chargeEmbeddingBatch(batchResult, results.length === 0);
         results.push(...batchResult);
       }
       return results;
@@ -108,30 +118,39 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   /**
    * Process a single batch of texts
    */
-  private async embedBatch(texts: string[]): Promise<number[][]> {
+  private async embedBatch(
+    texts: string[],
+    queries: number,
+    indexDimension?: number
+  ): Promise<number[][]> {
     const requestBody: EmbeddingRequest = {
       model: this.modelName,
       input: texts,
     };
 
-    const response = await this.makeRequest(requestBody);
-    return this.processResponse(response, texts.length);
+    const response = await this.makeRequest(requestBody, queries);
+    return this.processResponse(response, texts.length, indexDimension);
   }
 
   /**
    * Make HTTP request to embedding API with retry logic
    */
-  private async makeRequest(body: EmbeddingRequest, isRetry = false): Promise<EmbeddingResponse> {
+  private async makeRequest(
+    body: EmbeddingRequest,
+    queries: number,
+    isRetry = false
+  ): Promise<EmbeddingResponse> {
     try {
       // Preserve time for lexical fallback even if the embedding service stalls.
-      const { end, page, budget } = scope();
-      const reserve = page ? Math.min(500, Math.ceil(budget.limits.pageMs / 4)) : 0;
+      const { end } = scope();
+      const reserve = lexicalReserveMs();
       const available = Math.floor(end - performance.now()) - reserve;
       if (available <= 0) throw new EmbeddingError('timeout');
       const response = await serviceRequest(
         embeddingUrl(this.serverUrl),
         {
           method: 'POST',
+          queryCount: queries,
           headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         },
@@ -139,10 +158,17 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
         Math.min(this.timeoutMs, available)
       );
       if (response.statusCode >= 500 && !isRetry) {
+        // Don't spend a sibling's time backing off for a retry that cannot fit.
+        // Admission still checks and charges the actual submission.
+        const { budget } = scope();
+        requireLimit(
+          queries <= budget.remaining('queries') &&
+            body.input.length <= budget.remaining('embeddingInputs')
+        );
         const backoff = 500 + Math.random() * 1000;
         if (performance.now() + backoff >= end - reserve) throw new EmbeddingError('timeout');
         await delay(backoff);
-        return this.makeRequest(body, true);
+        return this.makeRequest(body, queries, true);
       }
       if (response.statusCode < 200 || response.statusCode >= 300)
         throw new EmbeddingError('HTTP ' + response.statusCode, 'http');
@@ -156,7 +182,11 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   /**
    * Process and validate API response
    */
-  private processResponse(response: EmbeddingResponse, expectedCount: number): number[][] {
+  private processResponse(
+    response: EmbeddingResponse,
+    expectedCount: number,
+    indexDimension?: number
+  ): number[][] {
     if (!response.data || !Array.isArray(response.data)) {
       throw new EmbeddingError('Invalid response format: missing data array', 'http');
     }
@@ -174,24 +204,9 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
     const embeddings: number[][] = [];
 
     for (const item of sortedData) {
-      if (
-        !Array.isArray(item.embedding) ||
-        !item.embedding.length ||
-        !item.embedding.every(Number.isFinite)
-      ) {
-        throw new EmbeddingError('Invalid embedding format: expected number array', 'http');
-      }
-
-      // Auto-detect dimension from first embedding
-      if (this.dimension === null) {
-        this.dimension = item.embedding.length;
-      } else if (item.embedding.length !== this.dimension) {
-        throw new EmbeddingError(
-          `Embedding dimension mismatch: expected ${this.dimension}, got ${item.embedding.length}`,
-          'http'
-        );
-      }
-
+      validateVector(item.embedding, indexDimension ?? this.dimension ?? undefined);
+      // A rejected first query must never set a cached index's dimension.
+      this.dimension ??= item.embedding.length;
       embeddings.push(item.embedding);
     }
 

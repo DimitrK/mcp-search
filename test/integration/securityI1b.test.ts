@@ -181,7 +181,17 @@ test('only an eligible miss is no_relevant_content', async () => {
     lexicalCoverage: 'complete',
     semanticCoverage: 'not_run',
   });
-  expect(data.delivery.conditions).toEqual(['no_relevant_content']);
+  expect(data.payload.queries).toEqual([
+    {
+      query: 'notInThisFixture',
+      outcome: 'no_match',
+      method: 'lexical',
+      results: [],
+      note: 'no_match',
+      warnings: ['embedding_unavailable'],
+    },
+  ]);
+  expect(data.delivery.conditions ?? []).not.toContain('no_relevant_content');
 });
 test('partial semantic coverage coexists with full lexical retrieval', async () => {
   process.env.ALLOW_EMBEDDING_DISCLOSURE = 'true';

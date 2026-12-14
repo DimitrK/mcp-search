@@ -1,3 +1,4 @@
+import { allPathsMissed } from '../../core/similarity/retrieval';
 import { effectiveLimits } from '../../core/security/budget';
 import { issue, type PageState, type Position } from '../../core/security/continuations';
 import { flows } from '../../core/security/policy';
@@ -70,7 +71,7 @@ type ReadPlan = Plan & { payload: ReadPayload };
 function remaining(state: PageState, positions: Position[]): ReadPlan {
   const { payload, retrieval } = state;
   const title = payload.title && boundedText(payload.title, 'title');
-  let truncated = title !== payload.title;
+  let truncated = title !== payload.title || payload.queries.some(q => q.note === 'truncated');
   const queries = payload.queries.map((q, i) => {
     const { index, offset } = positions[i];
     const results: typeof q.results = [];
@@ -90,7 +91,10 @@ function remaining(state: PageState, positions: Position[]): ReadPlan {
     payload: { ...payload, title, queries },
     retrieval,
     truncated,
-    conditions: queries.some(q => q.outcome) ? ['no_relevant_content'] : [],
+    conditions:
+      retrieval.semanticCoverage === 'complete' && allPathsMissed(queries)
+        ? ['no_relevant_content']
+        : [],
   };
 }
 
@@ -129,7 +133,11 @@ export function readPage(
     ...position?.[i],
   }));
   const plan = remaining(state, positions);
-  if (terminal(plan)) return publish(plan);
+  if (!state.continuation && terminal(plan)) return publish(plan);
+  if (state.continuation) {
+    const { continuation, ...snapshot } = state;
+    state = { ...snapshot, payload: { ...snapshot.payload, queries: continuation } };
+  }
   plan.truncated = true;
   plan.payload.title = null;
   const retain = flows().retain;

@@ -474,10 +474,11 @@ test('#24 an earlier provider leaves only three bytes for a tied link’s refere
   const c = link('c', 24, [], 1);
   const limits = { sourceTokens: 308, evidenceTokens: 314 };
   const control = await reversed([[a, b, c]], limits);
-  expect([control.ids, control.bytes]).toEqual(['a', 5200]);
+  // An empty semantic-only fixture cannot add an absence claim to either copy.
+  expect([control.ids, control.bytes]).toEqual(['a', 5054]);
   b.refs.unshift(ref('0', 0.99, '🍏'));
   const got = await reversed([[a, b, c]], limits);
-  expect([got.ids, got.bytes]).toEqual(['a', 5200]);
+  expect([got.ids, got.bytes]).toEqual(['a', 5054]);
 });
 
 test('#29 an unused alias cannot displace the winner by hiding another query’s fallback', async () => {
@@ -590,7 +591,8 @@ test('#24 an intervening provider spends seven tokens before the reference tie',
   const augmented = await orders([[a, b, c]], limits);
   for (const reply of [...control, ...augmented]) {
     expect(items(reply).find(i => i.score === 0.994)).toMatchObject({ title: 'T', snippet: 'S' });
-    expect(Buffer.byteLength(JSON.stringify(reply))).toBe(5208);
+    expect(reply.structuredContent.delivery.conditions ?? []).not.toContain('no_relevant_content');
+    expect(Buffer.byteLength(JSON.stringify(reply))).toBe(5062);
   }
   expect([...control, ...augmented].map(winners)).toEqual(['a', 'a', 'a', 'a']);
 });

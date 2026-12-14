@@ -8,6 +8,7 @@ import type { ContentChunk } from '../../../../src/core/content/chunker';
 
 // Mock the vector store functions
 jest.mock('../../../../src/core/vector/store', () => ({
+  getDocument: async (url: string) => ({ url, content_hash: 'fixture' }),
   replaceChunksForUrl: jest.fn(),
   similaritySearch: jest.fn(),
 }));
@@ -254,7 +255,7 @@ describe('EmbeddingIntegrationService', () => {
       const results = await service!.searchSimilar(url, queryText, limit);
 
       // Assert
-      expect(mockEmbeddingProvider.embed).toHaveBeenCalledWith([queryText]);
+      expect(mockEmbeddingProvider.embed).toHaveBeenCalledWith([queryText], 1);
       expect(mockedSimilaritySearch).toHaveBeenCalledWith(url, queryEmbedding, limit, 3);
       expect(results).toEqual(mockResults);
     });

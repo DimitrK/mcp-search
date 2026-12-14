@@ -167,7 +167,7 @@ if (process.argv[2] !== '--variant') {
       calls++;
       const result = await client.callTool({ name, arguments: args });
       const body = JSON.parse(result.content[0].text);
-      if (i1b && revision !== baseline) {
+      if (revision !== baseline) {
         const { security, delivery, notice } = body;
         if (!security || !delivery || !notice) throw Error('missing_envelope');
         if (delivery.outcome === 'complete' && !delivery.conditions && !body.payload?.warnings)
@@ -238,6 +238,7 @@ if (process.argv[2] !== '--variant') {
         taskCalls,
         metaTokens,
         pid: process.pid,
+        revision,
         ...timings(ms, warmups),
       };
     } finally {

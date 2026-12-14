@@ -1,4 +1,5 @@
 import '../../../../fixtures/publicDeployment';
+import * as connection from '../../../../../src/core/vector/store/connection';
 import { admitRecord } from '../../../../../src/core/security/policy';
 import { describe, test, expect, jest } from '@jest/globals';
 import {
@@ -102,9 +103,21 @@ describe('duckdbVectorStore CRUD', () => {
   });
 
   test('similaritySearch executes select with VSS operator', async () => {
+    await upsertDocument({ url: 'https://ex', content_hash: 'h' });
     admitRecord('index:https://ex', 'h');
-    const results = await similaritySearch('https://ex', new Array(1536).fill(0), 5);
-    expect(Array.isArray(results)).toBe(true);
+    const select = jest.spyOn(connection, 'promisifyAll');
+    const rankings = () => select.mock.calls.filter(([, sql]) => sql.includes('<=>'));
+    try {
+      await expect(similaritySearch('https://ex', new Array(1536).fill(0), 5)).rejects.toThrow(
+        'non-zero vector'
+      );
+      expect(rankings()).toHaveLength(0);
+      const results = await similaritySearch('https://ex', new Array(1536).fill(1), 5);
+      expect(Array.isArray(results)).toBe(true);
+      expect(rankings()).toHaveLength(1);
+    } finally {
+      select.mockRestore();
+    }
   });
 
   test('getAllChunksByUrl executes select ordered by created_at', async () => {

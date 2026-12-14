@@ -65,8 +65,16 @@ export const RelevantChunk = z.strictObject({
     .number()
     .optional()
     .describe(
-      'Similarity score between 0-1 indicating relevance to the search query (1.0 = perfect match). Omitted when no query is provided (returning all chunks).'
+      'Selected cosine, maximum source cosine for a merge, or 0.5 for a lexical result. Omitted without a query.'
     ),
+  scoreKind: z
+    .literal('merged_max')
+    .optional()
+    .describe('Merged score is the largest source cosine.'),
+  sourceScores: z
+    .array(z.strictObject({ id: z.string(), score: z.number() }))
+    .optional()
+    .describe('Original chunk IDs and selected cosine scores in rank order for a merged result.'),
   sectionPath: z
     .array(z.string())
     .optional()

@@ -11,7 +11,14 @@ import {
   trimFindings,
   type Plan,
 } from '../../../src/mcp/results/envelope';
-import { Meta, Result, type Body, type Source } from '../../../src/mcp/results/contract';
+import {
+  Meta,
+  Result,
+  read,
+  item,
+  type Body,
+  type Source,
+} from '../../../src/mcp/results/contract';
 import { evidence, failure, publish, withinLimits } from '../../../src/mcp/results/publish';
 import { toToolError, toolErrorCodes } from '../../../src/core/errors';
 
@@ -417,4 +424,41 @@ describe('operator result limits', () => {
       }
     });
   });
+});
+
+test('retrieval fields and score provenance are closed at the public boundary', () => {
+  const chunk = {
+    sourceId: 's1',
+    id: 'ab',
+    text: 'match',
+    scoreKind: 'merged_max',
+    score: 1,
+    sourceScores: [
+      { id: 'a', score: 1 },
+      { id: 'b', score: 0.8 },
+    ],
+  };
+  const query = { query: 'match', outcome: 'hybrid_match', method: 'hybrid', results: [chunk] };
+  const payload = { ...ordinary().payload, queries: [query] };
+  expect(read.parse(payload)).toEqual(payload);
+  expect(read.safeParse({ ...payload, metadata: {} }).success).toBe(false);
+  for (const delta of [
+    { method: undefined },
+    { outcome: undefined },
+    { outcome: 'no_relevant_content' },
+    { note: 'untrusted prose' },
+    { warnings: ['unknown'] },
+    { metadata: {} },
+    { results: [{ ...chunk, sourceScores: [{ id: 'a', score: 1, extra: true }] }] },
+    { results: [{ ...chunk, scoreKind: 'unknown' }] },
+  ])
+    expect(read.safeParse({ ...payload, queries: [{ ...query, ...delta }] }).success).toBe(false);
+  const link = { sourceId: 's1', link: 'https://example.com/', title: 'T', snippet: 'S' };
+  expect(item.safeParse({ ...link, retrieval: { outcome: 'lexical_match' } }).success).toBe(false);
+  expect(
+    item.safeParse({
+      ...link,
+      retrieval: { outcome: 'no_match', method: 'lexical', note: 'no_match' },
+    }).success
+  ).toBe(false);
 });

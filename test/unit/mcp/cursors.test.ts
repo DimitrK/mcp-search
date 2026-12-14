@@ -27,7 +27,14 @@ const state: PageState = {
     sourceId: 's1',
     title: null,
     lastCrawled: '2026',
-    queries: [{ query: 'sensitive', results: [{ sourceId: 's1', id: '1', text: 'PRIVATE DATA' }] }],
+    queries: [
+      {
+        query: 'sensitive',
+        outcome: 'lexical_match',
+        method: 'lexical',
+        results: [{ sourceId: 's1', id: '1', text: 'PRIVATE DATA' }],
+      },
+    ],
   },
 };
 const pos = [{ index: 0, offset: 2 }];
@@ -265,7 +272,8 @@ describe('I1b closure follow-up', () => {
   test('a terminal page requires no space for an additional cursor', () =>
     withCall(
       async () => {
-        const fixture = pageWithQuery(479, 'a🍏');
+        // Outcome and method cost 98 bytes across the two copies (49 query characters).
+        const fixture = pageWithQuery(479 - 49, 'a🍏');
         const out = readPage(fixture, 'A');
         expect(out.structuredContent.payload).toMatchObject({
           queries: [{ results: [{ text: 'a' }] }],

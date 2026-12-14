@@ -1,4 +1,4 @@
-import { withPage, withRequest } from '../security/budget';
+import { type PageToken } from '../security/budget';
 import { publicRequest } from '../security/fetchGuard';
 import { NetworkError } from '../../mcp/errors';
 import { HttpStatusError } from '../errors';
@@ -20,7 +20,7 @@ export interface FetchResult {
 export async function fetchUrl(
   url: string,
   options: FetchOptions = {},
-  joinPage = false
+  page?: PageToken
 ): Promise<FetchResult> {
   if (!/^https?:\/\//i.test(url)) {
     throw new NetworkError('Only http(s) schemes are allowed');
@@ -50,31 +50,24 @@ export async function fetchUrl(
   if (options.etag) headers['if-none-match'] = options.etag;
   if (options.lastModified) headers['if-modified-since'] = options.lastModified;
 
-  return withPage(
-    () =>
-      withRequest(async () => {
-        const res = await publicRequest(new URL(url), headers);
-        const statusCode = res.statusCode;
-        const etag = (res.headers?.etag as string | undefined) ?? undefined;
-        const lastModified = (res.headers?.['last-modified'] as string | undefined) ?? undefined;
+  const res = await publicRequest(new URL(url), headers, page, options.timeoutMs);
+  const statusCode = res.statusCode;
+  const etag = (res.headers?.etag as string | undefined) ?? undefined;
+  const lastModified = (res.headers?.['last-modified'] as string | undefined) ?? undefined;
 
-        if (statusCode === 304) {
-          return { statusCode, bodyText: '', etag, lastModified, notModified: true };
-        }
+  if (statusCode === 304) {
+    return { statusCode, bodyText: '', etag, lastModified, notModified: true };
+  }
 
-        const bodyText = res.bytes.toString('utf8');
-        if (statusCode < 200 || statusCode >= 300) {
-          const retryAfterMs =
-            statusCode === 429 || statusCode === 503
-              ? parseRetryAfter(res.headers?.['retry-after'] as string | string[] | undefined)
-              : undefined;
-          const authMarker =
-            statusCode === 403 && /\b(?:sign\s?in|log\s?in|paywall)\b/i.test(bodyText);
-          throw new HttpStatusError(statusCode, authMarker, retryAfterMs);
-        }
+  const bodyText = res.bytes.toString('utf8');
+  if (statusCode < 200 || statusCode >= 300) {
+    const retryAfterMs =
+      statusCode === 429 || statusCode === 503
+        ? parseRetryAfter(res.headers?.['retry-after'] as string | string[] | undefined)
+        : undefined;
+    const authMarker = statusCode === 403 && /\b(?:sign\s?in|log\s?in|paywall)\b/i.test(bodyText);
+    throw new HttpStatusError(statusCode, authMarker, retryAfterMs);
+  }
 
-        return { statusCode, bodyText, etag, lastModified };
-      }, options.timeoutMs),
-    joinPage
-  );
+  return { statusCode, bodyText, etag, lastModified };
 }

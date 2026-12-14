@@ -125,25 +125,66 @@ export const Chunk = z.strictObject({
   id: z.string(),
   text: z.string(),
   score: z.number().optional(),
+  scoreKind: z.literal('merged_max').optional(),
+  sourceScores: z.array(z.strictObject({ id: z.string(), score: z.number() })).optional(),
   sectionPath: z.array(z.string()).optional(),
+});
+const warnings = z.array(z.enum(warningCodes)).optional();
+const outcome = z.enum([
+  'semantic_match',
+  'hybrid_match',
+  'lexical_match',
+  'no_match',
+  'not_attempted',
+]);
+const method = z.enum(['semantic', 'lexical', 'hybrid']);
+const note = z.enum(['no_match', 'limit_exceeded', 'embedding_unavailable', 'truncated']);
+const queryFields = { outcome, method: method.optional(), note: note.optional() };
+const readQuery = z.strictObject({
+  query: z.string(),
+  results: z.array(Chunk),
+  ...queryFields,
+  outcome: outcome.optional(),
+  warnings,
+});
+type LinkedQuery = z.infer<typeof readQuery>;
+export type QueryResult = Omit<LinkedQuery, 'results'> & {
+  results: Omit<LinkedQuery['results'][number], 'sourceId'>[];
+};
+
+function validOutcome(q: Pick<QueryResult, 'outcome' | 'method' | 'note' | 'warnings'>) {
+  const degraded = q.warnings?.includes('embedding_unavailable');
+  if (q.outcome === 'not_attempted')
+    return (
+      (!q.method && q.note === 'limit_exceeded') ||
+      (q.method === 'lexical' && q.note === 'embedding_unavailable' && degraded)
+    );
+  if (q.outcome === 'no_match')
+    return q.note === 'no_match' && (q.method === 'hybrid' || (q.method === 'lexical' && degraded));
+  return (
+    !!q.method &&
+    q.outcome === q.method + '_match' &&
+    (!q.note || q.note === 'truncated' || q.note === 'limit_exceeded')
+  );
+}
+const checkedQuery = readQuery.refine(q => {
+  if (!q.query && !q.outcome) return !q.method && !q.warnings && !q.note;
+  // Admission redacts an overlong query, retaining its unfunded position.
+  if (!q.query && q.outcome !== 'not_attempted') return false;
+  if (q.results.length && (q.outcome === 'no_match' || q.outcome === 'not_attempted')) return false;
+  return validOutcome(q);
 });
 const readBase = {
   sourceId: id,
   url: urlString(),
   title: z.string().nullable(),
-  warnings: z.array(z.enum(warningCodes)).optional(),
+  warnings,
   note: z.string().optional(),
 };
 export const read = z.strictObject({
   ...readBase,
   lastCrawled: z.string(),
-  queries: z.array(
-    z.strictObject({
-      query: z.string(),
-      results: z.array(Chunk),
-      outcome: z.literal('no_relevant_content').optional(),
-    })
-  ),
+  queries: z.array(checkedQuery),
 });
 export const literalRetrieval = Object.freeze({
   method: 'literal',
@@ -164,23 +205,52 @@ export const find = z.strictObject({
     })
   ),
 });
-export const item = z.strictObject({
-  sourceId: id,
-  link: urlString(),
-  title: z.string(),
-  snippet: z.string(),
-  displayLink: z.string().optional(),
-  formattedUrl: z.string().optional(),
-  score: z.number().optional(),
-  error: Failure.optional(),
-  retrieval: Retrieval.optional(),
-  outcome: z.literal('no_relevant_content').optional(),
-  inPageMatchingReferences: z
-    .strictObject({ sourceId: id, lastCrawled: z.string(), relevantChunks: z.array(Chunk) })
-    .optional(),
-});
+export const item = z
+  .strictObject({
+    sourceId: id,
+    link: urlString(),
+    title: z.string(),
+    snippet: z.string(),
+    displayLink: z.string().optional(),
+    formattedUrl: z.string().optional(),
+    score: z.number().optional(),
+    error: Failure.optional(),
+    retrieval: z
+      .union([
+        Retrieval,
+        z
+          .strictObject({
+            ...queryFields,
+            semanticCoverage: z.literal('partial').optional(),
+            lexicalCoverage: z.literal('complete').optional(),
+            totalChunks: count.optional(),
+            embeddedChunks: count.optional(),
+          })
+          .refine(r =>
+            r.semanticCoverage === 'partial'
+              ? r.lexicalCoverage === 'complete' &&
+                r.totalChunks !== undefined &&
+                r.embeddedChunks !== undefined &&
+                r.embeddedChunks < r.totalChunks
+              : r.lexicalCoverage === undefined &&
+                r.totalChunks === undefined &&
+                r.embeddedChunks === undefined
+          ),
+      ])
+      .optional(),
+    warnings,
+    truncated: z.literal(true).optional(),
+    inPageMatchingReferences: z
+      .strictObject({ sourceId: id, lastCrawled: z.string(), relevantChunks: z.array(Chunk) })
+      .optional(),
+  })
+  .refine(
+    ({ retrieval, warnings }) =>
+      !retrieval || !('outcome' in retrieval) || validOutcome({ ...retrieval, warnings })
+  );
 export type Item = z.infer<typeof item>;
 const search = z.strictObject({
+  warnings,
   queries: z.array(
     z.strictObject({
       query: z.string(),
@@ -190,6 +260,7 @@ const search = z.strictObject({
         .strictObject({
           provider: z.enum(['google', 'brave', 'duckduckgo', 'tavily']),
           items: z.array(item),
+          truncated: z.literal(true).optional(),
         })
         .optional(),
     })

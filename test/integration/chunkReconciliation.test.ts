@@ -1,6 +1,6 @@
 import '../fixtures/publicDeployment';
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
-import { DuckDBInstance } from '@duckdb/node-api';
+import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -235,7 +235,18 @@ describe('Chunk reconciliation', () => {
         .spyOn(provider, 'embed')
         .mockResolvedValueOnce(texts.map(() => Array(dimension).fill(0.1)));
 
-      await expect(service.storeWithEmbeddings(url, chunks)).rejects.toThrow(/out of range/i);
+      // Verify the exact native failure below the adapter, and the bounded
+      // diagnostic above it. An unrelated first-batch failure cannot pass.
+      const native = jest.spyOn(DuckDBConnection.prototype, 'run');
+      await expect(service.storeWithEmbeddings(url, chunks)).rejects.toThrow(
+        /^MCP error -32603: Database error: database_failed$/
+      );
+      const inserts = native.mock.calls.flatMap(([sql], index) =>
+        sql.startsWith('INSERT INTO chunks(') ? [native.mock.results[index].value] : []
+      );
+      expect(inserts).toHaveLength(2);
+      await expect(inserts[0]).resolves.toBeDefined();
+      await expect(inserts[1]).rejects.toThrow(/out of range/i);
 
       expect(await getAllChunksByUrl(url)).toEqual(original);
       expect(await getAllChunksByUrl(otherUrl)).toEqual(other);

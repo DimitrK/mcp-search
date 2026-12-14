@@ -469,44 +469,8 @@ function mergeOverlappingChunks(chunks: ConsolidatableChunk[]): ConsolidatedChun
     const chunk = sortedChunks[i];
     const overlapInfo = detectTextOverlap(mergedText, chunk.text);
 
-    if (overlapInfo.hasOverlap && overlapInfo.overlapText) {
-      const overlap = overlapInfo.overlapText;
-
-      // Try different merge strategies
-      // Strategy 1: Complete prefix/suffix match (one text completely contained in another)
-      if (mergedText === overlap) {
-        // mergedText is completely contained in chunk.text
-        mergedText = chunk.text;
-        sourceIds.push(chunk.id);
-      } else if (chunk.text === overlap) {
-        // chunk.text is completely contained in mergedText, keep mergedText as-is
-        sourceIds.push(chunk.id);
-      }
-
-      // Strategy 2: mergedText ends with overlap, chunk starts with overlap
-      else if (mergedText.endsWith(overlap) && chunk.text.startsWith(overlap)) {
-        const remainingPart = chunk.text.slice(overlap.length);
-        if (remainingPart.trim()) {
-          mergedText += ' ' + remainingPart.trim();
-          sourceIds.push(chunk.id);
-        }
-      }
-
-      // Strategy 3: mergedText starts with overlap, chunk ends with overlap
-      else if (mergedText.startsWith(overlap) && chunk.text.endsWith(overlap)) {
-        const leadingPart = chunk.text.slice(0, -overlap.length);
-        if (leadingPart.trim()) {
-          mergedText = leadingPart.trim() + ' ' + mergedText;
-          sourceIds.push(chunk.id);
-        }
-      }
-
-      // Strategy 4: For word-level overlaps, use intelligent combination
-      else {
-        mergedText = combineTwoTexts(mergedText, chunk.text);
-        sourceIds.push(chunk.id);
-      }
-    }
+    mergedText = combineTwoTexts(mergedText, chunk.text, overlapInfo.overlapText);
+    sourceIds.push(chunk.id);
   }
 
   // Calculate weighted average score
@@ -526,44 +490,14 @@ function mergeOverlappingChunks(chunks: ConsolidatableChunk[]): ConsolidatedChun
   };
 }
 
-/**
- * Intelligently combines two texts by removing redundancy
- */
-function combineTwoTexts(text1: string, text2: string): string {
-  const words1 = text1.split(/\s+/);
-  const words2 = text2.split(/\s+/);
-
-  // Find the best overlap point
-  let bestOverlap = 0;
-  let bestPosition = -1;
-
-  // Check different overlap positions
-  for (let i = Math.max(0, words1.length - 10); i < words1.length; i++) {
-    for (let j = 0; j < Math.min(10, words2.length); j++) {
-      let overlap = 0;
-      while (
-        i + overlap < words1.length &&
-        j + overlap < words2.length &&
-        words1[i + overlap].toLowerCase() === words2[j + overlap].toLowerCase()
-      ) {
-        overlap++;
-      }
-
-      if (overlap > bestOverlap && overlap >= 2) {
-        // At least 2 words overlap
-        bestOverlap = overlap;
-        bestPosition = i;
-      }
-    }
-  }
-
-  if (bestOverlap > 0) {
-    // Merge by removing the overlapping part from text2
-    const text1Part = words1.slice(0, bestPosition + bestOverlap).join(' ');
-    const text2Part = words2.slice(bestOverlap).join(' ');
-    return text1Part + (text2Part ? ' ' + text2Part : '');
-  }
-
-  // No good overlap found, just concatenate with separator
-  return text1 + ' ' + text2;
+// A word match can be internal, non-contiguous or case-folded. It justifies
+// grouping the chunks, but only a literal shared span can be removed safely.
+function combineTwoTexts(left: string, right: string, overlap?: string): string {
+  if (left.includes(right)) return left;
+  if (right.includes(left)) return right;
+  if (overlap && left.endsWith(overlap) && right.startsWith(overlap))
+    return left + right.slice(overlap.length);
+  if (overlap && right.endsWith(overlap) && left.startsWith(overlap))
+    return right + left.slice(overlap.length);
+  return left + ' ' + right;
 }

@@ -1,6 +1,5 @@
 /* global process */
 import { parentPort as threadParentPort, workerData, isMainThread } from 'worker_threads';
-import { DuckDBInstance } from '@duckdb/node-api';
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { setInterval, clearInterval } from 'node:timers';
@@ -36,12 +35,21 @@ if (!parentPort && typeof process.send !== 'function') {
 }
 
 const dbPath = (workerData && workerData.dbPath) || process.env.DB_PATH;
-mkdirSync(dirname(dbPath), { recursive: true });
+const cancelled = () => workerData?.cancelled && Atomics.load(workerData.cancelled, 0);
 
+let duckdb;
 let instance;
 let conn;
 const initialization = (async () => {
   try {
+    // A retirement message can be queued before this thread starts listening.
+    if (cancelled()) return;
+    duckdb = await import('@duckdb/node-api');
+    const { DuckDBInstance } = duckdb;
+    // 0 = starting, 1 = cancelled, 2 = native code may own a database.
+    if (workerData?.cancelled && Atomics.compareExchange(workerData.cancelled, 0, 0, 2) !== 0)
+      return;
+    mkdirSync(dirname(dbPath), { recursive: true });
     instance = await DuckDBInstance.create(dbPath, {
       allow_unsigned_extensions: 'true',
     });
@@ -99,10 +107,17 @@ const onMessage = async msg => {
   }
 
   try {
+    // IPC preserves component values but cannot preserve DuckDB classes.
+    const types = [];
+    const values = params?.map((value, i) => {
+      if (!Array.isArray(value)) return value;
+      types[i] = duckdb.ARRAY(duckdb.FLOAT, value.length);
+      return duckdb.arrayValue(value);
+    });
     if (type === 'run') {
       const sqlWithPositionalParams =
         params && params.length > 0 ? convertToPositionalParams(sql) : sql;
-      await conn.run(sqlWithPositionalParams, params && params.length > 0 ? params : undefined);
+      await conn.run(sqlWithPositionalParams, values?.length ? values : undefined, types);
       (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
         id,
         type: 'run-success',
@@ -113,7 +128,8 @@ const onMessage = async msg => {
         params && params.length > 0 ? convertToPositionalParams(sql) : sql;
       const rs = await conn.runAndReadAll(
         sqlWithPositionalParams,
-        params && params.length > 0 ? params : undefined
+        values?.length ? values : undefined,
+        types
       );
       const arr = rs.getRowObjects();
       const rows = arr.map(row => {

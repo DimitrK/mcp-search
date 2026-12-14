@@ -19,7 +19,6 @@ const GOOGLE_API_BASE_URL = 'https://www.googleapis.com';
 
 interface GoogleApiResponse {
   items?: Array<{ title: string } & Record<string, unknown>>;
-  error?: { message: string };
   [key: string]: unknown;
 }
 
@@ -89,7 +88,8 @@ export class GoogleClient extends BatchedSearchProvider {
         responseBody = res.responseBody;
         retryAfterMs = res.retryAfterMs;
       } catch (networkErr) {
-        if (networkErr instanceof ControlError) throw networkErr;
+        if (networkErr instanceof ControlError || networkErr instanceof HttpStatusError)
+          throw networkErr;
         lastError = networkErr as Error;
         if (attempt === 0) {
           const jitter = 100 + Math.floor(Math.random() * 200) + attempt * 100;
@@ -119,7 +119,6 @@ export class GoogleClient extends BatchedSearchProvider {
         break; // Do not retry 4xx including 429
       }
 
-      if (responseBody.error) throw new HttpStatusError(statusCode);
       const items = responseBody.items
         ?.filter(item => typeof item.link === 'string' && typeof item.title === 'string')
         .map(item => ({

@@ -12,6 +12,8 @@ export class InPageMatchingReferencesMapper {
         id: chunk.id,
         text: chunk.text,
         score: chunk.score,
+        scoreKind: chunk.scoreKind,
+        sourceScores: chunk.sourceScores,
         sectionPath: chunk.section_path ? chunk.section_path.split('|') : undefined,
       })),
     };

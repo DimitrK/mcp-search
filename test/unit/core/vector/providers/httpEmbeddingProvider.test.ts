@@ -33,6 +33,23 @@ describe('HttpEmbeddingProvider', () => {
     jest.clearAllMocks();
   });
 
+  it.each([
+    [0, 0],
+    [1, NaN],
+    [Infinity, 1],
+    [1, 0, 0],
+  ])('rejects invalid vector %j %j before learning the index dimension', async (...embedding) => {
+    mockedRequest.mockResolvedValueOnce({
+      statusCode: 200,
+      body: {
+        json: async () => ({ data: [{ embedding, index: 0 }] }),
+        text: async () => '',
+      },
+    });
+    await expect(provider.embed(['query'], 1, 2)).rejects.toThrow(EmbeddingError);
+    expect(() => provider.getDimension()).toThrow('Dimension not yet determined');
+  });
+
   describe('constructor and basic properties', () => {
     it('should initialize with correct configuration', () => {
       expect(provider.getModelName()).toBe('text-embedding-3-small');

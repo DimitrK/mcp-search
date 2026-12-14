@@ -73,11 +73,16 @@ function project(base: SearchPlan, selection: Selection) {
     queries[link.group].result!.items.push(item);
     items.set(link, item);
     if (item.error) partial = true;
-    if (item.outcome) conditions.push(item.outcome);
     if (item.retrieval?.semanticCoverage === 'partial')
       conditions.push('semantic_coverage_partial');
   }
-  const plan = { ...base, payload: { queries }, sources: [...sources], conditions, partial };
+  const plan = {
+    ...base,
+    payload: { ...base.payload, queries },
+    sources: [...sources],
+    conditions,
+    partial,
+  };
   return { plan, items, headings };
 }
 
@@ -126,7 +131,7 @@ function orderedFields(links: SearchLink[], queries: string[]): Candidate[] {
   for (const link of links) {
     const { item } = link;
     const { inPageMatchingReferences: refs, link: url, title, snippet, score } = item;
-    const metadata = [item.sourceId, item.error, item.outcome, item.retrieval];
+    const metadata = [item.sourceId, item.error, item.warnings, item.retrieval];
     const providerScore = score ?? 0.5;
     refs?.relevantChunks.sort(rank);
     const fields: Field[] = [...(refs?.relevantChunks ?? []), 'title', 'snippet'];
@@ -257,7 +262,6 @@ function admit(base: SearchPlan, ranked: Candidate[]) {
     const { item, group } = link;
     if (selected(link)) return take(item.sourceId, bytes, wire);
     const conditions = [...(base.conditions ?? [])];
-    if (item.outcome) conditions.push(item.outcome);
     if (item.retrieval?.semanticCoverage === 'partial')
       conditions.push('semantic_coverage_partial');
     const sources = [...new Set([...base.sources, link.source])];
@@ -303,8 +307,20 @@ function admit(base: SearchPlan, ranked: Candidate[]) {
     return false;
   }
 
+  // When settlement has already divided one query across multiple shortened
+  // sources, protect each source's prefix from the second copy's wire cost.
+  const offers = groups.flatMap(group => {
+    if (!group.some(c => c.link.item.truncated)) return [group];
+    const bySource = new Map<string, Candidate[]>();
+    for (const c of group) {
+      const list = bySource.get(c.sourceId) ?? [];
+      list.push(c);
+      bySource.set(c.sourceId, list);
+    }
+    return [...bySource.values()];
+  });
   partition(
-    groups,
+    offers,
     new Map(ranked.map((candidate, i) => [candidate, i])),
     (candidate, bytes, wire, first) => {
       const { link, field, sourceId } = candidate;

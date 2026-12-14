@@ -1,3 +1,4 @@
+import { onCapabilityChange } from '../core/security/capabilityEvents';
 import { capabilityState, retryBrowserProbe } from '../core/security/capabilities';
 import { withCall, checkDeadline } from '../core/security/budget';
 import { flows } from '../core/security/policy';
@@ -37,6 +38,10 @@ export const mcpServer = new Server(
     },
   }
 );
+
+onCapabilityChange(async () => {
+  if (mcpServer.getClientVersion()) await mcpServer.sendToolListChanged();
+});
 
 function toolInputSchema(schema: z.ZodObject): z.core.JSONSchema.JSONSchema {
   const { $schema, ...inputSchema } = z.toJSONSchema(schema, {
@@ -102,6 +107,19 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     // Extract progress token from request metadata
     const progressToken = request.params._meta?.progressToken;
 
+    // The read handler owns its call and page deadlines. With no progress
+    // subscriber an eligible literal hit needs no asynchronous callbacks.
+    if (
+      request.params.name === 'web.readFromPage' &&
+      request.params.arguments?.find &&
+      progressToken === undefined
+    ) {
+      const result = await withTiming(childLogger, 'tool:web.readFromPage', () =>
+        handleReadFromPage(request.params.arguments, childLogger, undefined, extra?.signal)
+      );
+      return isPublished(result) ? result : withCall(async () => failure(undefined));
+    }
+
     // Create progress notification sender
     const context: HandlerContext = {
       session: sessionFor(mcpServer.transport, extra?.sessionId),
@@ -133,7 +151,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
           );
 
         case 'web.readFromPage':
-          return await withTiming(childLogger, 'tool:web.readFromPage', async () =>
+          return await withTiming(childLogger, 'tool:web.readFromPage', () =>
             handleReadFromPage(request.params.arguments, childLogger, context)
           );
 

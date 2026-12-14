@@ -1,10 +1,24 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { BrowserContext, Page } from 'playwright';
+import { BlockedAddressError } from './publicHttpUrl';
 import { Client } from 'undici';
 import type { LookupFunction } from 'node:net';
 import { Writable, Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
-import { ControlError, HttpStatusError } from '../errors';
-import { browserRequest, checkDeadline, requireLimit, scope, withRequest } from './budget';
+import { ControlError, HttpStatusError, UrlInputError } from '../errors';
+import {
+  browserRequest,
+  claimNavigation,
+  onCancel,
+  track,
+  withAcquisition,
+  type PageToken,
+  checkDeadline,
+  requireLimit,
+  scope,
+  withRequest,
+} from './budget';
 import {
   publicDestination,
   serviceDestination,
@@ -72,7 +86,8 @@ async function exchange({
   method,
   headers,
   body,
-}: ServiceRequest & { url: URL; lookup: LookupFunction }) {
+  admit,
+}: ServiceRequest & { url: URL; lookup: LookupFunction; admit?: () => void }) {
   const { signal, budget } = scope();
   return budget.slot(async () => {
     const client = new Client(url.origin, {
@@ -80,7 +95,11 @@ async function exchange({
       pipelining: 0,
       maxHeaderSize: 16384,
     });
+    let closing: Promise<void> | undefined;
+    const destroy = () => (closing ??= Promise.resolve(client.destroy()));
+    const detach = onCancel(destroy);
     try {
+      admit?.();
       const response = await client.request({
         path: url.pathname + url.search,
         method,
@@ -88,6 +107,8 @@ async function exchange({
         body,
         signal,
       });
+      if (signal.aborted) response.body.on('error', () => {}).destroy();
+      checkDeadline();
       const { statusCode, headers: received } = response;
       const location = received.location;
       if ((redirects.has(statusCode) && location) || statusCode === 304) {
@@ -102,12 +123,24 @@ async function exchange({
       const bytes = await readBody(response.body, String(received['content-encoding'] ?? ''));
       return { statusCode, headers: received, bytes };
     } finally {
-      await client.destroy();
+      await destroy();
+      detach();
     }
   });
 }
 
-export async function publicRequest(url: URL, headers: Record<string, string>, browser = false) {
+export async function publicRequest(
+  url: URL,
+  headers: Record<string, string>,
+  page?: PageToken,
+  timeoutMs?: number
+) {
+  return withAcquisition('http', url.href, page, () =>
+    withRequest(() => followRedirects(url, headers, false), timeoutMs)
+  );
+}
+
+async function followRedirects(url: URL, headers: Record<string, string>, browser: boolean) {
   for (let hop = 0; ; hop++) {
     if (browser && hop > 0) browserRequest();
     const response = await exchange({
@@ -140,7 +173,153 @@ export function serviceRequest(
     const response = await exchange(serviceDestination(op, raw, request));
     if (response.statusCode >= 300 && response.statusCode < 400)
       throw new ControlError('endpoint_denied');
-    const text = response.bytes.toString('utf8');
-    return { ...response, body: { json: async (): Promise<unknown> => JSON.parse(text) } };
+    const parse = (): unknown => {
+      try {
+        return JSON.parse(response.bytes.toString('utf8'));
+      } catch {
+        throw new HttpStatusError(response.statusCode);
+      }
+    };
+    if (op !== 'embedding' && response.statusCode >= 200 && response.statusCode < 300) {
+      const data = parse();
+      if (data && typeof data === 'object' && 'error' in data && data.error)
+        throw new HttpStatusError(response.statusCode);
+      return { ...response, body: { json: async () => data } };
+    }
+    return { ...response, body: { json: async () => parse() } };
   }, timeoutMs);
+}
+// Playwright callbacks may run on its transport's async context. Capture the
+// invocation explicitly so a late callback can only see its own spent budget.
+export async function guardBrowserRoutes(context: BrowserContext, userAgent: string) {
+  const { budget } = scope();
+  let failure: unknown;
+  let redirect: URL | undefined;
+  let expected: string | undefined;
+  const requestUrl = (target: string) => new URL(target).href.split('#')[0];
+  context.on('page', page => {
+    // One untrusted tab per operation. The image decoder runs in a separate context.
+    if (context.pages().length > 1) {
+      failure = new ControlError('limit_exceeded');
+      void page.close().catch(() => {});
+    }
+  });
+  const check = () => {
+    checkDeadline();
+    if (failure) throw failure;
+  };
+  await context.routeWebSocket(
+    '**/*',
+    AsyncLocalStorage.bind(socket =>
+      track(
+        (async () => {
+          try {
+            browserRequest();
+            failure = new BlockedAddressError();
+          } catch (error) {
+            failure = error;
+          }
+          await socket.close().catch(() => {});
+        })()
+      )
+    )
+  );
+  const lanes = Array.from({ length: budget.limits.concurrency }, () => Promise.resolve());
+  let next = 0;
+  await context.route(
+    '**/*',
+    AsyncLocalStorage.bind(route =>
+      track(
+        (async () => {
+          try {
+            check();
+            const request = route.request();
+            if (request.method() !== 'GET') {
+              browserRequest();
+              return await route.abort();
+            }
+            // Only the matching main request can spend goto's claim. Frames
+            // and script-initiated navigations must acquire their own page.
+            const planned =
+              request.isNavigationRequest() &&
+              expected === requestUrl(request.url()) &&
+              request.frame().parentFrame() === null;
+            if (planned) expected = undefined;
+            const lane = next++ % lanes.length;
+            const perform = async () => {
+              check();
+              browserRequest();
+              const response = await followRedirects(
+                new URL(request.url()),
+                {
+                  'user-agent': request.headers()['user-agent'] ?? userAgent,
+                  accept: request.headers().accept ?? '*/*',
+                  'accept-encoding': 'gzip, br, deflate',
+                },
+                true
+              );
+              check();
+              if (request.isNavigationRequest() && request.url() !== response.url.href) {
+                // Never install redirected content under the starting origin. Chromium
+                // may bypass routing on a native redirect, so initiate a new navigation.
+                if (planned) redirect = response.url;
+                return route.abort();
+              }
+              const headers: Record<string, string> = {};
+              for (const key of [
+                'content-type',
+                'content-security-policy',
+                'access-control-allow-origin',
+                'x-content-type-options',
+                'cross-origin-resource-policy',
+              ]) {
+                const value = response.headers[key];
+                if (typeof value === 'string') headers[key] = value;
+              }
+              await route.fulfill({ status: response.statusCode, headers, body: response.bytes });
+            };
+            const task = lanes[lane].then(() =>
+              request.isNavigationRequest() && !planned
+                ? withAcquisition('render', request.url(), undefined, perform)
+                : perform()
+            );
+            lanes[lane] = task.catch(() => {});
+            await task;
+          } catch (error) {
+            if (
+              error instanceof ControlError ||
+              error instanceof BlockedAddressError ||
+              error instanceof UrlInputError
+            )
+              failure = error;
+            await route.abort().catch(() => {});
+          }
+        })()
+      )
+    )
+  );
+  return Object.assign(check, {
+    async navigate(page: Page, url: string, timeout: number) {
+      check();
+      claimNavigation(new URL(url).href);
+      const go = async (target: string) => {
+        expected = requestUrl(target);
+        try {
+          return await page.goto(target, { waitUntil: 'domcontentloaded', timeout });
+        } finally {
+          expected = undefined;
+        }
+      };
+      redirect = undefined;
+      try {
+        return await go(url);
+      } catch (error) {
+        check();
+        const target = redirect as URL | undefined;
+        if (!target) throw error;
+        if (!target.hash) target.hash = new URL(url).hash;
+        return go(target.href);
+      }
+    },
+  });
 }

@@ -10,6 +10,8 @@ function page(scores: number[], size = 4000): PageState {
   const url = 'https://example.com/';
   const queries = scores.map((score, i) => ({
     query: String(i),
+    method: 'semantic' as const,
+    outcome: 'semantic_match' as const,
     results: [{ sourceId: 's1', id: 'same', text: 'a'.repeat(size), score }],
   }));
   return {
