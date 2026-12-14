@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version increase'
+        required: true
+        default: patch
+        type: choice
+        options: [patch, minor, major]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: 🏷️ Bump ${{ inputs.bump }} and tag
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/master'
+    permissions:
+      contents: write # push the version commit and tag
+      actions: write # start the CI/CD pipeline on the tag
+
+    steps:
+      - name: 🔄 Checkout code
+        uses: actions/checkout@v6
+
+      - name: 📦 Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: 🔢 Bump version, commit and tag
+        id: version
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          npm version ${{ inputs.bump }} -m 'chore: bump version to v%s'
+          echo "tag=v$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: 🚀 Push commit and tag
+        run: git push --atomic origin HEAD:master ${{ steps.version.outputs.tag }}
+
+      - name: ▶️ Start CI/CD pipeline on the tag
+        run: gh workflow run ci.yml --ref ${{ steps.version.outputs.tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: 📝 Summary
+        run: |
+          echo "Released **${{ steps.version.outputs.tag }}**. Publishing runs in the CI/CD Pipeline workflow." >> "$GITHUB_STEP_SUMMARY"
