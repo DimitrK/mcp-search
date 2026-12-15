@@ -48,7 +48,8 @@ function allocate(
     ({ source, text, query, score, occurrence, offset = 0, workBytes = Infinity }) => {
       requireLimit(Number.isSafeInteger(offset) && offset >= 0);
       const raw = offset ? Buffer.from(text) : undefined;
-      if (raw) requireLimit(offset <= raw.length && (raw[offset] & 192) !== 128);
+      if (raw)
+        requireLimit(offset === raw.length || (offset < raw.length && (raw[offset] & 192) !== 128));
       const rest = raw ? raw.toString('utf8', offset) : text;
       return { source, query, score, occurrence, offset, rest, workBytes, units: 0, delivered: 0 };
     }

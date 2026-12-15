@@ -1390,6 +1390,9 @@ test('C8 continuation advances by delivered UTF-8 bytes or emits no cursor', asy
   expect(await page(2, 4)).toMatchObject([{ text: '😀', cursor: 6, truncated: true }]);
   expect((await page(2, 3))[0]).toEqual({ text: '', truncated: true });
   expect((await page(6, 3))[0]).toEqual({ text: 'abc', truncated: false });
+  expect((await page(9, 3))[0]).toEqual({ text: '', truncated: false });
+  await expect(page(10, 3)).rejects.toThrow('limit_exceeded');
+  await expect(page(3, 3)).rejects.toThrow('limit_exceeded');
 });
 
 test('C7 continuation charges the same last submission and returned text', async () => {
