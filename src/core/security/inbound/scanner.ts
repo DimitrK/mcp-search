@@ -59,7 +59,8 @@ function decode(token: string) {
       return token;
     }
   }
-  const value = parseInt(token.slice(2).replace('{', ''), 16);
+  const digits = token[2] === '{' ? token.slice(3, -1) : token.slice(2);
+  const value = parseInt(digits, 16);
   return value <= 0x10ffff ? String.fromCodePoint(value) : token;
 }
 
