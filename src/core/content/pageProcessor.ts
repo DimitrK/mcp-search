@@ -52,6 +52,14 @@ function isJsHeavyHost(url: string): boolean {
   }
 }
 
+function isRenderError(error: unknown) {
+  return (
+    error instanceof BrowserFailureError ||
+    error instanceof TimeoutError ||
+    error instanceof ExtractionError
+  );
+}
+
 async function runExtractors(
   html: string,
   url: string,
@@ -123,13 +131,7 @@ async function runExtractors(
       logger.warn({ cause }, 'Raw extraction failed');
     }
 
-    if (
-      browserError instanceof BrowserFailureError ||
-      browserError instanceof TimeoutError ||
-      browserError instanceof ExtractionError
-    ) {
-      throw browserError;
-    }
+    if (isRenderError(browserError)) throw browserError;
     throw new ExtractionError('No usable page text', url);
   });
 }
@@ -198,6 +200,7 @@ async function isolated(
   const detach = onCancel(stop);
   try {
     return await new Promise<Processed | ExtractionResult>((resolve, reject) => {
+      let renderError: unknown;
       const fail = () => reject(new ExtractionError('processing_failed'));
       worker.once('exit', fail);
       worker.once('error', fail);
@@ -214,12 +217,18 @@ async function isolated(
                   (error instanceof ControlError && error.reason === 'limit_exceeded')
                 )
                   reject(error);
-                else worker.postMessage(null);
+                else {
+                  // Let the worker try raw text. Keep the typed error here in
+                  // case that fallback also fails, without cloning it over IPC.
+                  renderError = error;
+                  worker.postMessage(null);
+                }
               }
             )
             .catch(fail);
         } else if (message.kind === 'result') resolve(message.value);
         else if (message.kind === 'limit') reject(new ControlError('limit_exceeded'));
+        else if (isRenderError(renderError)) reject(renderError);
         else if ('spa' in job) reject(new BrowserFailureError());
         else fail();
       });
