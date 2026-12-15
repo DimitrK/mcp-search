@@ -1,7 +1,8 @@
 import { admitRecord } from '../../src/core/security/policy';
 import '../fixtures/publicDeployment';
 import { Readable } from 'node:stream';
-import { describe, test, expect, beforeEach, jest } from '@jest/globals';
+import { holdDeadlines } from '../fixtures/retrievalClock';
+import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPersist';
 import { clearEnvironmentCache } from '../../src/config/environment';
 import { getDocument, upsertDocument } from '../../src/core/vector/store/duckdbVectorStore';
@@ -61,10 +62,15 @@ type UndiciResponse = {
 
 describe('fetchAndPersistDocument integration (200→304)', () => {
   beforeEach(() => {
+    holdDeadlines();
     mockRequest.mockReset();
     mockDestroy.mockReset();
     process.env.REQUEST_TIMEOUT_MS = '2000';
     clearEnvironmentCache();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   test('persists on 200 and updates last_crawled only on 304', async () => {

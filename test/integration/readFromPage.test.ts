@@ -1,3 +1,4 @@
+import { holdDeadlines } from '../fixtures/retrievalClock';
 import { scope } from '../../src/core/security/budget';
 import { admitRecord } from '../../src/core/security/policy';
 import '../fixtures/publicDeployment';
@@ -111,13 +112,6 @@ function pause() {
   return { pending, resume };
 }
 
-// Keep native I/O running while the budget clock and its callbacks stand still.
-function holdDeadlines() {
-  jest.useFakeTimers({
-    doNotFake: ['Date', 'hrtime', 'nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate'],
-  });
-}
-
 function pausePageRetrieval(url: string, queries?: string[]) {
   const reached = pause();
   const proceed = pause();
@@ -222,6 +216,10 @@ describe('readFromPage Integration', () => {
 
     // Clear mock call history but preserve implementations
     jest.clearAllMocks();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   afterAll(async () => {
@@ -397,7 +395,6 @@ describe('readFromPage Integration', () => {
           gate.resume();
           await reader;
           gate.restore();
-          jest.useRealTimers();
         }
       }
     );
@@ -405,6 +402,7 @@ describe('readFromPage Integration', () => {
     it.each(['full-page', 'multi-query'])(
       'returns one document version during a concurrent %s retrieval',
       async mode => {
+        holdDeadlines();
         const input = { url: testUrl, includeMetadata: true };
         const query = mode === 'multi-query' ? ['first query', 'second query'] : undefined;
         const gate = pausePageRetrieval(normalizedTestUrl, query);
@@ -482,7 +480,6 @@ describe('readFromPage Integration', () => {
     });
 
     afterEach(async () => {
-      jest.useRealTimers();
       await closeGlobalPool();
       process.env = suiteEnvironment;
       clearEnvironmentCache();
@@ -651,6 +648,7 @@ describe('readFromPage Integration', () => {
     });
 
     it('should handle caching correctly on second request', async () => {
+      holdDeadlines();
       // First request - mock fresh content
       mockClientRequest.mockResolvedValueOnce({
         statusCode: 200,
@@ -687,10 +685,7 @@ describe('readFromPage Integration', () => {
       // First request
       await handleReadFromPage(input, logger);
 
-      // Add small delay to ensure database operations complete
-      await new Promise(resolve => setTimeout(resolve, 50));
-
-      // Verify the document was actually stored
+      // A completed read must already have published the document.
       const storedDoc = await getDocument(normalizeUrl(testUrl));
       if (!storedDoc) {
         throw new Error(`Expected document to be stored for URL: ${testUrl}`);

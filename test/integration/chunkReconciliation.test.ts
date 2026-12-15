@@ -1,4 +1,5 @@
 import '../fixtures/publicDeployment';
+import { holdDeadlines } from '../fixtures/retrievalClock';
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { execFile } from 'node:child_process';
@@ -21,6 +22,8 @@ const url = 'https://example.com/article';
 const otherUrl = 'https://example.com/another-article';
 const retirementTimeout = 'Database worker retirement timed out after 500ms';
 
+// These subprocesses measure physical worker interruption and exit. Their
+// retirement budgets intentionally run on the real clock, outside Jest.
 async function runRetirementFixture(timeout: number, scenario: string): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'mcp-busy-worker-'));
   try {
@@ -322,6 +325,7 @@ describe('Chunk reconciliation', () => {
 });
 
 describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => {
+  const statementMs = 2000;
   let directory: string;
   const service = new EmbeddingIntegrationService({
     embed: async texts => texts.map(() => [0.1, 0.2, 0.3]),
@@ -331,6 +335,7 @@ describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => 
   });
 
   beforeEach(async () => {
+    holdDeadlines();
     directory = await mkdtemp(join(tmpdir(), 'mcp-reconciliation-'));
     jest.replaceProperty(process, 'env', {
       ...process.env,
@@ -339,13 +344,14 @@ describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => 
       VECTOR_DB_RESTART_ON_CRASH: 'true',
       VECTOR_DB_WORKER_PATH: resolve('src/core/vector/store/worker/db-worker.js'),
       WORKER_INIT_TIMEOUT_MS: '20000',
-      REQUEST_TIMEOUT_MS: '2000',
+      REQUEST_TIMEOUT_MS: String(statementMs),
       SKIP_VSS_INSTALL: '1',
     });
     clearEnvironmentCache();
   });
 
   afterEach(async () => {
+    jest.useRealTimers();
     await closeGlobalPool();
     jest.restoreAllMocks();
     clearEnvironmentCache();
@@ -416,6 +422,11 @@ describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => 
       );
       const failed = expect(write).rejects.toBe(failure);
       const nextRead = Promise.race([rollbackAttempted, failed]).then(() => getAllChunksByUrl(url));
+      if (rollbackFailure === 'rollback timeout') {
+        // Only the unacknowledged rollback should time out, after the reader queues.
+        await rollbackAttempted;
+        await jest.advanceTimersByTimeAsync(statementMs);
+      }
       const [chunks] = await Promise.all([nextRead, failed]);
       expect(chunks.map(chunk => chunk.text)).toEqual(['Original.']);
       expect((await getDocument(url))?.title).toBe('Original');

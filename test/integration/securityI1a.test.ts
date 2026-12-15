@@ -73,6 +73,8 @@ import { SimilaritySearchManager } from '../../src/core/similarity/similaritySea
 import { Worker } from 'node:worker_threads';
 import { extractContent } from '../../src/core/content/htmlContentExtractor';
 import { preparePage } from '../../src/core/content/pageProcessor';
+import * as pageProcessor from '../../src/core/content/pageProcessor';
+import { expireDeadline, holdDeadlines, holdEmbeddingDeadlines } from '../fixtures/retrievalClock';
 import { WorkerDuckDbPool } from '../../src/core/vector/store/workerPool';
 import { DuckDbPool } from '../../src/core/vector/store/pool';
 import { getAllChunksByUrl, similaritySearch } from '../../src/core/vector/store/chunks';
@@ -142,6 +144,7 @@ beforeEach(() => {
     .mockImplementation(value => (fixtures.has(new URL(value).origin) ? value : validate(value)));
 });
 afterEach(async () => {
+  jest.useRealTimers();
   jest.restoreAllMocks();
   fixtures.clear();
   for (const server of servers.splice(0)) {
@@ -581,6 +584,14 @@ test('large DOM processing is terminated on expiry and the next invocation fetch
   }, true);
   const termination = jest.spyOn(Worker.prototype, 'terminate');
   configure({ REQUEST_TIMEOUT_MS: '150' });
+  holdDeadlines();
+  const prepare = pageProcessor.preparePage;
+  jest.spyOn(pageProcessor, 'preparePage').mockImplementationOnce((...args) => {
+    const processing = prepare(...args);
+    // Expire only once the real extraction worker has registered for cancellation.
+    expireDeadline();
+    return processing;
+  });
   expect(
     body(await handleReadFromPage({ url, find: { pattern: 'needle' } }, logger)).error.code
   ).toBe('timeout');
@@ -595,13 +606,14 @@ test('large DOM processing is terminated on expiry and the next invocation fetch
 
 test('embedding timeout reserves time for lexical recovery and closes the socket', async () => {
   const requests = jest.spyOn(HttpClient.prototype, 'request');
-  let disconnected = false;
+  const expireEmbedding = holdEmbeddingDeadlines();
+  let disconnected!: () => void;
+  const closed = new Promise<void>(resolve => (disconnected = resolve));
   const page = await fixture((_req, res) => res.end('<main>needle visible</main>'), true);
   const endpoint = await fixture((_req, res) => {
-    res.on('close', () => {
-      disconnected = true;
-    });
+    res.once('close', disconnected);
     res.writeHead(200).write('[');
+    expireEmbedding('needle');
   });
   configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, REQUEST_TIMEOUT_MS: '1600' });
   await authorizeEndpoints();
@@ -612,8 +624,7 @@ test('embedding timeout reserves time for lexical recovery and closes the socket
   const embedding = requests.mock.calls.find(([options]) => options.path === '/v1/embeddings');
   expect(embedding?.[0].signal).toBeInstanceOf(AbortSignal);
   expect(embedding?.[0].signal).toMatchObject({ aborted: true });
-  await wait(50);
-  expect(disconnected).toBe(true);
+  await closed;
 });
 
 test('embedding retries and successive batches cannot exceed the input ceiling', async () => {
@@ -940,11 +951,15 @@ test('direct extraction isolates 257 plain bytes even with ample time', async ()
 });
 test('direct extraction with little time isolates even a tiny fragment', async () => {
   const stop = jest.spyOn(Worker.prototype, 'terminate');
-  await expect(
-    withCall(() => extractContent('needle '.repeat(22), 'https://example.test/'), undefined, {
-      callMs: 30,
-    })
-  ).rejects.toThrow(TimeoutError);
+  holdDeadlines();
+  const callMs = 30;
+  const extraction = withCall(
+    () => extractContent('needle '.repeat(22), 'https://example.test/'),
+    undefined,
+    { callMs }
+  );
+  jest.advanceTimersByTime(callMs);
+  await expect(extraction).rejects.toThrow(TimeoutError);
   expect(stop.mock.contexts.map(w => w.threadId)).toEqual([-1]);
 });
 
@@ -1011,21 +1026,22 @@ test('unresolved embedding DNS cannot consume lexical recovery time', async () =
   lookup.mockImplementation((_h, _o, done) => done(null, [{ family: 4, address: '127.0.0.1' }]));
   configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, REQUEST_TIMEOUT_MS: '1200' });
   await authorizeEndpoints();
+  holdDeadlines();
   let resolve!: () => void;
   let completed = false;
   lookup.mockImplementation((_h, _o, done) => {
-    const timer = setTimeout(() => resolve(), 1500);
     resolve = () => {
-      clearTimeout(timer);
       completed = true;
       done(null, [{ family: 4, address: '127.0.0.1' }]);
     };
+    // Finish socket setup before firing the request deadline with DNS pending.
+    setImmediate(() => expireDeadline());
   });
   const result = body(await handleReadFromPage({ url: page, query: 'needle' }, logger));
   expect(resolve).toBeDefined();
   expect(completed).toBe(false);
   resolve();
-  await wait(30);
+  await new Promise<void>(done => setImmediate(done));
   expect(hits).toBe(0);
   expect(result.queries?.[0].results[0].text).toContain('visible');
   expect(result.warnings).toContain('embedding_unavailable');
@@ -1256,8 +1272,9 @@ test('round aggregate reservation includes retained responses and caller reducti
   expect(getEnvironment).toThrow();
 });
 test('round late 503 preserves lexical fallback', async () => {
-  const endpoint = await fixture(async (_req, res) => {
-    await wait(250);
+  holdDeadlines();
+  const endpoint = await fixture((_req, res) => {
+    jest.advanceTimersByTime(250);
     res.writeHead(503).end('{}');
   });
   configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint });
@@ -1698,11 +1715,12 @@ test('round release documentation covers sandbox, retention and control errors',
     expect(readme).toContain('| `' + code + '` |');
 });
 test('round a delayed 503 still returns a lexical page within 600ms', async () => {
+  holdDeadlines();
   const page = await fixture((_req, res) => res.end('<main>needle visible</main>'), true);
   let submissions = 0;
-  const endpoint = await fixture(async (_req, res) => {
+  const endpoint = await fixture((_req, res) => {
     submissions++;
-    await wait(250);
+    jest.advanceTimersByTime(250);
     res.writeHead(503).end('{}');
   });
   configure({ ...trusted, EMBEDDING_SERVER_URL: endpoint, REQUEST_TIMEOUT_MS: '600' });
@@ -3250,14 +3268,12 @@ test('synchronous literal hits allocate no timers or cancellation listeners and 
 test.each(['page', 'call'])(
   'synchronous lookup enforces the earlier %s deadline',
   async deadline => {
-    const now = performance.now.bind(performance);
-    let offset = 0;
-    jest.spyOn(performance, 'now').mockImplementation(() => now() + offset);
+    holdDeadlines();
     const run = () =>
       withPage(async () => 'miss', {
         started: performance.now() - (deadline === 'call' ? 44990 : 0),
         cached: () => {
-          offset += deadline === 'page' ? 20001 : 30;
+          jest.advanceTimersByTime(deadline === 'page' ? 20001 : 30);
           return 'hit';
         },
       });
@@ -3287,6 +3303,7 @@ test.each(['indexed', 'transient'])(
   'a stalled first %s query leaves time to rank a later sibling with one slot',
   async route =>
     withStore(async settings => {
+      const expireEmbedding = holdEmbeddingDeadlines();
       const received: string[] = [];
       const endpoint = await fixture(async (req, res) => {
         let payload = '';
@@ -3295,6 +3312,7 @@ test.each(['indexed', 'transient'])(
         received.push(input);
         if (input === 'needle') {
           res.writeHead(200).write('[');
+          expireEmbedding(input);
           return;
         }
         res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
