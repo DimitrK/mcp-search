@@ -77,12 +77,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/dimitrk/mcp-search.git"
+    "url": "git+https://github.com/DimitrK/mcp-search.git"
   },
   "bugs": {
-    "url": "https://github.com/dimitrk/mcp-search/issues"
+    "url": "https://github.com/DimitrK/mcp-search/issues"
   },
-  "homepage": "https://github.com/dimitrk/mcp-search#readme",
+  "homepage": "https://github.com/DimitrK/mcp-search#readme",
   "dependencies": {
     "@duckdb/node-api": "1.4.0-r.1",
     "@modelcontextprotocol/sdk": "1.32.2",
