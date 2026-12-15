@@ -1017,15 +1017,19 @@ test('checking an unclaimed scope creates nothing and verifies subsequent claims
   expect(fs.readFileSync(marker, 'utf8')).toBe('alpha');
 });
 
-test('an exclusive claim lost to a concurrent writer fails closed even for the same scope', () => {
-  const marker = join(data, '.deployment-scope');
-  jest.spyOn(fs, 'mkdirSync').mockImplementationOnce(() => {
-    fs.writeFileSync(marker, 'alpha', { flag: 'wx' });
-    return undefined;
-  });
-  expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
-  expect(fs.readFileSync(marker, 'utf8')).toBe('alpha');
-});
+test.each(['alpha', 'bravo', '', 'alph'])(
+  'a lost exclusive claim proceeds only for the same scope (winner wrote %j)',
+  winner => {
+    const marker = join(data, '.deployment-scope');
+    jest.spyOn(fs, 'mkdirSync').mockImplementationOnce(() => {
+      fs.writeFileSync(marker, winner, { flag: 'wx' });
+      return undefined;
+    });
+    if (winner === 'alpha') expect(() => assertDirectoryScope()).not.toThrow();
+    else expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+    expect(fs.readFileSync(marker, 'utf8')).toBe(winner);
+  }
+);
 
 test('an interrupted or unreadable scope marker fails closed', () => {
   const marker = join(data, '.deployment-scope');

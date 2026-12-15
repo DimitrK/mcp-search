@@ -38,9 +38,14 @@ export function assertDirectoryScope(claim = true) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') denied();
       if (!claim) return;
       mkdirSync(root, { recursive: true });
-      // A competing claim (EEXIST) must fail without reopening the marker.
-      fd = openSync(path, 'wx+', 0o600);
-      creating = true;
+      try {
+        fd = openSync(path, 'wx+', 0o600);
+        creating = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') denied();
+        // Verify the winning claim on the same descriptor used to read it.
+        fd = openSync(path, 'r');
+      }
     }
     try {
       // A positional write leaves the descriptor at byte zero for verification.

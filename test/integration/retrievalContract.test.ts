@@ -55,6 +55,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  jest.useRealTimers();
   jest.restoreAllMocks();
   for (const server of servers.splice(0)) {
     server.closeAllConnections();
@@ -318,22 +319,30 @@ describe('document batch recovery', () => {
   });
 
   test('a hidden rollback defers the verified count and rank to revalidation', async () => {
-    const { rows, url, read, responses } = await article(6, 4, '304');
+    const { rows, url, read, responses, posts } = await article(6, 4, '304');
     const store = jest.spyOn(EmbeddingIntegrationService.prototype, 'storeWithEmbeddings');
     const pool = await getPool();
     const run = pool.runInTransaction.bind(pool);
+    // Let HTTP and DuckDB progress without spending the page's ranking budget.
+    jest.useFakeTimers({
+      doNotFake: ['Date', 'hrtime', 'nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate'],
+    });
+    const readPage = (forceRefresh: boolean) =>
+      withCall(() => read('cobalt', forceRefresh), undefined, { pageMs: 4000 });
     jest
       .spyOn(pool, 'runInTransaction')
       .mockImplementationOnce(run)
       .mockImplementationOnce(fn =>
         run(async conn => {
           await fn(conn);
-          const { signal } = scope();
-          await once(signal, 'abort');
+          // Expire only after the second write hides the committed generation.
+          const { end, signal } = scope();
+          jest.advanceTimersByTime(end - performance.now());
           throw signal.reason;
         })
       );
-    const fresh = await withCall(() => read('cobalt', true), undefined, { pageMs: 4000 });
+    const fresh = await readPage(true);
+    expect(posts).toEqual(rows);
     expect(fresh.retrieval).toMatchObject({ semanticCoverage: 'failed' });
     expect(fresh.retrieval).not.toHaveProperty('embeddedChunks');
     expect(fresh.retrieval).not.toHaveProperty('totalChunks');
@@ -342,7 +351,7 @@ describe('document batch recovery', () => {
       { outcome: 'lexical_match', results: [{ text: rows[5], score: 0.5 }] },
     ]);
     await expect(store.mock.results[0].value).rejects.toThrow();
-    const body = await read('cobalt');
+    const body = await readPage(false);
     expect(responses.slice(-2)).toEqual([200, 304]);
     expect(body.retrieval).toMatchObject({
       semanticCoverage: 'partial',
