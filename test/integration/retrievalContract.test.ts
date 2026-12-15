@@ -1,12 +1,13 @@
 import { once } from 'node:events';
-import { setTimeout as wait } from 'node:timers/promises';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
+import { expireDeadline, holdEmbeddingDeadlines } from '../fixtures/retrievalClock';
 import { clearEnvironmentCache } from '../../src/config/environment';
 import { TavilySearchProvider } from '../../src/core/search/providers/tavilySearchProvider';
 import { GoogleClient } from '../../src/core/search/googleClient';
+import * as budget from '../../src/core/security/budget';
 import { scope, withCall } from '../../src/core/security/budget';
 import {
   authorizeEndpoints,
@@ -73,6 +74,13 @@ async function fixture(
   vector = [1, 0],
   article = 'needle sibling '.repeat(14)
 ) {
+  const expireEmbedding = holdEmbeddingDeadlines();
+  // Backoff uses node:timers/promises, which Jest's fake clock does not drive.
+  jest.spyOn(budget, 'delay').mockImplementation(async ms => {
+    budget.checkDeadline();
+    jest.advanceTimersByTime(ms);
+    return undefined;
+  });
   const posts: string[] = [];
   const searches: string[] = [];
   const responses: number[] = [];
@@ -109,7 +117,11 @@ async function fixture(
         return typeof reply === 'function' ? reply() : reply;
       })
     );
-    if (vectors.includes('stall')) return res.writeHead(200).write('[');
+    if (vectors.includes('stall')) {
+      res.writeHead(200).write('[');
+      expireEmbedding(input[0]);
+      return;
+    }
     const failure = vectors.find(v => typeof v === 'number');
     if (typeof failure === 'number') return res.writeHead(failure).end('{}');
     res.end(JSON.stringify({ data: vectors.map((embedding, index) => ({ index, embedding })) }));
@@ -269,11 +281,19 @@ describe('document batch recovery', () => {
     expect(JSON.stringify(body)).not.toContain('semantic_coverage_partial');
   });
 
+  // Cross the page midpoint while leaving time for document settlement and ranking.
+  function lateVector(vector: number[]) {
+    return async () => {
+      jest.advanceTimersByTime(2200);
+      return vector;
+    };
+  }
+
   test.each(['fresh', 'transient'] as const)(
     '%s finishes the selected rows before dividing the last input',
     async route => {
       const { rows, replies, posts, read } = await article(3, 1, route);
-      replies.set(rows[1], [async () => wait(2200, [0, 1, 0])]);
+      replies.set(rows[1], [lateVector([0, 1, 0])]);
       replies.set(rows[2], [[1, 0, 0]]);
       const body = await withCall(() => read('cobalt'), undefined, {
         pageMs: 4000,
@@ -285,12 +305,14 @@ describe('document batch recovery', () => {
   );
 
   test('a late final write precedes both rankings and each runs once', async () => {
-    const { rows, replies, read } = await article(3, 2);
-    replies.set(rows[2], [async () => wait(2200, [1, 0, 0])]);
+    const { rows, replies, read, posts } = await article(3, 2);
+    replies.set(rows[2], [lateVector([1, 0, 0])]);
     const pool = await getPool();
     const transaction = jest.spyOn(pool, 'runInTransaction');
     const body = await withCall(() => read('cobalt'), undefined, { pageMs: 4000 });
     expect(body.payload.queries[0].results).toMatchObject([{ text: rows[2], score: 1 }]);
+    expect(posts.slice(0, 3)).toEqual(rows);
+    expect(posts.slice(3).sort()).toEqual(['cobalt', 'saffron']);
     expect(transaction).toHaveBeenCalledTimes(4);
   });
 
@@ -323,10 +345,6 @@ describe('document batch recovery', () => {
     const store = jest.spyOn(EmbeddingIntegrationService.prototype, 'storeWithEmbeddings');
     const pool = await getPool();
     const run = pool.runInTransaction.bind(pool);
-    // Let HTTP and DuckDB progress without spending the page's ranking budget.
-    jest.useFakeTimers({
-      doNotFake: ['Date', 'hrtime', 'nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate'],
-    });
     const readPage = (forceRefresh: boolean) =>
       withCall(() => read('cobalt', forceRefresh), undefined, { pageMs: 4000 });
     jest
@@ -336,9 +354,8 @@ describe('document batch recovery', () => {
         run(async conn => {
           await fn(conn);
           // Expire only after the second write hides the committed generation.
-          const { end, signal } = scope();
-          jest.advanceTimersByTime(end - performance.now());
-          throw signal.reason;
+          expireDeadline();
+          throw scope().signal.reason;
         })
       );
     const fresh = await readPage(true);
@@ -347,7 +364,7 @@ describe('document batch recovery', () => {
     expect(fresh.retrieval).not.toHaveProperty('embeddedChunks');
     expect(fresh.retrieval).not.toHaveProperty('totalChunks');
     expect(fresh.payload.queries).toMatchObject([
-      { outcome: 'not_attempted', results: [] },
+      { outcome: 'not_attempted', note: 'embedding_unavailable', results: [] },
       { outcome: 'lexical_match', results: [{ text: rows[5], score: 0.5 }] },
     ]);
     await expect(store.mock.results[0].value).rejects.toThrow();
@@ -381,7 +398,7 @@ describe('document batch recovery', () => {
       .spyOn(pool, 'runInTransaction')
       .mockImplementationOnce(run)
       .mockImplementationOnce(async fn => {
-        await Promise.race([posted, wait(1000)]);
+        await posted;
         duringWrite = posts.slice();
         return run(fn);
       });
@@ -462,6 +479,7 @@ describe('document batch recovery', () => {
 
   test('a stalled second batch preserves 6/30 and the literal until ranking on 304', async () => {
     const { rows, replies, read, posts, responses } = await article(30, 6, '304');
+    // Let the first transaction publish before expiring the document on POST two.
     replies.set(rows[6], ['stall']);
     await withCall(
       async () => {
@@ -480,8 +498,7 @@ describe('document batch recovery', () => {
           totalChunks: 30,
           embeddedChunks: 6,
         });
-        expect(posts.slice(0, 12)).toEqual(rows.slice(0, 12));
-        expect(posts.slice(12)).toEqual([]);
+        expect(posts).toEqual(rows.slice(0, 12));
         expect(scope().budget.used).toMatchObject({ queries: 2, embeddingInputs: 12 });
       },
       undefined,
@@ -490,10 +507,64 @@ describe('document batch recovery', () => {
     const replay = await read('cobalt');
     expect(responses.slice(-2)).toEqual([200, 304]);
     expect(posts.slice(12).sort()).toEqual(['cobalt', 'saffron']);
+    expect(replay.retrieval).toMatchObject({
+      semanticCoverage: 'partial',
+      totalChunks: 30,
+      embeddedChunks: 6,
+    });
     expect(replay.payload.queries).toMatchObject([
       { query: 'cobalt', outcome: 'semantic_match', results: [{ text: rows[3], score: 1 }] },
       { query: 'saffron', outcome: 'lexical_match', results: [{ text: rows[29], score: 0.5 }] },
     ]);
+  });
+
+  test('expiry during the first write publishes embedding_unavailable before POST two', async () => {
+    const { rows, read, posts } = await article(30, 6, '304');
+    const pool = await getPool();
+    const run = pool.runInTransaction.bind(pool);
+    jest.spyOn(pool, 'runInTransaction').mockImplementationOnce(fn =>
+      run(async conn => {
+        await fn(conn);
+        expireDeadline();
+        throw scope().signal.reason;
+      })
+    );
+    const body = await withCall(() => read('cobalt', true), undefined, { pageMs: 4000 });
+    expect(posts).toEqual(rows.slice(0, 6));
+    expect(body.payload.queries).toMatchObject([
+      { query: 'cobalt', outcome: 'not_attempted', note: 'embedding_unavailable', results: [] },
+      { query: 'saffron', outcome: 'lexical_match', results: [{ text: rows[29], score: 0.5 }] },
+    ]);
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'failed',
+      error: { code: 'embedding_unavailable' },
+    });
+    expect(body.retrieval).not.toHaveProperty('embeddedChunks');
+    expect(body.retrieval).not.toHaveProperty('totalChunks');
+  });
+
+  test('a service returning 503 on both attempts publishes embedding_unavailable', async () => {
+    const { rows, replies, read, posts } = await article(30, 6, '304');
+    replies.set(rows[0], [503, 503]);
+    const body = await withCall(() => read('cobalt', true), undefined, { pageMs: 4000 });
+    expect(posts).toEqual([...rows.slice(0, 6), ...rows.slice(0, 6)]);
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'failed',
+      embeddedChunks: 0,
+      totalChunks: 30,
+      error: { code: 'embedding_unavailable' },
+    });
+    expect(body.payload.queries).toMatchObject([
+      {
+        query: 'cobalt',
+        outcome: 'no_match',
+        note: 'no_match',
+        warnings: ['embedding_unavailable'],
+        results: [],
+      },
+      { query: 'saffron', outcome: 'lexical_match', results: [{ text: rows[29], score: 0.5 }] },
+    ]);
+    expect(JSON.stringify(body)).not.toContain('semantic_coverage_partial');
   });
 
   test.each([
@@ -533,6 +604,8 @@ describe('document batch recovery', () => {
       .mockImplementationOnce(run)
       .mockImplementationOnce(async fn => {
         const result = await run(fn);
+        // SQL committed, but the writer has not acknowledged it to the reader.
+        expireDeadline();
         await held;
         return result;
       });
@@ -618,9 +691,8 @@ describe('document batch recovery', () => {
     replies.set(rows[2], ['stall']);
     const pool = await getPool();
     jest.spyOn(pool, 'runInTransaction').mockImplementationOnce(async () => {
-      const { signal } = scope();
-      await once(signal, 'abort');
-      throw signal.reason;
+      expireDeadline();
+      throw scope().signal.reason;
     });
     const reply = await withCall(
       () => handleReadFromPage({ url, query: 'saffron', maxResults: 1 }, logger),
