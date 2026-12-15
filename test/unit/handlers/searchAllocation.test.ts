@@ -246,15 +246,15 @@ function diagnostic(reply: Reply, inspection?: inbound.Inspection): Diagnostic {
 
 // Allow scheduling pauses only for full inspection batches in the permutation
 // fixtures. Keep shorter remaining budgets and every other VM script intact.
-async function withInspectionTrace(
-  check: (scans: () => inbound.Inspection[]) => Promise<void>
-): Promise<void> {
+async function withInspectionTrace<T>(
+  check: (scans: () => inbound.Inspection[]) => Promise<T>
+): Promise<T> {
   const run = watchdog.runInspection;
   const trace = jest.spyOn(inbound, 'inspectSearch');
   const batch = jest.spyOn(watchdog, 'runInspection');
   try {
     batch.mockImplementation((work, timeout) => run(work, timeout === 100 ? 1000 : timeout));
-    await check(() => trace.mock.results.map(r => r.value as inbound.Inspection));
+    return await check(() => trace.mock.results.map(r => r.value as inbound.Inspection));
   } finally {
     batch.mockRestore();
     trace.mockRestore();
@@ -1926,10 +1926,8 @@ function canAdmitSnippet(fixture: Settlement, v: Variant, pool: number) {
   return rankedCharges(fixture, v, pool).some(row => row[3]);
 }
 
-async function checkPermutations() {
+async function checkPermutations(scans: () => inbound.Inspection[]) {
   const seed = 14056;
-  // Observe the real watchdog here, including fixture 74 at pool 11.
-  const inspections = jest.spyOn(inbound, 'inspectSearch');
   const trace = jest.spyOn(order, 'rankSearch');
   const limits = budget.effectiveLimits;
   const effective = jest.spyOn(budget, 'effectiveLimits');
@@ -1978,8 +1976,8 @@ async function checkPermutations() {
           if (JSON.stringify(trace.mock.results.at(-1)?.value) !== ranking) fail('rank');
           const actual = byQuery(reply);
           const visible = JSON.stringify([actual, reply.structuredContent.delivery]);
-          const result = inspections.mock.results.at(-1);
-          const inspection = result?.type === 'return' ? result.value : undefined;
+          const inspection = scans().at(-1);
+          if (isIncomplete(inspection)) fail('inspection');
           const snapshot = () => ({
             variant: variants.indexOf(variant),
             items: actual,
@@ -2031,7 +2029,6 @@ async function checkPermutations() {
       });
     }
   } finally {
-    inspections.mockRestore();
     effective.mockRestore();
     trace.mockRestore();
   }
@@ -2042,13 +2039,13 @@ async function checkPermutations() {
 describe('settlement permutations', () => {
   let sweep: Awaited<ReturnType<typeof checkPermutations>>;
   beforeAll(async () => {
-    sweep = await checkPermutations();
+    sweep = await withInspectionTrace(checkPermutations);
   }, 240000);
 
   test('seed 14056 delivers snippets exactly when feasible for every variant', () => {
     for (const check of sweep.snippetChecks) check();
   });
-  test.each(['rank', 'permutation', 'prefix', 'affordable snippet', 'mandatory'])(
+  test.each(['inspection', 'rank', 'permutation', 'prefix', 'affordable snippet', 'mandatory'])(
     'seed 14056 has no %s failures by fixture/pool',
     reason => {
       expect([...(sweep.failures.get(reason) ?? [])]).toEqual([]);
