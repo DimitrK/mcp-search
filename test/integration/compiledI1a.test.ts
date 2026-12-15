@@ -6,7 +6,15 @@ import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
-const run = promisify(execFile);
+const execute = promisify(execFile);
+// The assertions consume plain stdout, including Node's formatting of numbers and booleans.
+function run(file: string, args: string[], options: { cwd: string; env?: NodeJS.ProcessEnv }) {
+  return execute(file, args, {
+    ...options,
+    env: { ...(options.env ?? process.env), FORCE_COLOR: '0' },
+  });
+}
+
 let root: string;
 beforeAll(async () => {
   // Exercise the real multi-entry build without depending on an existing dist.
