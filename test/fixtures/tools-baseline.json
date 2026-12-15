@@ -2,7 +2,7 @@
   "protocol": "2025-11-25",
   "server": {
     "name": "mcp-search",
-    "version": "0.6.0"
+    "version": "0.7.0"
   },
   "tools": [
     {

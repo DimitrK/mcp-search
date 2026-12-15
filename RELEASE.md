@@ -17,7 +17,7 @@ Requires **Settings → Actions → General → Allow GitHub Actions to create a
 
 The local flow below still works.
 
-## 0.6.0 breaking changes
+## 0.7.0 breaking changes
 
 Existing deployments start with HTTP extraction, lexical matching and literal `find`. Search requires separate permission to disclose queries. Embedding credentials alone no longer enable semantic search or storage. Existing DuckDB files are left in place. Retrieval must acquire fresh content before it can trust any stored version in this process.
 
@@ -53,7 +53,7 @@ for (;;) {
 
 Compact security records share defaults across homogeneous IDs. Expanded records retain each source's classification, decision, per-modality inspection coverage and omitted findings. Resolve evidence by `sourceId`. Report all delivery conditions independently, including `more_available`, `withheld`, `source_unavailable`, `semantic_coverage_partial` and `no_relevant_content`. A miss covers only eligible searched text.
 
-Continuations require an eligible public deployment with retention enabled, expire after five minutes and charge again on replay. A truncated page without a cursor reports `continuation_unavailable`. A stale cursor maps to `narrow_request`, a revoked or invalid one to `none`. Other advisory recovery classes are `continue`, `retry_later`, `use_alternative` and `requires_operator`. See the [result contract](README.md#060-result-contract) and [full recovery mapping](README.md#recovery).
+Continuations require an eligible public deployment with retention enabled, expire after five minutes and charge again on replay. A truncated page without a cursor reports `continuation_unavailable`. A stale cursor maps to `narrow_request`, a revoked or invalid one to `none`. Other advisory recovery classes are `continue`, `retry_later`, `use_alternative` and `requires_operator`. See the [result contract](README.md#070-result-contract) and [full recovery mapping](README.md#recovery).
 
 ## 🚀 Quick Release Workflow
 

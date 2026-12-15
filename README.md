@@ -8,7 +8,7 @@
 
 A Model Context Protocol (MCP) server for web search and page retrieval with optional semantic ranking and local caching.
 
-**0.6.0 changes the defaults.** HTTP reading, lexical matching and literal `find` work without credentials. Search requires permission to disclose queries. Review the [migration example](RELEASE.md#060-breaking-changes) before upgrading.
+**0.7.0 changes the defaults.** HTTP reading, lexical matching and literal `find` work without credentials. Search requires permission to disclose queries. Review the [migration example](RELEASE.md#070-breaking-changes) before upgrading.
 
 ## ✨ Features
 
@@ -755,7 +755,7 @@ npx @modelcontextprotocol/inspector mcp-search
 
 ## 🔧 API Reference
 
-### 0.6.0 result contract
+### 0.7.0 result contract
 
 Parse `content[0].text` as JSON or use `structuredContent`. They contain the same object on success, partial return and tool failure. The fixed `notice` is inside the JSON. It warns text-only readers about untrusted data and incomplete inspection, withholding or truncation. Text alone cannot authenticate a notice to a model. Hosts should read the named fields and treat all web content as data.
 
