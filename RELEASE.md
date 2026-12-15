@@ -17,6 +17,44 @@ Requires **Settings → Actions → General → Allow GitHub Actions to create a
 
 The local flow below still works.
 
+## 0.7.0 breaking changes
+
+Existing deployments start with HTTP extraction, lexical matching and literal `find`. Search requires separate permission to disclose queries. Embedding credentials alone no longer enable semantic search or storage. Existing DuckDB files are left in place. Retrieval must acquire fresh content before it can trust any stored version in this process.
+
+For example, migrate a DuckDuckGo installation by setting these values in a trusted launcher and restarting the server.
+
+```sh
+export SEARCH_PROVIDER=duckduckgo
+export ALLOW_SEARCH_DISCLOSURE=true
+node dist/cli.js server
+```
+
+Refresh the client's tool list. The `web.search` description explains query disclosure and lexical enrichment. `web.readFromPage` describes conditional caching and semantic ranking. `web.screenshot` requires verified browser isolation. Clients should read capability flags in response `_meta` and handle `capability_unavailable`, `disclosure_denied`, `endpoint_denied`, `limit_exceeded` and `timeout`. Reduce oversized requests and remove settings above the [operator limits](README.md#limits-and-data-flow). Service redirects and changes to approved addresses fail closed. Use the actual service address from inside the container.
+
+### Migrate a client
+
+Refresh cached tool schemas. Additional arguments, including caller-supplied classification, now fail validation. Move reads of `queries`, `matches` and screenshot descriptions under `payload`. Search no longer exposes raw provider responses. The legacy `includeMetadata` input is accepted but page metadata remains internal.
+
+```js
+const name = 'web.readFromPage';
+let result = await client.callTool({ name, arguments: { url } });
+for (;;) {
+  const body = result.structuredContent ?? JSON.parse(result.content[0].text);
+  inspect(body.security, body.notice, body.delivery, body.retrieval);
+  if (result.isError) {
+    handleFailure(body.error.code, body.error.recovery);
+    break;
+  }
+  consumePage(body.payload);
+  if (!body.delivery.conditions?.includes('more_available')) break;
+  result = await client.callTool({ name, arguments: { cursor: body.delivery.cursor } });
+}
+```
+
+Compact security records share defaults across homogeneous IDs. Expanded records retain each source's classification, decision, per-modality inspection coverage and omitted findings. Resolve evidence by `sourceId`. Report all delivery conditions independently, including `more_available`, `withheld`, `source_unavailable`, `semantic_coverage_partial` and `no_relevant_content`. A miss covers only eligible searched text.
+
+Continuations require an eligible public deployment with retention enabled, expire after five minutes and charge again on replay. A truncated page without a cursor reports `continuation_unavailable`. A stale cursor maps to `narrow_request`, a revoked or invalid one to `none`. Other advisory recovery classes are `continue`, `retry_later`, `use_alternative` and `requires_operator`. See the [result contract](README.md#070-result-contract) and [full recovery mapping](README.md#recovery).
+
 ## 🚀 Quick Release Workflow
 
 ### Patch Release (Bug fixes)

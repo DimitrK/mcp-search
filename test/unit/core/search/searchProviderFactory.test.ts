@@ -1,3 +1,4 @@
+import { getEnvironment } from '../../../../src/config/environment';
 import { describe, expect, test } from '@jest/globals';
 import { createSearchProviderFromEnvironment } from '../../../../src/core/search/searchProviderFactory';
 import { GoogleClient } from '../../../../src/core/search/googleClient';
@@ -7,6 +8,7 @@ import { TavilySearchProvider } from '../../../../src/core/search/providers/tavi
 import type { Environment } from '../../../../src/config/environment';
 
 const baseEnv: Environment = {
+  ...getEnvironment(),
   SEARCH_PROVIDER: 'google',
   SEARCH_ENGINE_API_KEY: 'google-key',
   GOOGLE_SEARCH_ENGINE_ID: 'engine-id',
@@ -22,6 +24,7 @@ const baseEnv: Environment = {
   ENABLE_SIMILARITY_SEARCH: 'true',
   VECTOR_DB_MODE: 'inline',
   VECTOR_DB_RESTART_ON_CRASH: undefined,
+  OUTBOUND_INSPECTION_MODE: 'observe',
   NODE_ENV: 'test',
 };
 

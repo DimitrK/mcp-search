@@ -1,10 +1,10 @@
 import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals';
-import { request } from 'undici';
+import { serviceRequest as request } from '../../../../../src/core/security/fetchGuard';
 import { HttpEmbeddingProvider } from '../../../../../src/core/vector/providers/httpEmbeddingProvider';
 import { EmbeddingError } from '../../../../../src/mcp/errors';
 
-jest.mock('undici', () => ({
-  request: jest.fn(),
+jest.mock('../../../../../src/core/security/fetchGuard', () => ({
+  serviceRequest: jest.fn(),
 }));
 
 type JsonBody = { json: () => Promise<unknown>; text: () => Promise<string> };
@@ -31,6 +31,23 @@ describe('HttpEmbeddingProvider', () => {
 
   afterEach(() => {
     jest.clearAllMocks();
+  });
+
+  it.each([
+    [0, 0],
+    [1, NaN],
+    [Infinity, 1],
+    [1, 0, 0],
+  ])('rejects invalid vector %j %j before learning the index dimension', async (...embedding) => {
+    mockedRequest.mockResolvedValueOnce({
+      statusCode: 200,
+      body: {
+        json: async () => ({ data: [{ embedding, index: 0 }] }),
+        text: async () => '',
+      },
+    });
+    await expect(provider.embed(['query'], 1, 2)).rejects.toThrow(EmbeddingError);
+    expect(() => provider.getDimension()).toThrow('Dimension not yet determined');
   });
 
   describe('constructor and basic properties', () => {
@@ -104,7 +121,9 @@ describe('HttpEmbeddingProvider', () => {
             model: 'text-embedding-3-small',
             input: ['test text'],
           }),
-        })
+        }),
+        'embedding',
+        20000
       );
     });
 
@@ -191,7 +210,7 @@ describe('HttpEmbeddingProvider', () => {
       });
 
       await expect(provider.embed(['test'])).rejects.toThrow(EmbeddingError);
-      await expect(provider.embed(['test'])).rejects.toThrow('Invalid input');
+      await expect(provider.embed(['test'])).rejects.toThrow('HTTP 400');
     });
 
     it('should retry once for 5xx server errors and succeed', async () => {
@@ -233,7 +252,7 @@ describe('HttpEmbeddingProvider', () => {
         },
       });
 
-      await expect(provider.embed(['test'])).rejects.toThrow('Server error');
+      await expect(provider.embed(['test'])).rejects.toThrow('HTTP 500');
       expect(mockedRequest).toHaveBeenCalledTimes(2); // Initial call + retry
     });
 
@@ -247,7 +266,7 @@ describe('HttpEmbeddingProvider', () => {
         },
       });
 
-      await expect(provider.embed(['test'])).rejects.toThrow('Rate limit exceeded');
+      await expect(provider.embed(['test'])).rejects.toThrow('HTTP 429');
       expect(mockedRequest).toHaveBeenCalledTimes(1); // No retry
     });
 
@@ -255,7 +274,7 @@ describe('HttpEmbeddingProvider', () => {
       mockedRequest.mockRejectedValue(new Error('Network error'));
 
       await expect(provider.embed(['test'])).rejects.toThrow(EmbeddingError);
-      await expect(provider.embed(['test'])).rejects.toThrow('Request failed: Network error');
+      await expect(provider.embed(['test'])).rejects.toThrow('Request failed');
     });
 
     it('should handle malformed response data', async () => {
@@ -347,8 +366,9 @@ describe('HttpEmbeddingProvider', () => {
             model: 'text-embedding-3-small',
             input: ['test text'],
           }),
-          signal: expect.any(AbortSignal),
-        })
+        }),
+        'embedding',
+        20000
       );
     });
   });

@@ -1,3 +1,4 @@
+import '../../../fixtures/publicDeployment';
 import { extractMetadata } from '../../../../src/core/content/metadata';
 
 const capacity = 16 * 1024 * 1024;

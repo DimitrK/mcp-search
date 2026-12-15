@@ -1,7 +1,14 @@
+import { inspectOutbound } from '../../security/outbound/inspector';
+import { validateVector } from '../validateVector';
+import { chargeEmbeddingBatch } from '../../content/chunkBudget';
 import { EmbeddingProvider, EmbeddingProviderConfig } from '../embeddingProvider';
-import { EmbeddingError } from '../../../mcp/errors';
+import { EmbeddingError, TimeoutError } from '../../../mcp/errors';
 import { withTiming, createChildLogger, generateCorrelationId } from '../../../utils/logger';
-import { request } from 'undici';
+import { serviceRequest } from '../../security/fetchGuard';
+import { embeddingUrl } from '../../security/policy';
+import { withCall, delay, scope, requireLimit, lexicalReserveMs } from '../../security/budget';
+import { ceilings } from '../../security/limits';
+import { ControlError, ServiceRedirectError } from '../../errors';
 
 interface EmbeddingRequest {
   model: string;
@@ -29,7 +36,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   private readonly apiKey: string;
   private readonly modelName: string;
   private dimension: number | null = null; // Auto-detected on first request
-  private readonly batchSize: number;
+  readonly batchSize: number;
   private readonly timeoutMs: number;
 
   constructor(config: EmbeddingProviderConfig) {
@@ -50,7 +57,7 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
     this.modelName = config.modelName;
     // dimension will be auto-detected on first request
     this.batchSize = config.batchSize || 8; // Conservative default
-    this.timeoutMs = config.timeoutMs || 30000; // 30 second default - sensible for embeddings
+    this.timeoutMs = config.timeoutMs ?? ceilings.pageMs;
   }
 
   getDimension(): number {
@@ -67,58 +74,57 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
     return this.modelName;
   }
 
-  /**
-   * Generate embeddings for an array of texts using batching
-   */
-  async embed(texts: string[]): Promise<number[][]> {
-    if (texts.length === 0) {
-      return [];
-    }
+  async embed(
+    texts: string[],
+    queryCount = 0,
+    indexDimension?: number,
+    consume?: (batch: number[][], offset: number) => Promise<void>
+  ): Promise<number[][]> {
+    requireLimit(Number.isSafeInteger(queryCount) && queryCount >= 0 && queryCount <= texts.length);
+    if (!texts.length) return [];
 
-    const correlationId = generateCorrelationId();
-    const log = createChildLogger(correlationId);
-
-    // Split texts into batches
-    const batches = this.createBatches(texts);
-
-    log.debug(
-      {
-        totalTexts: texts.length,
-        batchCount: batches.length,
-        batchSize: this.batchSize,
-        provider: 'http',
-        model: this.modelName,
-      },
-      'Starting batch embedding processing'
-    );
-
-    const results: number[][] = [];
-
-    // Process batches sequentially (no concurrency for now as per requirement)
-    for (let i = 0; i < batches.length; i++) {
-      const batch = batches[i];
-
-      const batchResult = await withTiming(log, 'embedding.batch', () => this.embedBatch(batch), {
-        batchIndex: i + 1,
-        batchSize: batch.length,
-        totalBatches: batches.length,
-      });
-
-      results.push(...batchResult);
-    }
-
-    log.debug(
-      {
-        totalTexts: texts.length,
-        totalEmbeddings: results.length,
-        textsPerSecond: Math.round(
-          (texts.length / (Date.now() - parseInt(correlationId.split('-')[1]))) * 1000
-        ),
-      },
-      'Batch embedding processing completed'
-    );
-
-    return results;
+    return withCall(async () => {
+      const { budget } = scope();
+      requireLimit(texts.length <= budget.remaining('embeddingInputs'));
+      const log = createChildLogger(generateCorrelationId());
+      // Direct provider calls may not have a document source. Check the
+      // complete operation before the first of multiple HTTP submissions.
+      if (texts.length > this.batchSize) inspectOutbound(texts, log);
+      const results: number[][] = [];
+      let offset = 0;
+      for (const batch of this.createBatches(texts)) {
+        let batchResult: number[][];
+        try {
+          batchResult = await withTiming(log, 'embedding.batch', () =>
+            this.embedBatch(
+              batch,
+              Math.min(batch.length, Math.max(0, queryCount - offset)),
+              indexDimension
+            )
+          );
+          chargeEmbeddingBatch(batchResult, offset === 0);
+        } catch (error) {
+          // A refused redirect leaves a gap. The next batch goes through
+          // normal admission at the original endpoint, with its own offset.
+          if (!consume || !offset || offset < queryCount) throw error;
+          if (error instanceof ServiceRedirectError) {
+            offset += batch.length;
+            continue;
+          }
+          if (
+            offset === queryCount ||
+            error instanceof TimeoutError ||
+            (error instanceof ControlError && error.reason !== 'limit_exceeded')
+          )
+            throw error;
+          break;
+        }
+        if (consume) await consume(batchResult, offset);
+        else results.push(...batchResult);
+        offset += batchResult.length;
+      }
+      return results;
+    });
   }
 
   /**
@@ -137,80 +143,80 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
   /**
    * Process a single batch of texts
    */
-  private async embedBatch(texts: string[]): Promise<number[][]> {
+  private async embedBatch(
+    texts: string[],
+    queries: number,
+    indexDimension?: number
+  ): Promise<number[][]> {
     const requestBody: EmbeddingRequest = {
       model: this.modelName,
       input: texts,
     };
 
-    const response = await this.makeRequest(requestBody);
-    return this.processResponse(response, texts.length);
+    const response = await this.makeRequest(requestBody, queries);
+    return this.processResponse(response, texts.length, indexDimension);
   }
 
   /**
    * Make HTTP request to embedding API with retry logic
    */
-  private async makeRequest(body: EmbeddingRequest, isRetry = false): Promise<EmbeddingResponse> {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
-
+  private async makeRequest(
+    body: EmbeddingRequest,
+    queries: number,
+    isRetry = false
+  ): Promise<EmbeddingResponse> {
     try {
-      const response = await request(`${this.serverUrl}/v1/embeddings`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${this.apiKey}`,
-          'Content-Type': 'application/json',
+      // Preserve time for lexical fallback even if the embedding service stalls.
+      const { end } = scope();
+      const reserve = lexicalReserveMs();
+      const available = Math.floor(end - performance.now()) - reserve;
+      if (available <= 0) throw new EmbeddingError('timeout');
+      const response = await serviceRequest(
+        embeddingUrl(this.serverUrl),
+        {
+          method: 'POST',
+          queryCount: queries,
+          headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-
-      clearTimeout(timeout);
-
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        const errorText = await response.body.text();
-        let errorMessage = `HTTP ${response.statusCode}`;
-
-        try {
-          const errorData = JSON.parse(errorText);
-          if (errorData.error?.message) {
-            errorMessage = errorData.error.message;
-          }
-        } catch {
-          // Use status code if JSON parsing fails
-          errorMessage = `HTTP ${response.statusCode}`;
-        }
-
-        // Retry logic for 5xx errors (but not 429 rate limits)
-        if (response.statusCode >= 500 && response.statusCode < 600 && !isRetry) {
-          // Add jitter delay for retry
-          const jitterMs = Math.random() * 1000 + 500; // 500-1500ms
-          await new Promise(resolve => setTimeout(resolve, jitterMs));
-          return this.makeRequest(body, true);
-        }
-
-        throw new EmbeddingError(errorMessage, 'http');
+        'embedding',
+        Math.min(this.timeoutMs, available)
+      );
+      if (response.statusCode >= 500 && !isRetry) {
+        // Don't spend a sibling's time backing off for a retry that cannot fit.
+        // Admission still checks and charges the actual submission.
+        const { budget } = scope();
+        requireLimit(
+          queries <= budget.remaining('queries') &&
+            body.input.length <= budget.remaining('embeddingInputs')
+        );
+        const backoff = 500 + Math.random() * 1000;
+        if (performance.now() + backoff >= end - reserve) throw new EmbeddingError('timeout');
+        await delay(backoff);
+        return this.makeRequest(body, queries, true);
       }
-
-      const responseData = (await response.body.json()) as EmbeddingResponse;
-      return responseData;
+      if (response.statusCode < 200 || response.statusCode >= 300)
+        throw new EmbeddingError('HTTP ' + response.statusCode, 'http');
+      return (await response.body.json()) as EmbeddingResponse;
     } catch (error) {
-      clearTimeout(timeout);
-
-      if (error instanceof EmbeddingError) {
+      if (
+        error instanceof ControlError ||
+        error instanceof EmbeddingError ||
+        (error instanceof TimeoutError && scope().documentEmbedding)
+      )
         throw error;
-      }
-
-      // Handle network errors, timeouts, etc.
-      const errorMessage = error instanceof Error ? error.message : 'Unknown network error';
-      throw new EmbeddingError(`Request failed: ${errorMessage}`, 'http');
+      throw new EmbeddingError('Request failed', 'http');
     }
   }
 
   /**
    * Process and validate API response
    */
-  private processResponse(response: EmbeddingResponse, expectedCount: number): number[][] {
+  private processResponse(
+    response: EmbeddingResponse,
+    expectedCount: number,
+    indexDimension?: number
+  ): number[][] {
     if (!response.data || !Array.isArray(response.data)) {
       throw new EmbeddingError('Invalid response format: missing data array', 'http');
     }
@@ -228,20 +234,9 @@ export class HttpEmbeddingProvider extends EmbeddingProvider {
     const embeddings: number[][] = [];
 
     for (const item of sortedData) {
-      if (!Array.isArray(item.embedding)) {
-        throw new EmbeddingError('Invalid embedding format: expected number array', 'http');
-      }
-
-      // Auto-detect dimension from first embedding
-      if (this.dimension === null) {
-        this.dimension = item.embedding.length;
-      } else if (item.embedding.length !== this.dimension) {
-        throw new EmbeddingError(
-          `Embedding dimension mismatch: expected ${this.dimension}, got ${item.embedding.length}`,
-          'http'
-        );
-      }
-
+      validateVector(item.embedding, indexDimension ?? this.dimension ?? undefined);
+      // A rejected first query must never set a cached index's dimension.
+      this.dimension ??= item.embedding.length;
       embeddings.push(item.embedding);
     }
 

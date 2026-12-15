@@ -1,7 +1,10 @@
+import type { Provenance } from '../security/provenance';
+import { checkDeadline, requireLimit } from '../security/budget';
 import type { ExtractionResult } from './types/extraction';
 import { stableChunkId } from '../../utils/contentHash';
 
 export interface ContentChunk {
+  provenance?: Provenance;
   id: string;
   text: string;
   tokens: number;
@@ -10,6 +13,7 @@ export interface ContentChunk {
 }
 
 export interface ChunkingOptions {
+  maxChunks?: number;
   maxTokens?: number;
   overlapPercentage?: number;
 }
@@ -69,7 +73,7 @@ class SemanticChunker {
     const blocks = this.parseIntoBlocks(extractionResult, chunkingMaxTokens, maxTokens);
 
     // Group blocks into chunks respecting token limits and semantic boundaries
-    const rawChunks = this.groupBlocksIntoChunks(blocks, chunkingMaxTokens);
+    const rawChunks = this.groupBlocksIntoChunks(blocks, chunkingMaxTokens, options.maxChunks);
 
     // Add overlap between consecutive chunks
     const chunksWithOverlap = this.addOverlapBetweenChunks(rawChunks, overlapPercentage);
@@ -80,6 +84,7 @@ class SemanticChunker {
       const { sectionPath } = chunk;
 
       return {
+        ...(extractionResult.provenance && { provenance: extractionResult.provenance }),
         id: this.generateChunkId(url, sectionPath, text),
         text,
         tokens: this.estimateTokens(text),
@@ -325,7 +330,8 @@ class SemanticChunker {
    */
   private groupBlocksIntoChunks(
     blocks: ContentBlock[],
-    maxTokens: number
+    maxTokens: number,
+    maxChunks = Infinity
   ): Array<{
     text: string;
     sectionPath: string[];
@@ -353,6 +359,8 @@ class SemanticChunker {
 
       if (shouldStartNewChunk && currentChunk.blocks.length > 0) {
         // Finalize current chunk
+        checkDeadline();
+        requireLimit(chunks.length < maxChunks);
         chunks.push(this.finalizeChunk(currentChunk));
         currentChunk = { blocks: [], tokens: 0, startingSectionPath: [...block.sectionPath] };
       } else if (currentChunk.blocks.length === 0) {
@@ -369,6 +377,8 @@ class SemanticChunker {
 
           // Each split piece starts a new chunk to preserve the sentence boundary.
           if (currentChunk.blocks.length > 0) {
+            checkDeadline();
+            requireLimit(chunks.length < maxChunks);
             chunks.push(this.finalizeChunk(currentChunk));
             currentChunk = {
               blocks: [],
@@ -389,6 +399,8 @@ class SemanticChunker {
 
     // Don't forget the final chunk
     if (currentChunk.blocks.length > 0) {
+      checkDeadline();
+      requireLimit(chunks.length < maxChunks);
       chunks.push(this.finalizeChunk(currentChunk));
     }
 
@@ -805,15 +817,12 @@ class SemanticChunker {
     // Split after the terminator, leaving the following whitespace with the next sentence.
     const sentences = tempText.split(/(?<=[.!?])(?=\s+[A-Z])/);
 
-    // Restore abbreviations
+    // Restore abbreviations in one pass so repeated text remains linear.
+    let nextAbbreviation = 0;
     return sentences
-      .map(sentence => {
-        let restored = sentence;
-        while (restored.includes(placeholder) && abbreviationMap.length > 0) {
-          restored = restored.replace(placeholder, abbreviationMap.shift()!);
-        }
-        return restored;
-      })
+      .map(sentence =>
+        sentence.replaceAll(placeholder, () => abbreviationMap[nextAbbreviation++] ?? placeholder)
+      )
       .filter(sentence => sentence.trim().length > 0);
   }
 

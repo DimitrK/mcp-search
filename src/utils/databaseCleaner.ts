@@ -1,3 +1,5 @@
+import { invalidateContinuations } from '../core/security/continuations';
+import { invalidateRecord } from '../core/security/policy';
 import type { DuckDbConnectionLike } from '../core/vector/store/connection';
 import { promisifyAll, promisifyRun, promisifyRunParams } from '../core/vector/store/connection';
 
@@ -66,6 +68,7 @@ export class DatabaseCleaner {
           [cutoffIso]
         );
 
+        invalidateContinuations();
         // Delete documents
         await promisifyRunParams(this.connection, 'DELETE FROM documents WHERE last_crawled < ?', [
           cutoffIso,
@@ -77,6 +80,10 @@ export class DatabaseCleaner {
         }
 
         await promisifyRun(this.connection, 'COMMIT');
+        for (const { url } of documentsToDeleteResult) {
+          invalidateRecord('index:' + url);
+          invalidateRecord('http:' + url);
+        }
 
         return {
           documentsDeleted: documentsToDelete,

@@ -1,6 +1,6 @@
 import { HttpStatusError } from '../../errors';
 import { parseRetryAfter } from '../../content/retryAfter';
-import { request } from 'undici';
+import { serviceRequest } from '../../security/fetchGuard';
 import type pino from 'pino';
 import { z } from 'zod';
 import { urlString } from '../../../utils/urlString';
@@ -81,14 +81,18 @@ export class TavilySearchProvider extends BatchedSearchProvider {
       ...(options?.timeRange ? { time_range: options.timeRange } : {}),
     };
 
-    const { statusCode, body, headers } = await request(TAVILY_API_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json',
+    const { statusCode, body, headers } = await serviceRequest(
+      TAVILY_API_URL,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(requestBody),
       },
-      body: JSON.stringify(requestBody),
-    });
+      this.name
+    );
     const responseBody = await body.json();
 
     if (statusCode < 200 || statusCode >= 300) {

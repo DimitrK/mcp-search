@@ -1,5 +1,7 @@
+import '../fixtures/publicDeployment';
+import { holdDeadlines } from '../fixtures/retrievalClock';
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
-import { DuckDBInstance } from '@duckdb/node-api';
+import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -20,6 +22,8 @@ const url = 'https://example.com/article';
 const otherUrl = 'https://example.com/another-article';
 const retirementTimeout = 'Database worker retirement timed out after 500ms';
 
+// These subprocesses measure physical worker interruption and exit. Their
+// retirement budgets intentionally run on the real clock, outside Jest.
 async function runRetirementFixture(timeout: number, scenario: string): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'mcp-busy-worker-'));
   try {
@@ -34,8 +38,8 @@ async function runRetirementFixture(timeout: number, scenario: string): Promise<
       ],
       { env: { ...process.env, TMPDIR: directory, TEMP: directory }, timeout: 27_000 }
     );
-    expect(stderr.match(/"msg":"Worker operation timeout"/g)).toHaveLength(2);
-    expect(stderr).toContain('Worker rollback could not be confirmed, retiring session');
+    expect(stderr.match(/"reason":"worker_timeout"/g)).toHaveLength(2);
+    expect(stderr).toContain('"reason":"worker_retire"');
     expect(stdout).toContain('committed rows after retirement=[1]; after next write=[1,2]');
     return stdout;
   } finally {
@@ -47,7 +51,7 @@ test.each([400, 2000])(
   'retirement interrupts a busy DuckDB thread after a %i ms timeout',
   async timeout => {
     const trace = await runRetirementFixture(timeout, 'interrupt');
-    expect(trace).toContain('DuckDB query rejected: INTERRUPT Error: Interrupted!');
+    expect(trace).toContain('DuckDB query rejected: database_interrupted');
   }
 );
 
@@ -67,7 +71,7 @@ test.each(['thread', 'process'])(
     const trace = await runRetirementFixture(400, `shutdown-${mode}`);
     expect(trace).toContain(`shutdown ${mode}: 8 readers rejected; 0 workers alive`);
     if (mode === 'thread') {
-      expect(trace).toContain('DuckDB query rejected: INTERRUPT Error: Interrupted!');
+      expect(trace).toContain('DuckDB query rejected: database_interrupted');
     }
   }
 );
@@ -234,7 +238,18 @@ describe('Chunk reconciliation', () => {
         .spyOn(provider, 'embed')
         .mockResolvedValueOnce(texts.map(() => Array(dimension).fill(0.1)));
 
-      await expect(service.storeWithEmbeddings(url, chunks)).rejects.toThrow(/out of range/i);
+      // Verify the exact native failure below the adapter, and the bounded
+      // diagnostic above it. An unrelated first-batch failure cannot pass.
+      const native = jest.spyOn(DuckDBConnection.prototype, 'run');
+      await expect(service.storeWithEmbeddings(url, chunks)).rejects.toThrow(
+        /^MCP error -32603: Database error: database_failed$/
+      );
+      const inserts = native.mock.calls.flatMap(([sql], index) =>
+        sql.startsWith('INSERT INTO chunks(') ? [native.mock.results[index].value] : []
+      );
+      expect(inserts).toHaveLength(2);
+      await expect(inserts[0]).resolves.toBeDefined();
+      await expect(inserts[1]).rejects.toThrow(/out of range/i);
 
       expect(await getAllChunksByUrl(url)).toEqual(original);
       expect(await getAllChunksByUrl(otherUrl)).toEqual(other);
@@ -310,6 +325,7 @@ describe('Chunk reconciliation', () => {
 });
 
 describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => {
+  const statementMs = 2000;
   let directory: string;
   const service = new EmbeddingIntegrationService({
     embed: async texts => texts.map(() => [0.1, 0.2, 0.3]),
@@ -319,6 +335,7 @@ describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => 
   });
 
   beforeEach(async () => {
+    holdDeadlines();
     directory = await mkdtemp(join(tmpdir(), 'mcp-reconciliation-'));
     jest.replaceProperty(process, 'env', {
       ...process.env,
@@ -327,13 +344,14 @@ describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => 
       VECTOR_DB_RESTART_ON_CRASH: 'true',
       VECTOR_DB_WORKER_PATH: resolve('src/core/vector/store/worker/db-worker.js'),
       WORKER_INIT_TIMEOUT_MS: '20000',
-      REQUEST_TIMEOUT_MS: '2000',
+      REQUEST_TIMEOUT_MS: String(statementMs),
       SKIP_VSS_INSTALL: '1',
     });
     clearEnvironmentCache();
   });
 
   afterEach(async () => {
+    jest.useRealTimers();
     await closeGlobalPool();
     jest.restoreAllMocks();
     clearEnvironmentCache();
@@ -358,7 +376,7 @@ describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => 
       service.storeWithEmbeddings(url, badChunks, {
         document: { title: 'Rejected' },
       })
-    ).rejects.toThrow(/out of range|NOT NULL constraint failed: chunks\.tokens/i);
+    ).rejects.toThrow(/^database_failed$/);
     expect(await getDocument(url)).toEqual(indexed);
     expect((await getAllChunksByUrl(url)).map(chunk => chunk.text)).toEqual(texts);
   });
@@ -404,6 +422,11 @@ describe.each(['thread', 'process'])('Chunk reconciliation in %s mode', mode => 
       );
       const failed = expect(write).rejects.toBe(failure);
       const nextRead = Promise.race([rollbackAttempted, failed]).then(() => getAllChunksByUrl(url));
+      if (rollbackFailure === 'rollback timeout') {
+        // Only the unacknowledged rollback should time out, after the reader queues.
+        await rollbackAttempted;
+        await jest.advanceTimersByTimeAsync(statementMs);
+      }
       const [chunks] = await Promise.all([nextRead, failed]);
       expect(chunks.map(chunk => chunk.text)).toEqual(['Original.']);
       expect((await getDocument(url))?.title).toBe('Original');

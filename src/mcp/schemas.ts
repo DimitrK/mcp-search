@@ -1,10 +1,14 @@
 import { z } from 'zod';
-import { urlString } from '../utils/urlString';
+export {
+  read as ReadFromPageOutput,
+  item as SearchProviderItemMinimal,
+  type ReadPayload as ReadFromPageOutputType,
+} from './results/contract';
 
 // web.search tool schemas
-export const SearchInput = z.object({
+export const SearchInput = z.strictObject({
   query: z
-    .union([z.string(), z.array(z.string())])
+    .union([z.string(), z.array(z.string()).min(1)])
     .describe(
       'Search query or array of queries to execute. Use specific, domain-relevant terms for better results. Single query as string, multiple queries as array for parallel batch processing to capture different perspectives (e.g., ["ZK rollup advantages", "zero-knowledge scaling benefits", "layer 2 blockchain pros"])'
     ),
@@ -19,16 +23,12 @@ export const SearchInput = z.object({
   minimal: z
     .boolean()
     .optional()
-    .meta({ default: true })
-    .describe(
-      'Return minimal result data structure (default: true). It is recommended to leave this option to true.'
-    ),
+    .meta({ default: false })
+    .describe('Omit optional provider display fields and nested error messages.'),
   includeMetadata: z
     .boolean()
     .default(false)
-    .describe(
-      'Attach structured metadata to crawled results when minimal is false (default: false). minimal: true always omits metadata.'
-    ),
+    .describe('Deprecated. Raw page metadata is never delivered.'),
   enableSimilaritySearch: z
     .boolean()
     .optional()
@@ -58,15 +58,23 @@ export const SearchInput = z.object({
     ),
 });
 
-export const RelevantChunk = z.object({
+export const RelevantChunk = z.strictObject({
   id: z.string().describe('Unique identifier for this content chunk'),
   text: z.string().describe('The actual text content of the chunk'),
   score: z
     .number()
     .optional()
     .describe(
-      'Similarity score between 0-1 indicating relevance to the search query (1.0 = perfect match). Omitted when no query is provided (returning all chunks).'
+      'Selected cosine, maximum source cosine for a merge, or 0.5 for a lexical result. Omitted without a query.'
     ),
+  scoreKind: z
+    .literal('merged_max')
+    .optional()
+    .describe('Merged score is the largest source cosine.'),
+  sourceScores: z
+    .array(z.strictObject({ id: z.string(), score: z.number() }))
+    .optional()
+    .describe('Original chunk IDs and selected cosine scores in rank order for a merged result.'),
   sectionPath: z
     .array(z.string())
     .optional()
@@ -75,121 +83,12 @@ export const RelevantChunk = z.object({
     ),
 });
 
-export const InPageMatchingReferences = z.object({
+export const InPageMatchingReferences = z.strictObject({
   lastCrawled: z.string().describe('ISO timestamp when the page was last crawled'),
   relevantChunks: z.array(RelevantChunk).describe('Array of relevant content chunks from the page'),
 });
 
-const SearchProviderName = z.enum(['google', 'brave', 'duckduckgo', 'tavily']);
-
-// Search Result Schemas. The item shape is normalized across provider adapters.
-export const SearchProviderItemMinimal = z
-  .object({
-    title: z.string().describe('Title of the search result'),
-    link: urlString().describe('URL of the search result'),
-    displayLink: z.string().describe('Display domain of the search result'),
-    snippet: z.string().describe('Text snippet from the search result'),
-    formattedUrl: z.string().describe('Formatted URL of the search result'),
-    inPageMatchingReferences: InPageMatchingReferences.optional().describe(
-      'Semantic similarity search results from this page'
-    ),
-  })
-  .passthrough();
-
-export const SearchProviderItemFull = SearchProviderItemMinimal.extend({
-  kind: z.string().optional(),
-  htmlTitle: z.string().optional(),
-  htmlSnippet: z.string().optional(),
-  pagemap: z.record(z.string(), z.unknown()).optional(),
-  raw: z.record(z.string(), z.unknown()).optional(),
-}).passthrough();
-
-export const SearchProviderResultMinimal = z
-  .object({
-    provider: SearchProviderName.describe('Search provider that produced the result'),
-    items: z.array(SearchProviderItemMinimal).optional(),
-  })
-  .passthrough();
-
-export const SearchProviderResultFull = SearchProviderResultMinimal.extend({
-  kind: z.string().optional(),
-  url: z
-    .object({
-      type: z.string().optional(),
-      template: z.string().optional(),
-    })
-    .optional(),
-  queries: z
-    .object({
-      request: z
-        .array(
-          z.object({
-            title: z.string().optional(),
-            totalResults: z.string().optional(),
-            searchTerms: z.string().optional(),
-            count: z.number().optional(),
-            startIndex: z.number().optional(),
-            inputEncoding: z.string().optional(),
-            outputEncoding: z.string().optional(),
-            safe: z.string().optional(),
-            cx: z.string().optional(),
-          })
-        )
-        .optional(),
-      nextPage: z
-        .array(
-          z.object({
-            title: z.string().optional(),
-            totalResults: z.string().optional(),
-            searchTerms: z.string().optional(),
-            count: z.number().optional(),
-            startIndex: z.number().optional(),
-            inputEncoding: z.string().optional(),
-            outputEncoding: z.string().optional(),
-            safe: z.string().optional(),
-            cx: z.string().optional(),
-          })
-        )
-        .optional(),
-    })
-    .optional(),
-  context: z
-    .object({
-      title: z.string().optional(),
-    })
-    .optional(),
-  searchInformation: z
-    .object({
-      searchTime: z.number().optional(),
-      formattedSearchTime: z.string().optional(),
-      totalResults: z.string().optional(),
-      formattedTotalResults: z.string().optional(),
-    })
-    .optional(),
-  items: z.array(SearchProviderItemFull).optional(),
-  raw: z.unknown().optional(),
-}).passthrough();
-
-export const GoogleSearchItemMinimal = SearchProviderItemMinimal;
-export const GoogleSearchItemFull = SearchProviderItemFull;
-export const GoogleSearchResultMinimal = SearchProviderResultMinimal;
-export const GoogleSearchResultFull = SearchProviderResultFull;
-
-export const SearchResultWithSimilarity = z.object({
-  query: z.string(),
-  result: z
-    .union([SearchProviderResultMinimal, SearchProviderResultFull])
-    .optional()
-    .describe('Normalized provider result with optional inPageMatchingReferences added to items'),
-  error: z.unknown().optional(),
-});
-
-export const SearchOutput = z.object({
-  queries: z.array(SearchResultWithSimilarity),
-});
-
-// web.readFromPage tool schemas
-export const ScreenshotInput = z.object({
+export const ScreenshotInput = z.strictObject({
   url: z.string().describe('HTTP(S) URL to navigate to; URL fragments are preserved'),
   capture: z.enum(['viewport', 'content', 'fullPage']).default('viewport'),
   width: z.number().int().min(320).max(1920).default(1280),
@@ -203,7 +102,7 @@ export type ScreenshotInputType = z.infer<typeof ScreenshotInput>;
 const maxPatternUnits = 1024;
 const patternLimitMessage = `Pattern must be at most ${maxPatternUnits} UTF-16 code units`;
 
-const FindInput = z.object({
+const FindInput = z.strictObject({
   pattern: z
     .string()
     // Keep maxLength in the published schema. Zod counts code points, unlike string.length.
@@ -217,13 +116,13 @@ const FindInput = z.object({
   maxResults: z.number().int().min(1).max(100).default(20),
 });
 
-const PageInput = z.object({
+const PageInput = z.strictObject({
   url: z.string().describe('The HTTP(S) URL of the web page to extract and search content from'),
   query: z
     .union([z.string(), z.array(z.string())])
     .optional()
     .describe(
-      'Optional query/queries for semantic search. With query: returns relevant chunks by similarity score (use specific terms, e.g. "ZK rollup advantages"; array of 2-4 variations improves results). Omit both query and find to return all chunks in document order.'
+      'Optional query/queries for semantic search. With query: returns relevant chunks by similarity score (use specific terms, e.g. "ZK rollup advantages"; array of 2-4 variations improves results). Omit both query and find to read a bounded page in document order.'
     ),
   forceRefresh: z
     .boolean()
@@ -239,12 +138,13 @@ const PageInput = z.object({
   includeMetadata: z
     .boolean()
     .default(true)
-    .describe(
-      'Include structured page metadata and per-field sources (default: true). Set false to omit metadata.'
-    ),
+    .describe('Deprecated. Raw page metadata is never delivered.'),
   find: FindInput.optional().describe('Find literal matches in page order. Omit query.'),
 });
 
+export const ContinuationInput = z.strictObject({
+  cursor: z.string().describe('Pass only the cursor from delivery to continue a bounded read.'),
+});
 export const ReadFromPageInput = PageInput.refine(
   input => !input.find || input.query === undefined,
   {
@@ -253,80 +153,8 @@ export const ReadFromPageInput = PageInput.refine(
   }
 );
 
-export const ReadFromPageOutput = z.object({
-  url: urlString().describe('The URL that was processed'),
-  title: z
-    .string()
-    .nullable()
-    .describe('Title of the web page, equal to metadata.title when metadata is present'),
-  metadata: z
-    .unknown()
-    .nullable()
-    .optional()
-    .describe(
-      'Structured page metadata, or null for old documents; omitted only when includeMetadata is false'
-    ),
-  lastCrawled: z
-    .string()
-    .describe('ISO timestamp when the page was last successfully crawled and processed'),
-  queries: z
-    .array(
-      z.object({
-        query: z.string().describe('The search query that was executed'),
-        results: z
-          .array(RelevantChunk)
-          .describe(
-            'Array of relevant content chunks matching the query, ordered by relevance score'
-          ),
-      })
-    )
-    .describe('Array of query results, one per input query'),
-  warnings: z.array(z.enum(['embedding_unavailable', 'raw_fallback'])).optional(),
-  note: z
-    .string()
-    .optional()
-    .describe('Optional note about any issues or limitations encountered during processing'),
-});
-
-export const FindPageOutput = ReadFromPageOutput.pick({
-  url: true,
-  title: true,
-  metadata: true,
-  warnings: true,
-  note: true,
-}).extend({
-  matches: z.array(
-    z.object({
-      text: z.string(),
-      offset: z
-        .number()
-        .int()
-        .nonnegative()
-        .describe('Zero-based offset in extracted page text, in UTF-16 code units'),
-      context: z.string(),
-      sectionPath: z.array(z.string()),
-    })
-  ),
-  totalMatches: z.number().int().nonnegative().describe('Number of merged matches before limiting'),
-  truncated: z.boolean(),
-});
-
 export type FindInputType = z.infer<typeof FindInput>;
-export type FindPageOutputType = z.infer<typeof FindPageOutput>;
-
-// Type exports
 export type SearchInputType = z.infer<typeof SearchInput>;
-export type SearchOutputType = z.infer<typeof SearchOutput>;
-export type SearchResultWithSimilarityType = z.infer<typeof SearchResultWithSimilarity>;
-export type SearchProviderResultMinimalType = z.infer<typeof SearchProviderResultMinimal>;
-export type SearchProviderResultFullType = z.infer<typeof SearchProviderResultFull>;
-export type SearchProviderItemMinimalType = z.infer<typeof SearchProviderItemMinimal>;
-export type SearchProviderItemFullType = z.infer<typeof SearchProviderItemFull>;
-export type GoogleSearchResultMinimalType = SearchProviderResultMinimalType;
-export type GoogleSearchResultFullType = SearchProviderResultFullType;
-export type GoogleSearchItemMinimalType = SearchProviderItemMinimalType;
-export type GoogleSearchItemFullType = SearchProviderItemFullType;
 export type InPageMatchingReferencesType = z.infer<typeof InPageMatchingReferences>;
 export type ReadFromPageInputType = z.infer<typeof ReadFromPageInput>;
-export type ReadFromPageOutputType = z.infer<typeof ReadFromPageOutput>;
 export type RelevantChunkType = z.infer<typeof RelevantChunk>;

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { flushObservations } from './core/security/inbound/coverage';
 import { parseArgs } from 'util';
 import { McpSearchServer } from './server';
 import { APP_NAME, APP_VERSION } from './config/constants';
@@ -292,12 +293,20 @@ async function main(): Promise<void> {
 
   switch (command) {
     case 'server': {
+      // A malformed configuration also prevents the configured logger from starting.
+      try {
+        getEnvironment();
+      } catch {
+        process.stderr.write('{"reason":"invalid_configuration"}\n');
+        process.exit(1);
+      }
       const server = new McpSearchServer();
 
       // Graceful shutdown handling
       const shutdown = async (signal: string) => {
         logger.info({ signal }, 'Received shutdown signal, closing gracefully...');
         try {
+          flushObservations();
           await closeGlobalPool();
           logger.info('Database pool closed successfully');
           process.exit(0);
@@ -370,6 +379,6 @@ async function main(): Promise<void> {
 // Run the CLI
 main().catch(error => {
   logger.error({ error }, 'CLI execution failed');
-  console.error(`Fatal error: ${error instanceof Error ? error.message : 'unknown error'}`);
+  process.stderr.write('{"reason":"internal_error"}\n');
   process.exit(1);
 });

@@ -1,6 +1,6 @@
 import { HttpStatusError } from '../../errors';
 import { parseRetryAfter } from '../../content/retryAfter';
-import { request } from 'undici';
+import { serviceRequest } from '../../security/fetchGuard';
 import type pino from 'pino';
 import { z } from 'zod';
 import { urlString } from '../../../utils/urlString';
@@ -85,13 +85,17 @@ export class BraveSearchProvider extends BatchedSearchProvider {
     }
     const url = `${BRAVE_API_BASE_URL}/res/v1/web/search?${searchParams}`;
 
-    const { statusCode, body, headers } = await request(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        'X-Subscription-Token': this.apiKey,
+    const { statusCode, body, headers } = await serviceRequest(
+      url,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'X-Subscription-Token': this.apiKey,
+        },
       },
-    });
+      this.name
+    );
     const responseBody = await body.json();
 
     if (statusCode < 200 || statusCode >= 300) {

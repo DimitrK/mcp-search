@@ -13,7 +13,7 @@ export default {
   testMatch: ['**/__tests__/**/*.ts', '**/?(*.)+(spec|test).ts'],
   transform: {
     // The real worker client uses import.meta under a CommonJS Jest runtime.
-    '^.+/worker/db-client\\.ts$': [
+    '^.+/(?:worker/db-client|pageProcessor)\\.ts$': [
       'babel-jest',
       {
         presets: [...nodeBabelTransform[1].presets, '@babel/preset-typescript'],
@@ -53,6 +53,8 @@ export default {
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/src/$1',
   },
+  globalSetup: '<rootDir>/test/databaseSetup.mjs',
+  globalTeardown: '<rootDir>/test/databaseTeardown.mjs',
   setupFilesAfterEnv: ['<rootDir>/test/setup.ts'],
   testTimeout: 30000,
   verbose: true,

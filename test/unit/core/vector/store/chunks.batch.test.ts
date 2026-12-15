@@ -1,3 +1,4 @@
+import '../../../../fixtures/publicDeployment';
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import { upsertChunks, type ChunkRow } from '../../../../../src/core/vector/store/chunks';
 import { promisifyRunParams } from '../../../../../src/core/vector/store/connection';
@@ -5,6 +6,7 @@ import { promisifyRunParams } from '../../../../../src/core/vector/store/connect
 // Mock the connection module to spy on SQL calls
 jest.mock('../../../../../src/core/vector/store/connection', () => ({
   promisifyRunParams: jest.fn(),
+  promisifyAll: jest.fn(async () => []),
 }));
 
 jest.mock('../../../../../src/core/vector/store/pool', () => ({
@@ -54,15 +56,15 @@ describe('upsertChunks Batch Operations', () => {
 
     const [, sql, params] = mockedPromisifyRunParams.mock.calls[0];
     expect(sql).toContain('INSERT OR REPLACE INTO chunks');
-    expect(sql).toContain('VALUES ($1, $2, $3, $4, $5,');
-    expect(sql).toContain('::FLOAT[1536])'); // Should contain embedding literal
+    expect(sql).toContain('VALUES ($1, $2, $3, $4, $5, $6)');
+    expect(sql).not.toMatch(/\[[-0-9.]+,/);
     expect(params).toEqual([
       'test-1',
       'https://example.com',
       null, // section_path
       'Test content',
       10,
-      // embedding is now embedded as literal in SQL, not in params
+      new Array(1536).fill(Math.fround(1 / Math.sqrt(1536))),
     ]);
   });
 
@@ -93,25 +95,22 @@ describe('upsertChunks Batch Operations', () => {
 
     // Verify multi-row VALUES structure
     expect(sql).toContain('INSERT OR REPLACE INTO chunks');
-    expect(sql).toContain('VALUES ($1, $2, $3, $4, $5,'); // First chunk
-    expect(sql).toContain('($6, $7, $8, $9, $10,'); // Second chunk
-    expect(sql).toContain('::FLOAT[1536])'); // Should contain embedding literals
-
-    // Verify all parameters are flattened correctly (no embeddings in params now)
-    expect(params).toHaveLength(10); // 2 chunks × 5 params each (no embedding)
+    expect(sql).toContain('VALUES ($1, $2, $3, $4, $5, $6), ($7, $8, $9, $10, $11, $12)');
+    expect(sql).not.toMatch(/\[[-0-9.]+,/);
+    expect(params).toHaveLength(12);
     expect(params).toEqual([
       'test-1',
       'https://example.com',
       null,
       'Content 1',
       5,
-      // chunk[0].embedding is now embedded as literal in SQL
+      new Array(1536).fill(Math.fround(1 / Math.sqrt(1536))),
       'test-2',
       'https://example.com',
       'section-1',
       'Content 2',
       8,
-      // chunk[1].embedding is now embedded as literal in SQL
+      new Array(1536).fill(Math.fround(1 / Math.sqrt(1536))),
     ]);
   });
 
@@ -129,18 +128,16 @@ describe('upsertChunks Batch Operations', () => {
     // Should create 2 batches: 100 + 50
     expect(mockedPromisifyRunParams).toHaveBeenCalledTimes(2);
 
-    // First batch should have 100 chunks = 500 parameters (no embedding params)
-    const firstBatchParams = mockedPromisifyRunParams.mock.calls[0][2];
-    expect(firstBatchParams).toHaveLength(100 * 5);
-
-    // Second batch should have 50 chunks = 250 parameters (no embedding params)
-    const secondBatchParams = mockedPromisifyRunParams.mock.calls[1][2];
-    expect(secondBatchParams).toHaveLength(50 * 5);
-
-    // Verify SQL structure for first batch (100 VALUES clauses)
-    const firstBatchSql = mockedPromisifyRunParams.mock.calls[0][1];
-    const valuesCount = (firstBatchSql.match(/\$\d+/g) || []).length;
-    expect(valuesCount).toBe(100 * 5); // 100 chunks × 5 parameters each (no embedding params)
+    const [, firstSql, first] = mockedPromisifyRunParams.mock.calls[0];
+    const [, secondSql, second] = mockedPromisifyRunParams.mock.calls[1];
+    expect(first).toHaveLength(600);
+    expect(second).toHaveLength(300);
+    expect(firstSql.match(/\$\d+/g)).toHaveLength(600);
+    expect(secondSql.match(/\$\d+/g)).toHaveLength(300);
+    expect(first[5]).toBeNull();
+    expect(first[599]).toEqual(new Array(1536).fill(Math.fround(1 / Math.sqrt(1536))));
+    expect(second[0]).toBe('chunk-100');
+    expect(second[5]).toEqual(new Array(1536).fill(Math.fround(1 / Math.sqrt(1536))));
   });
 
   test('exactly 100 chunks creates single batch', async () => {
@@ -157,7 +154,7 @@ describe('upsertChunks Batch Operations', () => {
     expect(mockedPromisifyRunParams).toHaveBeenCalledTimes(1);
 
     const [, , params] = mockedPromisifyRunParams.mock.calls[0];
-    expect(params).toHaveLength(100 * 5); // 5 params per chunk (no embedding)
+    expect(params).toHaveLength(100 * 6);
   });
 
   test('handles null section_path correctly in batches', async () => {
@@ -185,6 +182,6 @@ describe('upsertChunks Batch Operations', () => {
 
     // Verify section_path handling: first has value, second is null
     expect(params[2]).toBe('intro');
-    expect(params[7]).toBe(null); // section_path for second chunk (index changed: 5 params per chunk)
+    expect(params[8]).toBe(null);
   });
 });

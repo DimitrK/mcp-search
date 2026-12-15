@@ -1,3 +1,5 @@
+import '../../../fixtures/publicDeployment';
+import { admitRecord } from '../../../../src/core/security/policy';
 import { describe, test, expect, jest, beforeEach, afterEach } from '@jest/globals';
 import { EmbeddingIntegrationService } from '../../../../src/core/vector/embeddingIntegrationService';
 import { EmbeddingProvider } from '../../../../src/core/vector/embeddingProvider';
@@ -6,6 +8,7 @@ import type { ContentChunk } from '../../../../src/core/content/chunker';
 
 // Mock the vector store functions
 jest.mock('../../../../src/core/vector/store', () => ({
+  getDocument: async (url: string) => ({ url, content_hash: 'fixture' }),
   replaceChunksForUrl: jest.fn(),
   similaritySearch: jest.fn(),
 }));
@@ -227,6 +230,7 @@ describe('EmbeddingIntegrationService', () => {
 
   describe('searchSimilar', () => {
     beforeEach(() => {
+      admitRecord('index:https://example.com', 'fixture');
       mockEmbeddingProvider.getModelName.mockReturnValue('text-embedding-3-small');
       mockEmbeddingProvider.getDimension.mockReturnValue(1536);
       service = new EmbeddingIntegrationService(mockEmbeddingProvider);
@@ -251,7 +255,7 @@ describe('EmbeddingIntegrationService', () => {
       const results = await service!.searchSimilar(url, queryText, limit);
 
       // Assert
-      expect(mockEmbeddingProvider.embed).toHaveBeenCalledWith([queryText]);
+      expect(mockEmbeddingProvider.embed).toHaveBeenCalledWith([queryText], 1);
       expect(mockedSimilaritySearch).toHaveBeenCalledWith(url, queryEmbedding, limit, 3);
       expect(results).toEqual(mockResults);
     });

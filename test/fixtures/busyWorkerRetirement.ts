@@ -344,7 +344,11 @@ try {
     assert.equal(firstWorkerExit.signal, 'SIGKILL', 'the worker process must be retired');
   }
   if (mode === 'thread' && !blocked) {
-    assert.match(queryError ?? '', /Interrupted!/i, 'DuckDB must report native cancellation');
+    assert.match(
+      queryError ?? '',
+      /^database_interrupted$/,
+      'DuckDB must report native cancellation'
+    );
   }
 
   const recoveredPool = await getPool();

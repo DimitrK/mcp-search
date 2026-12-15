@@ -1,3 +1,6 @@
+import '../../../../fixtures/publicDeployment';
+import * as connection from '../../../../../src/core/vector/store/connection';
+import { admitRecord } from '../../../../../src/core/security/policy';
 import { describe, test, expect, jest } from '@jest/globals';
 import {
   ensureEmbeddingConfig,
@@ -54,6 +57,7 @@ describe('duckdbVectorStore CRUD', () => {
       last_crawled: new Date(0).toISOString(),
       content_hash: 'h',
     });
+    admitRecord('http:https://ex', 'h');
     const doc = await getDocument('https://ex');
     expect(doc?.url).toBe('https://ex');
   });
@@ -99,11 +103,25 @@ describe('duckdbVectorStore CRUD', () => {
   });
 
   test('similaritySearch executes select with VSS operator', async () => {
-    const results = await similaritySearch('https://ex', new Array(1536).fill(0), 5);
-    expect(Array.isArray(results)).toBe(true);
+    await upsertDocument({ url: 'https://ex', content_hash: 'h' });
+    admitRecord('index:https://ex', 'h');
+    const select = jest.spyOn(connection, 'promisifyAll');
+    const rankings = () => select.mock.calls.filter(([, sql]) => sql.includes('<=>'));
+    try {
+      await expect(similaritySearch('https://ex', new Array(1536).fill(0), 5)).rejects.toThrow(
+        'non-zero vector'
+      );
+      expect(rankings()).toHaveLength(0);
+      const results = await similaritySearch('https://ex', new Array(1536).fill(1), 5);
+      expect(Array.isArray(results)).toBe(true);
+      expect(rankings()).toHaveLength(1);
+    } finally {
+      select.mockRestore();
+    }
   });
 
   test('getAllChunksByUrl executes select ordered by created_at', async () => {
+    admitRecord('index:https://ex', 'h');
     const results = await getAllChunksByUrl('https://ex');
     expect(Array.isArray(results)).toBe(true);
     // Results should not have score field
@@ -115,6 +133,7 @@ describe('duckdbVectorStore CRUD', () => {
   });
 
   test('getAllChunksByUrl accepts correlation ID in options', async () => {
+    admitRecord('index:https://ex', 'h');
     const results = await getAllChunksByUrl('https://ex', { correlationId: 'test-123' });
     expect(Array.isArray(results)).toBe(true);
   });

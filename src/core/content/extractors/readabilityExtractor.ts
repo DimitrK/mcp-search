@@ -1,6 +1,6 @@
 import { convertWithTextHeadings } from './textHeadings';
 import { Readability } from '@mozilla/readability';
-import { JSDOM } from 'jsdom';
+import { JSDOM, VirtualConsole } from 'jsdom';
 import type { ExtractionResult, ExtractorOptions } from '../types/extraction';
 import { HEADING_SELECTORS, ALL_NON_TEXTUAL_SELECTORS } from './selectors';
 import { createChildLogger, withTiming } from '../../../utils/logger';
@@ -16,7 +16,7 @@ export async function extractWithReadability(
       logger.debug({ event: 'readability_parsing', url: options.url }, 'Parsing HTML with JSDOM');
 
       // 1. Parse HTML with JSDOM and minimal preprocessing
-      const dom = new JSDOM(html);
+      const dom = new JSDOM(html, { virtualConsole: new VirtualConsole() });
       const document = dom.window.document;
 
       // 2. Extract metadata BEFORE any content removal

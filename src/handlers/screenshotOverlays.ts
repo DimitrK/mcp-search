@@ -12,7 +12,7 @@ export function overlayAction(label: string): 'reject' | 'close' | undefined {
   return undefined;
 }
 
-export async function dismissConsentOverlay(page: Page): Promise<string[]> {
+export async function dismissConsentOverlay(page: Page): Promise<'consent_overlay_hidden'[]> {
   const candidate = await page.evaluate(
     ({ selector, rejectPattern, closePattern }) => {
       const reject = new RegExp(rejectPattern, 'i');

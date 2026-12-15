@@ -1,3 +1,4 @@
+import { useFixtureBrowser } from '../../../../fixtures/browser';
 import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
 import { BrowserFailureError, toToolError } from '../../../../../src/core/errors';
 import { existsSync } from 'fs';
@@ -129,9 +130,8 @@ const emptySpaHtml = `
 describe('SpaExtractor', () => {
   test('keeps the default UA and client hint majors within the stable ceiling', () => {
     const uaMajor = SPA_EXTRACTION_OPTIONS.userAgent.match(/Chrome\/(\d+)\./);
-    const hintMajor = SPA_EXTRACTION_OPTIONS.extraHTTPHeaders['sec-ch-ua'].match(
-      /"Chromium";v="(\d+)"/
-    );
+    const hintMajor =
+      SPA_EXTRACTION_OPTIONS.extraHTTPHeaders['sec-ch-ua'].match(/"Chromium";v="(\d+)"/);
 
     expect(uaMajor).not.toBeNull();
     expect(hintMajor).not.toBeNull();
@@ -151,6 +151,7 @@ describe('SpaExtractor', () => {
     response.end('<html><body></body></html>');
   });
   let emptyPageUrl: string;
+  const localPages = new Set<string>();
   // Synthetic HTML tests intentionally render the provided HTML in place.
   beforeAll(async () => {
     SPA_EXTRACTION_OPTIONS.shellTextThreshold = 0;
@@ -159,8 +160,13 @@ describe('SpaExtractor', () => {
     const address = emptyPageServer.address();
     if (!address || typeof address === 'string') throw new Error('Missing test port');
     emptyPageUrl = `http://127.0.0.1:${address.port}/empty`;
+    if (process.env.MCP_SEARCH_RUN_BROWSER_TESTS === 'true') {
+      localPages.add(new URL(emptyPageUrl).origin);
+      await useFixtureBrowser(localPages);
+    }
   });
   afterAll(async () => {
+    jest.restoreAllMocks();
     SPA_EXTRACTION_OPTIONS.shellTextThreshold = defaultShellThreshold;
     SPA_EXTRACTION_OPTIONS.navigationSettleMs = defaultNavigationSettleMs;
     await new Promise<void>(resolve => emptyPageServer.close(() => resolve()));
@@ -194,7 +200,9 @@ describe('SpaExtractor', () => {
   const browserTest = runBrowserTests ? test : test.skip;
 
   test('counts visible shell text instead of inline script bytes', () => {
-    const html = '<head><title>Shell</title><script>' + 'x'.repeat(8000) +
+    const html =
+      '<head><title>Shell</title><script>' +
+      'x'.repeat(8000) +
       '</script></head><body><main>Loading</main></body>';
     expect(getVisibleHtmlTextLength(html)).toBe(7);
   });
@@ -228,6 +236,7 @@ describe('SpaExtractor', () => {
       try {
         const address = server.address();
         if (!address || typeof address === 'string') throw new Error('Missing test port');
+        localPages.add(`http://127.0.0.1:${address.port}`);
         SPA_EXTRACTION_OPTIONS.shellTextThreshold = defaultShellThreshold;
         SPA_EXTRACTION_OPTIONS.navigationSettleMs = defaultNavigationSettleMs;
         const result = await extractWithSpa(shellHtml, {
@@ -623,7 +632,7 @@ describe('SpaExtractor', () => {
     `;
 
       const cause = await extractWithSpa(insufficientContentHtml, {
-        url: 'data:text/html,<main>Tiny</main>',
+        url: emptyPageUrl,
       }).catch((error: unknown) => error);
 
       expect(cause).toHaveProperty(
@@ -645,7 +654,9 @@ describe('SpaExtractor', () => {
       expect(result.extractionMethod).toBe('browser');
 
       const { chromium } = jest.requireActual<PlaywrightModule>('playwright');
-      const launch = jest.spyOn(chromium, 'launch').mockRejectedValueOnce(new Error('Chromium exited'));
+      const launch = jest
+        .spyOn(chromium, 'launch')
+        .mockRejectedValueOnce(new Error('Chromium exited'));
       try {
         const cause = await extractWithSpa(jsGeneratedContent, {
           url: 'https://example.com/spa',

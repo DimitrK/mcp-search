@@ -1,6 +1,5 @@
 /* global process */
 import { parentPort as threadParentPort, workerData, isMainThread } from 'worker_threads';
-import { DuckDBInstance } from '@duckdb/node-api';
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { setInterval, clearInterval } from 'node:timers';
@@ -16,7 +15,8 @@ CREATE TABLE IF NOT EXISTS documents (
   last_modified TEXT,
   last_crawled TIMESTAMP,
   content_hash TEXT,
-  metadata JSON
+  metadata JSON,
+  provenance JSON
 );
 CREATE TABLE IF NOT EXISTS chunks (
   id TEXT PRIMARY KEY,
@@ -26,8 +26,11 @@ CREATE TABLE IF NOT EXISTS chunks (
   tokens INTEGER NOT NULL,
   embedding FLOAT[1536],
   created_at TIMESTAMP DEFAULT now(),
-  updated_at TIMESTAMP DEFAULT now()
+  updated_at TIMESTAMP DEFAULT now(),
+  provenance JSON
 );
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS provenance JSON;
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS provenance JSON;
 CREATE INDEX IF NOT EXISTS chunks_url_idx ON chunks(url);
 `;
 
@@ -36,12 +39,21 @@ if (!parentPort && typeof process.send !== 'function') {
 }
 
 const dbPath = (workerData && workerData.dbPath) || process.env.DB_PATH;
-mkdirSync(dirname(dbPath), { recursive: true });
+const cancelled = () => workerData?.cancelled && Atomics.load(workerData.cancelled, 0);
 
+let duckdb;
 let instance;
 let conn;
 const initialization = (async () => {
   try {
+    // A retirement message can be queued before this thread starts listening.
+    if (cancelled()) return;
+    duckdb = await import('@duckdb/node-api');
+    const { DuckDBInstance } = duckdb;
+    // 0 = starting, 1 = cancelled, 2 = native code may own a database.
+    if (workerData?.cancelled && Atomics.compareExchange(workerData.cancelled, 0, 0, 2) !== 0)
+      return;
+    mkdirSync(dirname(dbPath), { recursive: true });
     instance = await DuckDBInstance.create(dbPath, {
       allow_unsigned_extensions: 'true',
     });
@@ -53,41 +65,22 @@ const initialization = (async () => {
     if (metadataColumn.getRowObjects().length === 0)
       await conn.run('ALTER TABLE documents ADD COLUMN metadata JSON');
 
-    const skipVss =
-      process.env.SKIP_VSS_INSTALL === '1' ||
-      (process.env.SKIP_VSS_INSTALL || '').toLowerCase() === 'true';
+    // Persist legacy ALTERs before a worker can be retired during a query.
+    await conn.run('CHECKPOINT');
 
-    const finishInit = () =>
-      (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
-        type: 'init-success',
-      });
-
-    if (skipVss) {
-      finishInit();
-    } else {
-      try {
-        // Install and load VSS extension (allow_unsigned_extensions set during instance creation)
-        await conn.run('INSTALL vss');
-        await conn.run('LOAD vss');
-        // VSS extension loaded successfully - no console output to avoid MCP protocol interference
-
-        // Note: VSS extension uses table functions (vss_match, array_cosine_similarity)
-        // instead of indexes for similarity search. No index creation needed.
-      } catch {
-        // VSS extension failed to load - no console output to avoid MCP protocol interference
-      }
-      finishInit();
-    }
-  } catch (e) {
+    (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
+      type: 'init-success',
+    });
+  } catch {
     (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
       type: 'init-error',
-      error: e.message,
+      error: 'database_failed',
     });
   }
-})().catch(e => {
+})().catch(() => {
   (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
     type: 'init-error',
-    error: e.message,
+    error: 'database_failed',
   });
 });
 
@@ -121,10 +114,17 @@ const onMessage = async msg => {
   }
 
   try {
+    // IPC preserves component values but cannot preserve DuckDB classes.
+    const types = [];
+    const values = params?.map((value, i) => {
+      if (!Array.isArray(value)) return value;
+      types[i] = duckdb.ARRAY(duckdb.FLOAT, value.length);
+      return duckdb.arrayValue(value);
+    });
     if (type === 'run') {
       const sqlWithPositionalParams =
         params && params.length > 0 ? convertToPositionalParams(sql) : sql;
-      await conn.run(sqlWithPositionalParams, params && params.length > 0 ? params : undefined);
+      await conn.run(sqlWithPositionalParams, values?.length ? values : undefined, types);
       (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
         id,
         type: 'run-success',
@@ -135,7 +135,8 @@ const onMessage = async msg => {
         params && params.length > 0 ? convertToPositionalParams(sql) : sql;
       const rs = await conn.runAndReadAll(
         sqlWithPositionalParams,
-        params && params.length > 0 ? params : undefined
+        values?.length ? values : undefined,
+        types
       );
       const arr = rs.getRowObjects();
       const rows = arr.map(row => {
@@ -158,7 +159,9 @@ const onMessage = async msg => {
     (parentPort ? parentPort.postMessage.bind(parentPort) : process.send.bind(process))({
       id,
       type: 'error',
-      error: error.message,
+      error: /^INTERRUPT Error: Interrupted!/.test(error.message)
+        ? 'database_interrupted'
+        : 'database_failed',
     });
   }
 };

@@ -1,3 +1,11 @@
+import { guardDelivery } from '../transport/deliveryGuard';
+import { onCapabilityChange } from '../core/security/capabilityEvents';
+import { capabilityState, retryBrowserProbe } from '../core/security/capabilities';
+import { withCall, checkDeadline } from '../core/security/budget';
+import { flows } from '../core/security/policy';
+import { sessionFor } from '../core/security/continuations';
+import { failure, isPublished } from './results/publish';
+import { TimeoutError } from './errors';
 import { z, ZodError } from 'zod';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -5,15 +13,16 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprot
 
 import { APP_NAME, APP_VERSION, MCP_TOOL_DESCRIPTIONS } from '../config/constants';
 import { generateCorrelationId, createChildLogger, withTiming } from '../utils/logger';
-import { handleMcpError } from './errors';
+
 import { invalidToolArguments } from './invalidToolArguments';
-import { SearchInput, ReadFromPageInput, ScreenshotInput } from './schemas';
+import { SearchInput, ReadFromPageInput, ContinuationInput, ScreenshotInput } from './schemas';
 import { handleWebSearch, handleReadFromPage, handleScreenshot } from '../handlers/index';
 
 /**
  * Context passed to handlers for progress notifications
  */
 export interface HandlerContext {
+  session?: string;
   progressToken?: string | number;
   sendProgress: (progress: number, total?: number, message?: string) => Promise<void>;
 }
@@ -26,10 +35,14 @@ export const mcpServer = new Server(
   },
   {
     capabilities: {
-      tools: {},
+      tools: { listChanged: true },
     },
   }
 );
+
+onCapabilityChange(async () => {
+  if (mcpServer.getClientVersion()) await mcpServer.sendToolListChanged();
+});
 
 function toolInputSchema(schema: z.ZodObject): z.core.JSONSchema.JSONSchema {
   const { $schema, ...inputSchema } = z.toJSONSchema(schema, {
@@ -44,7 +57,6 @@ function toolInputSchema(schema: z.ZodObject): z.core.JSONSchema.JSONSchema {
       if (description !== undefined) jsonSchema.description = description;
     },
   });
-  // Keep the published schemas closed while the runtime validators strip unknown keys.
   return { ...inputSchema, additionalProperties: false, $schema };
 }
 
@@ -54,8 +66,10 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
   const childLogger = createChildLogger(correlationId);
 
   childLogger.debug('Listing available tools');
+  if (capabilityState().reasons?.screenshots === 'probe_pending') await retryBrowserProbe();
 
   return {
+    _meta: capabilityState(),
     tools: [
       {
         name: 'web.search',
@@ -65,19 +79,26 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: 'web.readFromPage',
         description: MCP_TOOL_DESCRIPTIONS.READ_FROM_PAGE,
-        inputSchema: toolInputSchema(ReadFromPageInput),
+        inputSchema: {
+          type: 'object',
+          oneOf: [toolInputSchema(ReadFromPageInput), toolInputSchema(ContinuationInput)],
+        },
       },
       {
         name: 'web.screenshot',
         description: MCP_TOOL_DESCRIPTIONS.SCREENSHOT,
         inputSchema: toolInputSchema(ScreenshotInput),
       },
-    ],
+    ].filter(
+      tool =>
+        (tool.name !== 'web.screenshot' || capabilityState().capabilities.screenshots) &&
+        (tool.name !== 'web.search' || (flows().search && !capabilityState().reasons?.search))
+    ),
   };
 });
 
 // Handle tool calls
-mcpServer.setRequestHandler(CallToolRequestSchema, async request => {
+mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const correlationId = generateCorrelationId();
   const childLogger = createChildLogger(correlationId);
 
@@ -87,11 +108,26 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async request => {
     // Extract progress token from request metadata
     const progressToken = request.params._meta?.progressToken;
 
+    // The read handler owns its call and page deadlines. With no progress
+    // subscriber an eligible literal hit needs no asynchronous callbacks.
+    if (
+      request.params.name === 'web.readFromPage' &&
+      request.params.arguments?.find &&
+      progressToken === undefined
+    ) {
+      const result = await withTiming(childLogger, 'tool:web.readFromPage', () =>
+        handleReadFromPage(request.params.arguments, childLogger, undefined, extra?.signal)
+      );
+      return isPublished(result) ? result : withCall(async () => failure(undefined));
+    }
+
     // Create progress notification sender
     const context: HandlerContext = {
+      session: sessionFor(mcpServer.transport, extra?.sessionId),
       progressToken,
       sendProgress: async (progress: number, total?: number, message?: string) => {
-        if (progressToken) {
+        checkDeadline();
+        if (progressToken !== undefined && String(progressToken).length <= 128) {
           await mcpServer.notification({
             method: 'notifications/progress',
             params: {
@@ -106,30 +142,42 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async request => {
       },
     };
 
-    switch (request.params.name) {
-      case 'web.search':
-        return await withTiming(childLogger, 'tool:web.search', async () =>
-          handleWebSearch(request.params.arguments, childLogger, context)
-        );
+    const result = await withCall(async () => {
+      switch (request.params.name) {
+        case 'web.search':
+          SearchInput.parse(request.params.arguments);
+          if (!flows().search) return failure(undefined, { code: 'disclosure_denied' });
+          return await withTiming(childLogger, 'tool:web.search', async () =>
+            handleWebSearch(request.params.arguments, childLogger, context)
+          );
 
-      case 'web.readFromPage':
-        return await withTiming(childLogger, 'tool:web.readFromPage', async () =>
-          handleReadFromPage(request.params.arguments, childLogger, context)
-        );
+        case 'web.readFromPage':
+          return await withTiming(childLogger, 'tool:web.readFromPage', () =>
+            handleReadFromPage(request.params.arguments, childLogger, context)
+          );
 
-      case 'web.screenshot':
-        return await withTiming(childLogger, 'tool:web.screenshot', async () =>
-          handleScreenshot(request.params.arguments, childLogger)
-        );
+        case 'web.screenshot':
+          ScreenshotInput.parse(request.params.arguments);
+          if (!capabilityState().capabilities.screenshots)
+            return failure(undefined, { code: 'capability_unavailable' });
+          return await withTiming(childLogger, 'tool:web.screenshot', async () =>
+            handleScreenshot(request.params.arguments, childLogger)
+          );
 
-      default:
-        throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${request.params.name}`);
-    }
+        default:
+          throw new McpError(ErrorCode.MethodNotFound, 'unknown_tool', { recovery: 'none' });
+      }
+    }, extra?.signal);
+    // The literal-find fast path and outer timeout return separately without index claims.
+    if (!isPublished(result)) return withCall(async () => failure(undefined));
+    return guardDelivery(result, failure);
   } catch (error) {
     childLogger.error({ error, tool: request.params.name }, 'Tool call failed');
     if (error instanceof ZodError) {
       throw invalidToolArguments(error.issues, request.params.arguments);
     }
-    throw handleMcpError(error, `Tool call: ${request.params.name}`);
+    if (error instanceof TimeoutError) return withCall(async () => failure(error));
+    if (error instanceof McpError && error.code === ErrorCode.MethodNotFound) throw error;
+    return withCall(async () => failure(error));
   }
 });

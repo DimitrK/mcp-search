@@ -1,3 +1,5 @@
+import { probeBrowser } from '../../src/core/security/capabilities';
+import * as addresses from '../../src/core/security/publicHttpUrl';
 import { chromium, type Browser } from 'playwright';
 import pino from 'pino';
 import { createServer } from 'node:http';
@@ -68,13 +70,13 @@ const fixtures: Record<string, string> = {
 type Result = Awaited<ReturnType<typeof handleScreenshot>>;
 function success(result: Result) {
   expect('isError' in result).toBe(false);
-  expect(result).not.toHaveProperty('structuredContent');
+  expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
   expect(result.content[0].type).toBe('text');
   const image = result.content[1];
   expect(image?.type).toBe('image');
   if (!image || image.type !== 'image') throw new Error('Missing image');
   expect(image.mimeType).toBe('image/jpeg');
-  const metadata = JSON.parse(result.content[0].text) as {
+  const metadata = JSON.parse(result.content[0].text).payload as {
     url: string;
     requestedUrl?: string;
     capture: string;
@@ -94,18 +96,6 @@ browserDescribe('screenshot browser lane', () => {
   let decoderPage: Awaited<ReturnType<Browser['newPage']>>;
   let fixtureServer: ReturnType<typeof createServer>;
   let fixtureBase: string;
-  const launchBrowser = () =>
-    chromium.launch({
-      headless: true,
-      args: [
-        '--no-sandbox',
-        '--no-proxy-server',
-        '--enable-webgl',
-        '--use-gl=angle',
-        '--use-angle=swiftshader',
-      ],
-    });
-  const browserOptions = { launchBrowser };
   beforeAll(async () => {
     fixtureServer = createServer((request, response) => {
       const path = request.url?.split('?')[0] ?? '/';
@@ -138,8 +128,15 @@ browserDescribe('screenshot browser lane', () => {
       }
     });
     await new Promise<void>(resolve => fixtureServer.listen(0, '127.0.0.1', resolve));
-    fixtureBase = `http://127.0.0.1.nip.io:${(fixtureServer.address() as { port: number }).port}`;
-    decoder = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    fixtureBase = `http://127.0.0.1:${(fixtureServer.address() as { port: number }).port}`;
+    const validate = addresses.assertPublicHttpUrl;
+    jest
+      .spyOn(addresses, 'assertPublicHttpUrl')
+      .mockImplementation(value =>
+        new URL(value).origin === fixtureBase ? value : validate(value)
+      );
+    await probeBrowser();
+    decoder = await chromium.launch({ headless: true, chromiumSandbox: true });
     decoderPage = await decoder.newPage();
   });
   afterAll(async () => {
@@ -207,9 +204,9 @@ browserDescribe('screenshot browser lane', () => {
   }
 
   const capture = (name: string, extra: Record<string, unknown> = {}) =>
-    handleScreenshot({ url: `${fixtureBase}/${name}`, ...extra }, logger, browserOptions);
+    handleScreenshot({ url: `${fixtureBase}/${name}`, ...extra }, logger);
 
-  it('returns text then a 1280x800 JPEG with matching metadata and no structuredContent', async () => {
+  it('returns text then a 1280x800 JPEG with matching metadata and structuredContent', async () => {
     const { metadata, data } = success(await capture('css'));
     const pixels = await decode(data);
     expect([metadata.width, metadata.height]).toEqual([1280, 800]);
@@ -301,11 +298,7 @@ browserDescribe('screenshot browser lane', () => {
   });
 
   it('blocks initial and subresource private addresses with no image', async () => {
-    const initial = await handleScreenshot(
-      { url: 'http://127.0.0.1:8080/' },
-      logger,
-      browserOptions
-    );
+    const initial = await handleScreenshot({ url: 'http://127.0.0.1:8080/' }, logger);
     expect('isError' in initial && initial.isError).toBe(true);
     expect(JSON.parse(initial.content[0].text).error.code).toBe('blocked_address');
     expect(initial.content).toHaveLength(1);
@@ -351,11 +344,11 @@ browserDescribe('screenshot browser lane', () => {
   });
 
   it('maps a missing browser or uncapturable content to browser_failed without an image', async () => {
-    const missingBrowser = await handleScreenshot({ url: `${fixtureBase}/css` }, logger, {
-      launchBrowser: async () => {
-        throw new Error('Chromium executable not found');
-      },
-    });
+    const launch = jest
+      .spyOn(chromium, 'launch')
+      .mockRejectedValueOnce(new Error('Chromium executable not found'));
+    const missingBrowser = await handleScreenshot({ url: `${fixtureBase}/css` }, logger);
+    launch.mockRestore();
     const hiddenContent = await capture('hidden', { capture: 'content' });
     for (const result of [missingBrowser, hiddenContent]) {
       expect('isError' in result && result.isError).toBe(true);

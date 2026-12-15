@@ -1,13 +1,13 @@
 import { describe, expect, jest, test, afterEach, beforeEach } from '@jest/globals';
 import pino from 'pino';
-import { request } from 'undici';
+import { serviceRequest as request } from '../../../../../src/core/security/fetchGuard';
 import { clearEnvironmentCache } from '../../../../../src/config/environment';
 import { TavilySearchProvider } from '../../../../../src/core/search/providers/tavilySearchProvider';
 import { handleWebSearch } from '../../../../../src/handlers/webSearch';
 
-jest.mock('undici', () => ({
+jest.mock('../../../../../src/core/security/fetchGuard', () => ({
   ...jest.requireActual<typeof import('undici')>('undici'),
-  request: jest.fn(),
+  serviceRequest: jest.fn(),
 }));
 
 type JsonBody = { json: () => Promise<unknown> };
@@ -78,7 +78,8 @@ describe('TavilySearchProvider', () => {
           max_results: 5,
           time_range: 'week',
         }),
-      })
+      }),
+      expect.any(String)
     );
     expect(result.queries[0].result).toMatchObject({
       provider: 'tavily',
@@ -168,7 +169,8 @@ describe('TavilySearchProvider', () => {
           search_depth: 'ultra-fast',
           max_results: 20,
         }),
-      })
+      }),
+      expect.any(String)
     );
   });
 
@@ -190,7 +192,11 @@ describe('web.search with a Tavily HTTP response', () => {
   const logger = pino({ level: 'silent' });
 
   beforeEach(() => {
-    jest.replaceProperty(process.env, 'SEARCH_PROVIDER', 'tavily');
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      SEARCH_PROVIDER: 'tavily',
+      ALLOW_SEARCH_DISCLOSURE: 'true',
+    });
     clearEnvironmentCache();
   });
 
@@ -224,7 +230,8 @@ describe('web.search with a Tavily HTTP response', () => {
     );
 
     expect(response).not.toHaveProperty('isError');
-    expect(JSON.parse(response.content[0].text)).toEqual({
+    expect(JSON.parse(response.content[0].text)).toEqual(response.structuredContent);
+    expect(response.structuredContent.payload).toEqual({
       queries: [
         {
           query: 'overflow',
@@ -237,13 +244,9 @@ describe('web.search with a Tavily HTTP response', () => {
                 displayLink: 'example.com',
                 snippet: '',
                 formattedUrl: url,
-                score: null,
-                favicon,
-                raw: item,
+                sourceId: 's1',
               },
             ],
-            responseTime: null,
-            raw: { results: [item], response_time: null },
           },
         },
       ],

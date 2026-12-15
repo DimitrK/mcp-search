@@ -7,6 +7,17 @@ import {
 } from '../../mcp/errors';
 
 export const toolErrorCodes = [
+  'invalid_cursor',
+  'cursor_stale',
+  'cursor_revoked',
+  'classification_deferred',
+  'credential_detected',
+  'inspection_failed',
+  'embedding_unavailable',
+  'limit_exceeded',
+  'capability_unavailable',
+  'disclosure_denied',
+  'endpoint_denied',
   'invalid_url',
   'unsupported_scheme',
   'blocked_address',
@@ -27,7 +38,38 @@ export type ToolErrorCode = (typeof toolErrorCodes)[number];
 export const warningCodes = ['embedding_unavailable', 'raw_fallback'] as const;
 export type WarningCode = (typeof warningCodes)[number];
 
+export const recovery = Object.freeze({
+  invalid_cursor: 'none',
+  cursor_stale: 'narrow_request',
+  cursor_revoked: 'none',
+  classification_deferred: 'requires_operator',
+  credential_detected: 'none',
+  inspection_failed: 'none',
+  embedding_unavailable: 'use_alternative',
+  limit_exceeded: 'narrow_request',
+  capability_unavailable: 'use_alternative',
+  disclosure_denied: 'none',
+  endpoint_denied: 'none',
+  invalid_url: 'narrow_request',
+  unsupported_scheme: 'narrow_request',
+  blocked_address: 'none',
+  invalid_input: 'narrow_request',
+  auth_required: 'none',
+  forbidden: 'none',
+  not_found: 'none',
+  rate_limited: 'retry_later',
+  http_error: 'retry_later',
+  timeout: 'retry_later',
+  network_error: 'retry_later',
+  extraction_failed: 'none',
+  browser_failed: 'use_alternative',
+  all_queries_failed: 'none',
+  internal_error: 'none',
+  more_available: 'continue',
+} as const satisfies Record<ToolErrorCode | 'more_available', string>);
+
 export interface ToolError {
+  recovery: (typeof recovery)[ToolErrorCode];
   code: ToolErrorCode;
   message: string;
   status?: number;
@@ -39,10 +81,35 @@ export interface ToolErrorContext {
   retryAfterMs?: number;
   authMarker?: boolean;
 }
-export interface ToolResult {
-  isError: true;
-  content: [{ type: 'text'; text: string }];
-  structuredContent: { error: ToolError; queries?: unknown[] };
+export class ControlError extends Error {
+  constructor(
+    public readonly reason:
+      | 'invalid_cursor'
+      | 'cursor_stale'
+      | 'cursor_revoked'
+      | 'inspection_failed'
+      | 'classification_deferred'
+      | 'limit_exceeded'
+      | 'capability_unavailable'
+      | 'disclosure_denied'
+      | 'endpoint_denied'
+      | 'credential_detected'
+  ) {
+    super(reason);
+  }
+}
+
+export class ServiceRedirectError extends ControlError {
+  constructor() {
+    super('endpoint_denied');
+  }
+}
+
+export class CredentialDetectedError extends ControlError {
+  constructor() {
+    super('credential_detected');
+    this.name = 'CredentialDetectedError';
+  }
 }
 
 export class HttpStatusError extends Error {
@@ -69,6 +136,17 @@ export class UrlInputError extends Error {
 }
 
 const messages: Record<ToolErrorCode, string> = {
+  invalid_cursor: 'Invalid continuation.',
+  cursor_stale: 'Continuation expired or superseded.',
+  cursor_revoked: 'Continuation revoked.',
+  classification_deferred: 'Trusted resolution required.',
+  credential_detected: 'Disclosure prohibited.',
+  inspection_failed: 'Mandatory check incomplete.',
+  embedding_unavailable: 'Semantic retrieval unavailable.',
+  limit_exceeded: 'Resource limit exceeded.',
+  capability_unavailable: 'Operation unavailable in this deployment.',
+  disclosure_denied: 'Disclosure is not authorized.',
+  endpoint_denied: 'Service address or operation is not authorized.',
   invalid_url: 'The URL is invalid.',
   unsupported_scheme: 'The URL scheme is unsupported.',
   blocked_address: 'Access to a private or metadata address is blocked.',
@@ -126,7 +204,8 @@ export function toToolError(cause: unknown, ctx: ToolErrorContext = {}): ToolErr
   const authMarker = ctx.authMarker ?? (cause instanceof HttpStatusError && cause.authMarker);
   let code: ToolErrorCode = ctx.code ?? 'internal_error';
   if (!ctx.code) {
-    if (cause instanceof UrlInputError) code = cause.code;
+    if (cause instanceof ControlError) code = cause.reason;
+    else if (cause instanceof UrlInputError) code = cause.code;
     else if (cause instanceof Error && cause.name === 'BlockedAddressError')
       code = 'blocked_address';
     else if (status === 401 || (status === 403 && authMarker)) code = 'auth_required';
@@ -148,21 +227,9 @@ export function toToolError(cause: unknown, ctx: ToolErrorContext = {}): ToolErr
   return {
     code,
     message: messages[code],
+    recovery: recovery[code],
     ...(status !== undefined && { status }),
     ...(retryAfterMs !== undefined && retryAfterMs > 0 && { retryAfterMs }),
-  };
-}
-
-export function toolErrorResult(
-  cause: unknown,
-  ctx: ToolErrorContext = {},
-  queries?: unknown[]
-): ToolResult {
-  const payload = { error: toToolError(cause, ctx), ...(queries && { queries }) };
-  return {
-    isError: true,
-    content: [{ type: 'text', text: JSON.stringify(payload) }],
-    structuredContent: payload,
   };
 }
 

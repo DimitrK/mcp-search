@@ -1,3 +1,4 @@
+import { runTool, failure } from '../../../src/mcp/results/publish';
 import {
   fitDimensions,
   MAX_BASE64,
@@ -7,7 +8,7 @@ import {
 import { assertPublicHttpUrl, BlockedAddressError } from '../../../src/core/security/publicHttpUrl';
 import { assertPublicWebSocketUrl } from '../../../src/handlers/screenshotAddresses';
 import { overlayAction } from '../../../src/handlers/screenshotOverlays';
-import { toolErrorResult } from '../../../src/core/errors';
+
 import { ScreenshotInput } from '../../../src/mcp/schemas';
 
 const blocked = [
@@ -65,10 +66,11 @@ describe('screenshot bounds and guards', () => {
     expect(() => assertPublicWebSocketUrl('ws://10.0.0.1/feed')).toThrow(BlockedAddressError);
   });
 
-  it('maps blocked_address into the standard tool error envelope', () => {
-    const result = toolErrorResult(new BlockedAddressError());
+  it('maps blocked_address into the standard tool error envelope', async () => {
+    const result = await runTool(async () => failure(new BlockedAddressError()));
     expect(result.structuredContent.error).toEqual({
       code: 'blocked_address',
+      recovery: 'none',
       message: expect.any(String),
     });
     expect(result.content).toHaveLength(1);

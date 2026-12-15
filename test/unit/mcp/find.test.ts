@@ -23,8 +23,10 @@ test('published find is optional and preserves the entire legacy input contract'
   const schema = JSON.parse(
     JSON.stringify(tool.inputSchema, (key, value) => (key === 'description' ? undefined : value))
   );
-  const { find, ...properties } = schema.properties;
-  expect({ ...schema, properties }).toEqual({
+  const [initial, continuation] = schema.oneOf;
+  expect(continuation.required).toEqual(['cursor']);
+  const { find, ...properties } = initial.properties;
+  expect({ ...initial, properties }).toEqual({
     $schema: 'http://json-schema.org/draft-07/schema#',
     type: 'object',
     required: ['url'],

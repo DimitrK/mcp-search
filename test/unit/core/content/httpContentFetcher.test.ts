@@ -1,6 +1,8 @@
+import { runTool, failure } from '../../../../src/mcp/results/publish';
+import { Readable } from 'node:stream';
 import { describe, test, expect, beforeEach, jest } from '@jest/globals';
 import { fetchUrl } from '../../../../src/core/content/httpContentFetcher';
-import { toToolError, toolErrorResult } from '../../../../src/core/errors';
+import { toToolError } from '../../../../src/core/errors';
 import { clearEnvironmentCache } from '../../../../src/config/environment';
 
 // Simple mock that works around method chaining issues
@@ -39,10 +41,7 @@ describe('httpContentFetcher', () => {
     mockRequest.mockResolvedValue({
       statusCode: 200,
       headers: { etag: 'W/"abc"', 'last-modified': 'Mon, 01 Jan 2024 00:00:00 GMT' },
-      body: {
-        text: () => Promise.resolve(bodyText),
-        arrayBuffer: () => Promise.resolve(new TextEncoder().encode(bodyText).buffer),
-      } as unknown as UndiciTextBody,
+      body: Readable.from([Buffer.from(bodyText)]),
     } as unknown as UndiciResponse);
 
     const res = await fetchUrl('https://example.com/test');
@@ -56,10 +55,7 @@ describe('httpContentFetcher', () => {
     mockRequest.mockResolvedValue({
       statusCode: 304,
       headers: {},
-      body: {
-        text: () => Promise.resolve(''),
-        arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
-      } as unknown as UndiciTextBody,
+      body: Readable.from([]),
     } as unknown as UndiciResponse);
 
     const res = await fetchUrl('https://example.com/page', { etag: 'W/"abc"' });
@@ -81,10 +77,7 @@ describe('httpContentFetcher', () => {
               resolve({
                 statusCode: 200,
                 headers: {},
-                body: {
-                  text: () => Promise.resolve('late'),
-                  arrayBuffer: () => Promise.resolve(new TextEncoder().encode('late').buffer),
-                },
+                body: Readable.from([Buffer.from('late')]),
               }),
             5000
           );
@@ -111,15 +104,19 @@ describe('httpContentFetcher', () => {
     mockRequest.mockResolvedValue({
       statusCode,
       headers,
-      body: { arrayBuffer: () => Promise.resolve(new TextEncoder().encode(text).buffer) },
+      body: Readable.from([Buffer.from(text)]),
     });
   }
 
   test('1. A 404 returns not_found with mirrored error channels and no MCP prefix', async () => {
     respond(404);
     let cause: unknown;
-    try { await fetchUrl('https://example.com/missing'); } catch (error) { cause = error; }
-    const result = toolErrorResult(cause);
+    try {
+      await fetchUrl('https://example.com/missing');
+    } catch (error) {
+      cause = error;
+    }
+    const result = await runTool(async () => failure(cause));
     expect(result.isError).toBe(true);
     expect(result.structuredContent.error).toMatchObject({ code: 'not_found', status: 404 });
     expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
@@ -128,21 +125,32 @@ describe('httpContentFetcher', () => {
 
   test('2. A 429 with Retry-After 30 carries 30000 ms', async () => {
     respond(429, { 'retry-after': '30' });
-    await expect(fetchUrl('https://example.com')).rejects.toMatchObject({ status: 429, retryAfterMs: 30000 });
+    await expect(fetchUrl('https://example.com')).rejects.toMatchObject({
+      status: 429,
+      retryAfterMs: 30000,
+    });
   });
 
   test('3. A 429 with HTTP-date carries a positive derived delay', async () => {
     const future = new Date(Date.now() + 30000).toUTCString();
     respond(429, { 'retry-after': future });
     let cause: unknown;
-    try { await fetchUrl('https://example.com'); } catch (error) { cause = error; }
+    try {
+      await fetchUrl('https://example.com');
+    } catch (error) {
+      cause = error;
+    }
     expect(toToolError(cause).retryAfterMs).toBeGreaterThan(28000);
   });
 
   test('4. A 429 without Retry-After omits retryAfterMs', async () => {
     respond(429);
     let cause: unknown;
-    try { await fetchUrl('https://example.com'); } catch (error) { cause = error; }
+    try {
+      await fetchUrl('https://example.com');
+    } catch (error) {
+      cause = error;
+    }
     expect(toToolError(cause)).toMatchObject({ code: 'rate_limited', status: 429 });
     expect(toToolError(cause)).not.toHaveProperty('retryAfterMs');
   });
@@ -151,18 +159,29 @@ describe('httpContentFetcher', () => {
     for (const value of ['0', 'garbage']) {
       respond(503, { 'retry-after': value });
       let cause: unknown;
-      try { await fetchUrl('https://example.com'); } catch (error) { cause = error; }
+      try {
+        await fetchUrl('https://example.com');
+      } catch (error) {
+        cause = error;
+      }
       expect(toToolError(cause)).not.toHaveProperty('retryAfterMs');
     }
   });
 
   test('6. 401 and marked 403 require auth; unmarked 403 is forbidden', async () => {
-    for (const [status, body, code] of [[401, '', 'auth_required'], [403, '<p>Please sign in</p>', 'auth_required'], [403, 'Denied', 'forbidden']] as const) {
+    for (const [status, body, code] of [
+      [401, '', 'auth_required'],
+      [403, '<p>Please sign in</p>', 'auth_required'],
+      [403, 'Denied', 'forbidden'],
+    ] as const) {
       respond(status, {}, body);
       let cause: unknown;
-      try { await fetchUrl('https://example.com'); } catch (error) { cause = error; }
+      try {
+        await fetchUrl('https://example.com');
+      } catch (error) {
+        cause = error;
+      }
       expect(toToolError(cause).code).toBe(code);
     }
   });
-
 });

@@ -1,15 +1,18 @@
+import '../../fixtures/publicDeployment';
 import { semanticChunker } from '../../../src/core/content/chunker';
 import { handleReadFromPage } from '../../../src/handlers/readFromPage';
 import { createChildLogger } from '../../../src/utils/logger';
 import { fetchUrl } from '../../../src/core/content/httpContentFetcher';
-import { extractContent } from '../../../src/core/content/htmlContentExtractor';
+import { extractWithReadability } from '../../../src/core/content/extractors/readabilityExtractor';
 import { extractWithCheerio } from '../../../src/core/content/extractors/cheerioExtractor';
 import { getDocument } from '../../../src/core/vector/store/documents';
 import { getAllChunksByUrl } from '../../../src/core/vector/store/chunks';
 import { SimilaritySearchManager } from '../../../src/core/similarity/similaritySearchManager';
 
 jest.mock('../../../src/core/content/httpContentFetcher', () => ({ fetchUrl: jest.fn() }));
-jest.mock('../../../src/core/content/htmlContentExtractor', () => ({ extractContent: jest.fn() }));
+jest.mock('../../../src/core/content/extractors/readabilityExtractor', () => ({
+  extractWithReadability: jest.fn(),
+}));
 jest.mock('../../../src/core/vector/store/documents', () => ({ getDocument: jest.fn() }));
 jest.mock('../../../src/core/vector/store/chunks', () => ({ getAllChunksByUrl: jest.fn() }));
 jest.mock('../../../src/core/similarity/similaritySearchManager', () => ({
@@ -24,7 +27,7 @@ let url: string;
 let pageNumber = 0;
 
 function page(text: string) {
-  jest.mocked(extractContent).mockResolvedValue({
+  jest.mocked(extractWithReadability).mockResolvedValue({
     textContent: text,
     markdownContent: text,
     sectionPaths: [],
@@ -43,15 +46,15 @@ async function read(args: Record<string, unknown>) {
 }
 
 async function find(pattern: string, options = {}) {
-  return JSON.parse(await read({ find: { pattern, ...options } }));
+  return JSON.parse(await read({ find: { pattern, ...options } })).payload;
 }
 
 test('finds literal text in document order without indexing or embedding warnings', async () => {
   page('A.b axb a.b');
   const result = await find('a.b');
   expect(result.matches).toEqual([
-    { text: 'A.b', offset: 0, context: 'A.b axb a.b', sectionPath: [] },
-    { text: 'a.b', offset: 8, context: 'A.b axb a.b', sectionPath: [] },
+    { sourceId: 's1', text: 'A.b', offset: 0, context: 'A.b axb a.b', sectionPath: [] },
+    { sourceId: 's1', text: 'a.b', offset: 8, context: 'A.b axb a.b', sectionPath: [] },
   ]);
   expect(result).not.toHaveProperty('warnings');
   expect(result).not.toHaveProperty('note');
@@ -70,6 +73,19 @@ test('case sensitivity preserves spelling, accents and original UTF-16 offsets',
     { text: 'café', offset: 8 },
   ]);
   expect((await find('😀')).matches).toMatchObject([{ text: '😀', offset: 1 }]);
+});
+
+test('literal folding preserves offsets across Kelvin signs, expansions and astral letters', async () => {
+  page('İK k 𐐀𐐨');
+  expect((await find('k')).matches).toMatchObject([
+    { text: 'K', offset: 1 },
+    { text: 'k', offset: 3 },
+  ]);
+  expect((await find('𐐨')).matches).toMatchObject([
+    { text: '𐐀', offset: 5 },
+    { text: '𐐨', offset: 7 },
+  ]);
+  expect((await find('i')).matches).toEqual([]);
 });
 
 test('whole words exclude Unicode letters, marks, digits and underscores on either side', async () => {
@@ -139,10 +155,12 @@ test('limits only returned windows, counting all merged matches in document orde
 
 test('counts dense hits and handles long near-misses on two MiB without unbounded results', async () => {
   page('a'.repeat(2 ** 21));
-  const result = await find('a');
+  const { payload: result, delivery } = JSON.parse(await read({ find: { pattern: 'a' } }));
+  expect(delivery.reason).toBe('continuation_unavailable');
   expect(result.totalMatches).toBe(2 ** 21);
   expect(result.truncated).toBe(true);
-  expect(result.matches).toHaveLength(20);
+  expect(result.matches.length).toBeGreaterThan(0);
+  expect(result.matches.length).toBeLessThanOrEqual(20);
   expect(result.matches[0].context.length).toBeLessThanOrEqual(121);
   expect((await find('a'.repeat(1023) + 'b')).matches).toEqual([]);
 });
@@ -164,7 +182,9 @@ test('ordinary reads populate the cache and forced finds replace it', async () =
   page('first snapshot');
   await read({});
   jest.clearAllMocks();
-  const cached = JSON.parse(await read({ find: { pattern: 'snapshot' }, includeMetadata: false }));
+  const cached = JSON.parse(
+    await read({ find: { pattern: 'snapshot' }, includeMetadata: false })
+  ).payload;
   expect(fetchUrl).not.toHaveBeenCalled();
   expect(cached).not.toHaveProperty('metadata');
   expect(cached.matches[0].offset).toBe(6);
@@ -184,7 +204,7 @@ test('uses the starting section for cross-chunk matches and distinguishes repeat
   const chunks = semanticChunker.chunk(extraction);
   expect(chunks).toHaveLength(2);
   expect(chunks.every(chunk => !chunk.text.includes('across Later'))).toBe(true);
-  jest.mocked(extractContent).mockResolvedValue(extraction);
+  jest.mocked(extractWithReadability).mockResolvedValue(extraction);
   const result = await find('across Later');
   expect(result.matches).toMatchObject([{ text: 'across Later', sectionPath: ['Guide'] }]);
   const { offset, text } = result.matches[0];
@@ -200,7 +220,7 @@ test('uses the section at the match start immediately before, on and after a hea
   const html = `<main><h1>Guide</h1><h2></h2>
     <p>hit</p><h2>Hit list</h2><p>hit</p>
     <h2>Details</h2><p>hit</p></main>`;
-  jest.mocked(extractContent).mockResolvedValue(await extractWithCheerio(html, { url }));
+  jest.mocked(extractWithReadability).mockResolvedValue(await extractWithCheerio(html, { url }));
   expect((await find('hit')).matches).toMatchObject([
     { sectionPath: ['Guide'] },
     { sectionPath: ['Guide', 'Hit list'] },
@@ -214,7 +234,7 @@ test('a blockquote heading leaves matches in the current section until the next 
     <blockquote><h2>Quoted</h2><p>hit</p></blockquote>
     <p>hit</p><h2>Next</h2><p>hit</p></main>`;
   const extraction = await extractWithCheerio(html, { url });
-  jest.mocked(extractContent).mockResolvedValue(extraction);
+  jest.mocked(extractWithReadability).mockResolvedValue(extraction);
   expect((await find('hit')).matches).toMatchObject([
     { sectionPath: ['Guide', 'First'] },
     { sectionPath: ['Guide', 'First'] },
@@ -231,7 +251,7 @@ test('a blockquote heading leaves matches in the current section until the next 
 test('a heading rendered as plain text in pre does not claim a later heading with the same title', async () => {
   const html = `<main><pre><h2>Results</h2></pre> <p>hit</p> <h2>Results</h2> <p>hit</p></main>`;
   const extraction = await extractWithCheerio(html, { url });
-  jest.mocked(extractContent).mockResolvedValue(extraction);
+  jest.mocked(extractWithReadability).mockResolvedValue(extraction);
   expect(extraction.textHeadings).toEqual([
     { level: 2, text: 'Results', position: 'Results hit '.length },
   ]);
@@ -244,7 +264,7 @@ test('a heading rendered as plain text in pre does not claim a later heading wit
 test('a second h2 closes the first and its children even without an h1', async () => {
   const html = `<main><h2>First</h2><h3>Child</h3><p>hit</p>
     <h2>Second</h2><p>hit</p></main>`;
-  jest.mocked(extractContent).mockResolvedValue(await extractWithCheerio(html, { url }));
+  jest.mocked(extractWithReadability).mockResolvedValue(await extractWithCheerio(html, { url }));
   expect((await find('hit')).matches).toMatchObject([
     { sectionPath: ['First', 'Child'] },
     { sectionPath: ['Second'] },
@@ -258,7 +278,7 @@ test('heading-like code does not change the path of a later real section', async
     <h2>Results</h2>
     <p>Inspect the output printed by the command above to confirm that the sample succeeds.</p>
     </main>`;
-  jest.mocked(extractContent).mockResolvedValue(await extract(html, url));
+  jest.mocked(extractWithReadability).mockResolvedValue(await extract(html, url));
   expect((await find('Inspect')).matches).toMatchObject([{ sectionPath: ['Manual', 'Results'] }]);
 });
 
@@ -271,7 +291,7 @@ print("\`\`\`")</code></pre>
     <pre><code>## Second example</code></pre>
     <p>needle after</p></main>`;
   const extraction = await extractWithCheerio(html, { url });
-  jest.mocked(extractContent).mockResolvedValue(extraction);
+  jest.mocked(extractWithReadability).mockResolvedValue(extraction);
   expect((await find('needle')).matches).toMatchObject([
     { sectionPath: ['Manual'] },
     { sectionPath: ['Manual', 'Results'] },

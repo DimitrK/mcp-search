@@ -1,10 +1,10 @@
 import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globals';
-import { request } from 'undici';
+import { serviceRequest as request } from '../../../../src/core/security/fetchGuard';
 import { GoogleClient } from '../../../../src/core/search/googleClient';
 import { getEnvironment } from '../../../../src/config/environment';
 
-jest.mock('undici', () => ({
-  request: jest.fn(),
+jest.mock('../../../../src/core/security/fetchGuard', () => ({
+  serviceRequest: jest.fn(),
 }));
 
 type JsonBody = { json: () => Promise<unknown> };
@@ -64,7 +64,8 @@ describe('GoogleClient', () => {
     });
     expect(mockedRequest).toHaveBeenCalledWith(
       expect.stringContaining('test+query'),
-      expect.any(Object)
+      expect.any(Object),
+      expect.any(String)
     );
   });
 
@@ -168,7 +169,9 @@ describe('GoogleClient', () => {
   test('should throw when all network attempts fail', async () => {
     mockedRequest.mockRejectedValue(new Error('socket hang up'));
 
-    expect((await googleClient.search('network failure')).queries[0].error).toMatchObject({ code: 'internal_error' });
+    expect((await googleClient.search('network failure')).queries[0].error).toMatchObject({
+      code: 'internal_error',
+    });
     expect(mockedRequest).toHaveBeenCalledTimes(2);
   });
 
@@ -264,7 +267,10 @@ describe('GoogleClient', () => {
       body: { json: () => Promise.resolve({ error: { message: 'Internal Server Error' } }) },
     });
 
-    expect((await googleClient.search(queries)).queries.map(q => q.error?.code)).toEqual(['http_error', 'http_error']);
+    expect((await googleClient.search(queries)).queries.map(q => q.error?.code)).toEqual([
+      'http_error',
+      'http_error',
+    ]);
   });
 
   test('should throw an error for API failures', async () => {
@@ -278,7 +284,10 @@ describe('GoogleClient', () => {
       },
     });
 
-    expect((await googleClient.search(query)).queries[0].error).toMatchObject({ code: 'http_error', status: 500 });
+    expect((await googleClient.search(query)).queries[0].error).toMatchObject({
+      code: 'http_error',
+      status: 500,
+    });
   });
 
   test('should handle invalid API key or credentials', async () => {
@@ -292,7 +301,10 @@ describe('GoogleClient', () => {
       },
     });
 
-    expect((await googleClient.search(query)).queries[0].error).toMatchObject({ code: 'forbidden', status: 403 });
+    expect((await googleClient.search(query)).queries[0].error).toMatchObject({
+      code: 'forbidden',
+      status: 403,
+    });
   });
 
   test('should retry once on 5xx and succeed on second attempt', async () => {
@@ -339,7 +351,10 @@ describe('GoogleClient', () => {
       body: { json: () => Promise.resolve(errorResponse) },
     });
 
-    expect((await googleClient.search(query)).queries[0].error).toMatchObject({ code: 'rate_limited', status: 429 });
+    expect((await googleClient.search(query)).queries[0].error).toMatchObject({
+      code: 'rate_limited',
+      status: 429,
+    });
     expect(mockedRequest).toHaveBeenCalledTimes(1);
   });
 });

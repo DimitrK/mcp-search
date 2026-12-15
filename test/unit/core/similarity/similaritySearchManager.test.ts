@@ -60,10 +60,16 @@ describe('SimilaritySearchManager', () => {
     // Mock getEnvironment
     const mockGetEnvironment = jest.mocked(getEnvironment);
     mockGetEnvironment.mockReturnValue({
+      ...jest
+        .requireActual<
+          typeof import('../../../../src/config/environment')
+        >('../../../../src/config/environment')
+        .getEnvironment(),
       EMBEDDING_SERVER_URL: 'https://test.embedding.server',
       EMBEDDING_SERVER_API_KEY: 'test-embedding-api-key',
       EMBEDDING_MODEL_NAME: 'text-embedding-ada-002',
       EMBEDDING_BATCH_SIZE: 8,
+      OUTBOUND_INSPECTION_MODE: 'observe',
       NODE_ENV: 'test',
       SEARCH_PROVIDER: 'google',
       SEARCH_ENGINE_API_KEY: 'test-google-key',
@@ -224,7 +230,9 @@ describe('SimilaritySearchManager', () => {
       manager = await SimilaritySearchManager.create(mockLogger);
       expect(manager).not.toBeNull();
 
-      mockEmbeddingService.searchSimilar.mockRejectedValue(new TimeoutError('Request timeout', 30000));
+      mockEmbeddingService.searchSimilar.mockRejectedValue(
+        new TimeoutError('Request timeout', 30000)
+      );
 
       const results = await manager!.searchSimilar('https://example.com', 'test query', 10);
 
@@ -260,7 +268,9 @@ describe('SimilaritySearchManager', () => {
       manager = await SimilaritySearchManager.create(mockLogger);
       expect(manager).not.toBeNull();
 
-      mockEmbeddingService.searchSimilar.mockRejectedValue(new DatabaseError('Database connection failed'));
+      mockEmbeddingService.searchSimilar.mockRejectedValue(
+        new DatabaseError('Database connection failed')
+      );
 
       const results = await manager!.searchSimilar('https://example.com', 'test query', 10);
 

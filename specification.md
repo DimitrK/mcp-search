@@ -58,6 +58,7 @@ DATA_DIR                      # default via env-paths (e.g., ~/Library/Applicati
 SIMILARITY_THRESHOLD          # default 0.6
 EMBEDDING_TOKENS_SIZE         # default 512
 EMBEDDING_BATCH_SIZE          # default 8, max 32
+OUTBOUND_INSPECTION_MODE      # observe (default) or enforce, set by the operator
 REQUEST_TIMEOUT_MS            # default 20000
 CONCURRENCY                   # default 2
 ENABLE_SIMILARITY_SEARCH      # default true
@@ -316,9 +317,14 @@ error envelope and codes below. `content[0].text` is a JSON object identical to
 
 `code` and `message` are required. The server authors one sentence for `message`; consumers use `code`. `status` is present when an HTTP status exists. `retryAfterMs` is a positive integer only when supplied by `Retry-After` on HTTP 429 or 503, parsed from delta-seconds or HTTP-date and capped at 24 hours. Unknown fields are omitted. No `url` or `hint` is emitted.
 
+In enforcement mode, a credential in the initial arguments stops the operation before any external request. A literal `find` pattern may still search an eligible local snapshot. Browser requests use inspected GETs with selected headers. The guard refuses POST and WebSocket traffic in both modes.
+
+If only embedding is denied, permitted local results remain available. Look for `credential_detected` with `recovery` set to `none` in the page’s `retrieval.error` or the enriched item’s `error`. Lexical fallback keeps its `embedding_unavailable` warning. A denial alone cannot establish partial coverage. Reads in document order report `not_run` for both coverage fields.
+
 | Code | Condition |
 | --- | --- |
 | `invalid_url` | Malformed, empty, or non-HTTP(S) URL after normalization |
+| `credential_detected` | A high-confidence credential blocked transmission. The fixed recovery value is `"none"`. |
 | `blocked_address` | A page fetch, redirect, screenshot, or screenshot subresource targets a private, local, or cloud metadata address |
 | `unsupported_scheme` | Explicit unsupported scheme (`file:`, `data:`, `javascript:`, `ftp:`) |
 | `invalid_input` | Non-URL input validation beyond schema checks |
@@ -334,7 +340,7 @@ error envelope and codes below. `content[0].text` is a JSON object identical to
 | `all_queries_failed` | All provider queries failed |
 | `internal_error` | Storage, embedding wiring, or unexpected failure |
 
-A failed crawl retains its provider item fields and adds `error`, including `status` and `retryAfterMs` when available. A failed provider query remains in order as `{ query, error }`; successful queries keep results. If every query fails, the call has `all_queries_failed` and includes every query entry. If provider items exist but every crawl fails, the search call remains a success. `minimal: true` removes the `message` from item and query errors while retaining the other known fields. Embedding failure and browser-to-raw fallback remain successes with `warnings: ["embedding_unavailable"]` and `warnings: ["raw_fallback"]`, respectively, plus the human `note`. Schema-invalid arguments and unknown tools remain JSON-RPC `-32602` and `-32601` errors. No `outputSchema` is advertised.
+A failed crawl retains its provider item fields and adds `error`, including `status` and `retryAfterMs` when available. A failed provider query remains in order as `{ query, error }`; successful queries keep results. If every query fails, the call has `all_queries_failed` and includes every query entry. If provider items exist but every crawl fails, the search call remains a success. `minimal: true` removes the `message` from item and query errors while retaining the other known fields. An embedding outage or raw extraction can produce `embedding_unavailable` or `raw_fallback` warnings. Schema-invalid arguments and unknown tools remain JSON-RPC `-32602` and `-32601` errors. No `outputSchema` is advertised.
 
 ### Performance Optimizations
 
@@ -347,7 +353,15 @@ A failed crawl retains its provider item fields and adds `error`, including `sta
 
 - Logging: `pino` debug level in development; redact secrets; log fetches, cache hits, embedding batches, DB init. Correlation IDs for request tracing.
 - Security: only `http(s)` URLs; strip scripts/styles; ignore robots as specified; no auth flows.
-- Observability: No-op metrics collector interface with hooks for future monitoring integration.
+- Inbound observations emit aggregate counts, rates and scanner timing through the logger. Source content, fingerprints and per-source findings stay out of these events.
+
+#### Inbound inspection and replay
+
+Handlers inspect eligible extracted text and metadata before selecting evidence. The [coverage module](src/core/security/inbound/coverage.ts) records inspection completeness and findings independently of the source decision. Coordinates refer to the original fields in UTF-16 units. The [coverage and field table](README.md#inbound-observations) describes the inputs for each tool.
+
+The [publisher](src/mcp/results/publish.ts) validates supplied inspections against the original extraction and any selector-bound projection before metering. After successful direct admission it passes the validated payload to the [replay store](src/core/security/inbound/replay.ts) if the frame changed. The store fingerprints the delivered fields using the retained source records. This lookup cannot authorize an inspection for different content.
+
+One slot holds the original identity, the retained sources with original fields and any distinct delivered view. Replay requires a unique matching slot. Equal visible prefixes from different originals remain ambiguous. Repeating the same admission refreshes the slot. The process keeps at most 1,024 slots and evicts all identities of the oldest slot together. Replay neither rescans evidence nor charges the call.
 
 ### Development Approach & Code Quality
 
@@ -394,6 +408,7 @@ src/
     constants.ts                   # Application constants
   mcp/
     schemas.ts                     # Zod schemas for tool inputs/outputs
+    results/                       # Evidence selection, envelopes and publication
     errors.ts                      # MCP-compliant error classes
     mcpServer.ts                   # Tool registration and MCP protocol setup
   handlers/
@@ -402,6 +417,7 @@ src/
     screenshot.ts                  # web.screenshot tool implementation
   core/
     errors/                       # Tool error codes, mapping, and envelopes
+    security/inbound/              # Field extraction, scanning, coverage and private replay
     search/
       googleClient.ts              # Google Custom Search API client
       searchProvider.ts            # Provider-neutral search adapter contract

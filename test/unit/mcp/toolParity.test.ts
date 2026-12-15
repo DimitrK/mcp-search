@@ -1,3 +1,4 @@
+import '../../fixtures/publicDeployment';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { mcpServer } from '../../../src/mcp/mcpServer';
@@ -8,9 +9,22 @@ import {
   SearchInput,
   SearchProviderItemMinimal,
 } from '../../../src/mcp/schemas';
+import { policyVersion } from '../../../src/core/security/policy';
+import { Result, Retrieval, SourceRecord } from '../../../src/mcp/results/contract';
 import baseline from '../../fixtures/tools-baseline.json';
 
 jest.mock('../../../src/handlers', () => ({}));
+jest.mock('../../../src/core/security/capabilities', () => ({
+  capabilityState: () => ({
+    capabilities: {
+      httpExtraction: true,
+      browserExtraction: true,
+      screenshots: true,
+      semanticSearch: true,
+    },
+    reasons: {},
+  }),
+}));
 
 describe('tools/list schema parity', () => {
   let client: Client | undefined;
@@ -31,8 +45,9 @@ describe('tools/list schema parity', () => {
 });
 
 describe('runtime tool input parity', () => {
-  test('search applies runtime defaults and strips unknown keys', () => {
-    expect(SearchInput.parse({ query: 'example', unknown: 'ignored' })).toStrictEqual({
+  test('search applies runtime defaults and rejects unknown keys', () => {
+    expect(SearchInput.safeParse({ query: 'example', unknown: 'ignored' }).success).toBe(false);
+    expect(SearchInput.parse({ query: 'example' })).toStrictEqual({
       query: 'example',
       resultsPerQuery: 5,
       includeMetadata: false,
@@ -50,7 +65,8 @@ describe('runtime tool input parity', () => {
 
   test('page reads apply omitted defaults and preserve an explicit false', () => {
     const url = 'https://example.com/read-tool-parity';
-    expect(ReadFromPageInput.parse({ url, unknown: true })).toStrictEqual({
+    expect(ReadFromPageInput.safeParse({ url, unknown: true }).success).toBe(false);
+    expect(ReadFromPageInput.parse({ url })).toStrictEqual({
       url,
       forceRefresh: false,
       maxResults: 8,
@@ -61,7 +77,8 @@ describe('runtime tool input parity', () => {
 
   test('screenshots apply omitted defaults and preserve an explicit false', () => {
     const url = 'https://example.com/screenshot-tool-parity';
-    expect(ScreenshotInput.parse({ url, unknown: true })).toStrictEqual({
+    expect(ScreenshotInput.safeParse({ url, unknown: true }).success).toBe(false);
+    expect(ScreenshotInput.parse({ url })).toStrictEqual({
       url,
       capture: 'viewport',
       width: 1280,
@@ -79,4 +96,45 @@ test.each([
 ] as const)('the output schema preserves the original %s text', (_field, schema, url) => {
   expect(schema.parse(url)).toBe(url);
   expect(schema.safeParse('invalid URL').success).toBe(false);
+});
+
+test('credential denials require fixed recovery on read, enrichment and error outputs', () => {
+  const credential = { code: 'credential_detected', recovery: 'none' };
+  for (const schema of [
+    Retrieval.shape.error,
+    SourceRecord.shape.error,
+    SearchProviderItemMinimal.shape.error,
+    Result.shape.error,
+  ]) {
+    expect(schema.parse(credential)).toEqual(credential);
+    expect(schema.safeParse({ code: credential.code }).success).toBe(false);
+    expect(schema.safeParse({ ...credential, recovery: 'retry' }).success).toBe(false);
+    expect(schema.safeParse({ ...credential, recovery: 'retry_later' }).success).toBe(false);
+  }
+  const full = { ...credential, message: 'Disclosure prohibited.' };
+  expect(Result.shape.error.parse(full)).toEqual(full);
+  expect(Result.shape.error.safeParse({ ...full, recovery: 'retry' }).success).toBe(false);
+  expect(Result.shape.error.safeParse({ ...full, message: 'Credential detected.' }).success).toBe(
+    false
+  );
+  const body = {
+    security: {
+      schemaVersion: 1,
+      policyVersion,
+      origin: 'untrusted_web',
+      classification: 'public',
+      sources: [],
+      findingsOmitted: 0,
+    },
+    delivery: { outcome: 'partial_return', envelopeTokens: 1 },
+    notice: '',
+  };
+  const search = (error: unknown) => ({
+    ...body,
+    payload: { queries: [{ query: 'example', error }] },
+  });
+  expect(Result.safeParse(search(credential)).success).toBe(true);
+  expect(Result.safeParse(search({ code: credential.code })).success).toBe(false);
+  expect(Result.safeParse(search({ ...credential, recovery: 'retry' })).success).toBe(false);
+  expect(Result.safeParse(search({ ...credential, recovery: 'retry_later' })).success).toBe(false);
 });

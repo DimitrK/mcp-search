@@ -1,12 +1,22 @@
-import { getEnvironment } from '../../../config/environment';
+import { setImmediate } from 'node:timers/promises';
+import { configurationGeneration, getEnvironment } from '../../../config/environment';
+import {
+  checkGeneration,
+  checkDeadline,
+  currentSignal,
+  onCancel,
+  track,
+  trackStartup,
+} from '../../security/budget';
 import { initDuckDb, DuckDbDatabaseLike, DuckDbConnectionLike } from './connection';
 
 const GLOBAL_KEY = '__MPC_SEARCH__DUCKDB_POOL__';
-const getGlobalPool = (): DuckDbPool | null =>
-  (globalThis as unknown as Record<string, unknown>)[GLOBAL_KEY] as DuckDbPool | null;
-const setGlobalPool = (pool: DuckDbPool | null): void => {
-  (globalThis as unknown as Record<string, unknown>)[GLOBAL_KEY] = pool as unknown as object;
+type PoolEntry = {
+  deployment: ReturnType<typeof getEnvironment>;
+  ready: Promise<DuckDbPool>;
+  pool?: DuckDbPool;
 };
+const pools = globalThis as typeof globalThis & { [GLOBAL_KEY]?: PoolEntry };
 
 type Connection = DuckDbConnectionLike;
 
@@ -48,6 +58,7 @@ export class DuckDbPool {
   }
 
   async acquire(): Promise<Connection> {
+    checkDeadline();
     if (this.isClosing) throw new Error('Pool is closing');
 
     const now = Date.now();
@@ -96,21 +107,47 @@ export class DuckDbPool {
 
   async withConnection<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
     const conn = await this.acquire();
+    const signal = currentSignal();
+    const interrupt = () => conn.interrupt?.();
+    signal?.addEventListener('abort', interrupt, { once: true });
     try {
+      checkDeadline();
       return await fn(conn);
     } finally {
+      signal?.removeEventListener('abort', interrupt);
       this.release(conn);
     }
   }
 
   async runInTransaction<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
+    // Bind even direct, unscoped writes to the decision at submission.
+    const generation = configurationGeneration();
     // Write transactions may replace the same URL or reconfigure the shared chunks table.
-    const transaction = this.transactionTail.then(async () => {
+    const transaction: Promise<T> = this.transactionTail.then(async () => {
       const conn = await this.acquire();
       let reusable = true;
+      let cancel!: () => void;
+      const cancelled = new Promise<void>(resolve => {
+        cancel = resolve;
+      });
+      const detach = onCancel(() => {
+        conn.interrupt?.();
+        cancel();
+        // Wait for rollback and lease release, never for a detached callback.
+        return transaction.catch(() => {});
+      });
       try {
+        checkDeadline();
         await this.run(conn, 'BEGIN');
-        const result = await fn(conn);
+        checkDeadline();
+        const result = await Promise.race([
+          fn(conn),
+          cancelled.then((): never => {
+            throw new Error('database_interrupted');
+          }),
+        ]);
+        checkDeadline();
+        checkGeneration(generation);
         await this.run(conn, 'COMMIT');
         return result;
       } catch (error) {
@@ -121,6 +158,7 @@ export class DuckDbPool {
         }
         throw error;
       } finally {
+        detach();
         if (reusable) this.release(conn);
         else this.discardConnection(conn);
       }
@@ -159,8 +197,8 @@ export class DuckDbPool {
     this.idle.splice(0).forEach(i => {
       if (i.idleTimer) i.idleTimer.unref();
       this.shutdownDiscard(i.conn);
-      this.total = Math.max(0, this.total - 1);
     });
+    this.db.close?.();
   }
 
   private pruneIdle(conn: Connection): void {
@@ -223,13 +261,17 @@ export class DuckDbPool {
   }
 }
 
-let initializingPool: Promise<DuckDbPool> | undefined;
-
 async function createPool(opts?: { correlationId?: string }): Promise<DuckDbPool> {
   const env = getEnvironment();
   const mode = env.VECTOR_DB_MODE ?? 'inline';
   if (mode === 'inline') {
-    const db = await initDuckDb();
+    // Give sibling failures a chance to cancel before native file creation,
+    // which DuckDB cannot interrupt once submitted.
+    if (currentSignal()) {
+      await setImmediate();
+      checkDeadline();
+    }
+    const db = await trackStartup(initDuckDb());
     return new DuckDbPool(db);
   }
   const { WorkerDuckDbPool } = await import('./workerPool');
@@ -239,23 +281,48 @@ async function createPool(opts?: { correlationId?: string }): Promise<DuckDbPool
 }
 
 export async function getPool(opts?: { correlationId?: string }): Promise<DuckDbPool> {
-  const existing = getGlobalPool();
-  if (existing) return existing;
+  checkDeadline();
+  const deployment = getEnvironment();
+  const previous = pools[GLOBAL_KEY];
+  if (previous?.deployment === deployment) return previous.ready;
 
-  initializingPool ??= createPool(opts)
-    .then(pool => {
-      setGlobalPool(pool);
-      return pool;
-    })
-    .finally(() => {
-      initializingPool = undefined;
-    });
-  return await initializingPool;
+  // Serialize handover, including a pool still opening its file. Thread and
+  // process modes must close the shared worker before a new one can start.
+  const ready = (async () => {
+    if (previous) {
+      const pool = await previous.ready.catch(() => undefined);
+      await pool?.close();
+    }
+    checkDeadline();
+    if (deployment !== getEnvironment()) throw new Error('deployment_changed');
+    const pool = await createPool(opts);
+    try {
+      checkDeadline();
+      if (deployment !== getEnvironment()) throw new Error('deployment_changed');
+    } catch (error) {
+      await pool.close();
+      throw error;
+    }
+    return pool;
+  })();
+  // Drain any native open already submitted before returning from this call.
+  if (currentSignal()) track(ready);
+  const entry: PoolEntry = { deployment, ready };
+  pools[GLOBAL_KEY] = entry;
+  try {
+    entry.pool = await ready;
+    return entry.pool;
+  } catch (error) {
+    if (pools[GLOBAL_KEY] === entry) delete pools[GLOBAL_KEY];
+    throw error;
+  }
 }
 
 export async function closeGlobalPool(): Promise<void> {
-  const p = getGlobalPool();
-  if (!p) return;
-  await p.close();
-  if (getGlobalPool() === p) setGlobalPool(null);
+  const entry = pools[GLOBAL_KEY];
+  if (!entry) return;
+  // A ready pool must stop granting leases synchronously on shutdown.
+  const pool = entry.pool ?? (await entry.ready);
+  await pool.close();
+  if (pools[GLOBAL_KEY] === entry) delete pools[GLOBAL_KEY];
 }

@@ -2,12 +2,21 @@
  * Abstract base class for embedding providers
  */
 export abstract class EmbeddingProvider {
+  readonly batchSize?: number;
+
   /**
    * Generate embeddings for an array of texts
    * @param texts Array of text strings to embed
-   * @returns Promise resolving to array of embedding vectors (numbers[][])
+   * @param queryCount Leading query inputs to debit on each submission
+   * @param consume Receives paid batches in order before the next submission
+   * @returns Vectors not delivered to the consumer, in input order
    */
-  abstract embed(texts: string[]): Promise<number[][]>;
+  abstract embed(
+    texts: string[],
+    queryCount?: number,
+    indexDimension?: number,
+    consume?: (batch: number[][], offset: number) => Promise<void>
+  ): Promise<number[][]>;
 
   /**
    * Get the dimension of embeddings produced by this provider

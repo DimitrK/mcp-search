@@ -1,6 +1,6 @@
 import { HttpStatusError } from '../../errors';
 import { parseRetryAfter } from '../../content/retryAfter';
-import { request } from 'undici';
+import { serviceRequest } from '../../security/fetchGuard';
 import type pino from 'pino';
 import { z } from 'zod';
 import { urlString } from '../../../utils/urlString';
@@ -62,10 +62,14 @@ export class DuckDuckGoSearchProvider extends BatchedSearchProvider {
     });
     const url = `${DUCKDUCKGO_API_BASE_URL}?${searchParams}`;
 
-    const { statusCode, body, headers } = await request(url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
+    const { statusCode, body, headers } = await serviceRequest(
+      url,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      },
+      this.name
+    );
     const responseBody = await body.json();
 
     if (statusCode < 200 || statusCode >= 300) {
