@@ -1282,10 +1282,9 @@ test.each([300, 40000])('round DOM worker exits before timeout is returned (%i)'
   const termination = jest.spyOn(Worker.prototype, 'terminate');
   // The page deadline must fire after preparePage has started the real worker.
   // Keep the cleanup bound on the real clock, independent of the page timer.
-  const now = performance.now.bind(performance);
   jest.useFakeTimers();
   try {
-    const started = now();
+    const started = jest.getRealSystemTime();
     const result = withCall(
       () =>
         withPage(() =>
@@ -1298,7 +1297,7 @@ test.each([300, 40000])('round DOM worker exits before timeout is returned (%i)'
     await expect(result).rejects.toThrow(TimeoutError);
     expect(termination.mock.contexts.length).toBeGreaterThan(0);
     expect(termination.mock.contexts[0].threadId).toBe(-1);
-    expect(now() - started).toBeLessThan(500);
+    expect(jest.getRealSystemTime() - started).toBeLessThan(500);
   } finally {
     jest.useRealTimers();
   }
