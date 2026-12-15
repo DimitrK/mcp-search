@@ -1,3 +1,4 @@
+import { assertSandbox, launchSandboxed } from './chromiumSandbox';
 import { capabilityChanged } from './capabilityEvents';
 import type { Browser } from 'playwright';
 import { getEnvironment, type Environment } from '../../config/environment';
@@ -59,12 +60,9 @@ export function capabilityState() {
 }
 
 async function launch(timeout = 10000): Promise<Browser> {
-  const { chromium } = await import('playwright');
-  checkDeadline();
-  return chromium.launch({
+  return launchSandboxed({
     // Full Chromium supports chrome://sandbox, unlike the default headless shell.
     channel: 'chromium',
-    chromiumSandbox: true,
     headless: true,
     timeout,
     // Only fulfilled routes may communicate with the network.
@@ -78,24 +76,6 @@ async function launch(timeout = 10000): Promise<Browser> {
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     ],
   });
-}
-
-// Read Chromium's own runtime assessment in a fresh context before any remote content.
-async function assertSandbox(browser: Browser) {
-  const page = await browser.newPage();
-  try {
-    await page.goto('chrome://sandbox/', { timeout: 3000 });
-    const report = await page.locator('body').innerText({ timeout: 3000 });
-    if (
-      page.url() !== 'chrome://sandbox/' ||
-      !/Seccomp-BPF sandbox\s+Yes\b/i.test(report) ||
-      !/PID namespaces\s+Yes\b/i.test(report) ||
-      !/you are adequately sandboxed/i.test(report)
-    )
-      throw new ControlError('capability_unavailable');
-  } finally {
-    await page.close();
-  }
 }
 
 function permanentFailure(error: unknown): BrowserStatus | undefined {

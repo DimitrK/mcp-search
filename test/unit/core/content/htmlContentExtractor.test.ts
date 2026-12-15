@@ -1,5 +1,4 @@
-import * as addresses from '../../../../src/core/security/publicHttpUrl';
-import { probeBrowser } from '../../../../src/core/security/capabilities';
+import { useFixtureBrowser } from '../../../fixtures/browser';
 import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
 import { createServer } from 'http';
 import { toToolError } from '../../../../src/core/errors';
@@ -56,16 +55,11 @@ describe('HTMLContentExtractor Integration', () => {
     if (!address || typeof address === 'string') throw new Error('Missing test port');
     emptyPageUrl = `http://127.0.0.1:${address.port}/empty`;
     if (process.env.MCP_SEARCH_RUN_BROWSER_TESTS === 'true') {
-      await probeBrowser();
-      const validate = addresses.assertPublicHttpUrl;
-      jest
-        .spyOn(addresses, 'assertPublicHttpUrl')
-        .mockImplementation(value =>
-          new URL(value).origin === new URL(emptyPageUrl).origin ? value : validate(value)
-        );
+      await useFixtureBrowser(new Set([new URL(emptyPageUrl).origin]));
     }
   });
   afterAll(async () => {
+    jest.restoreAllMocks();
     await new Promise<void>(resolve => pageServer.close(() => resolve()));
   });
 

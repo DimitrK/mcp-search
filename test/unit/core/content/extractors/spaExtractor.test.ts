@@ -1,5 +1,4 @@
-import * as addresses from '../../../../../src/core/security/publicHttpUrl';
-import { probeBrowser } from '../../../../../src/core/security/capabilities';
+import { useFixtureBrowser } from '../../../../fixtures/browser';
 import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
 import { BrowserFailureError, toToolError } from '../../../../../src/core/errors';
 import { existsSync } from 'fs';
@@ -162,17 +161,12 @@ describe('SpaExtractor', () => {
     if (!address || typeof address === 'string') throw new Error('Missing test port');
     emptyPageUrl = `http://127.0.0.1:${address.port}/empty`;
     if (process.env.MCP_SEARCH_RUN_BROWSER_TESTS === 'true') {
-      await probeBrowser();
-      const validate = addresses.assertPublicHttpUrl;
       localPages.add(new URL(emptyPageUrl).origin);
-      jest
-        .spyOn(addresses, 'assertPublicHttpUrl')
-        .mockImplementation(value =>
-          localPages.has(new URL(value).origin) ? value : validate(value)
-        );
+      await useFixtureBrowser(localPages);
     }
   });
   afterAll(async () => {
+    jest.restoreAllMocks();
     SPA_EXTRACTION_OPTIONS.shellTextThreshold = defaultShellThreshold;
     SPA_EXTRACTION_OPTIONS.navigationSettleMs = defaultNavigationSettleMs;
     await new Promise<void>(resolve => emptyPageServer.close(() => resolve()));
