@@ -1280,20 +1280,28 @@ test('round late 503 preserves lexical fallback', async () => {
 
 test.each([300, 40000])('round DOM worker exits before timeout is returned (%i)', async n => {
   const termination = jest.spyOn(Worker.prototype, 'terminate');
-  const started = performance.now();
-  await expect(
-    withCall(
+  // The page deadline must fire after preparePage has started the real worker.
+  // Keep the cleanup bound on the real clock, independent of the page timer.
+  const now = performance.now.bind(performance);
+  jest.useFakeTimers();
+  try {
+    const started = now();
+    const result = withCall(
       () =>
         withPage(() =>
           preparePage('<p>' + 'x'.repeat(n) + '</p>', 'https://example.test/', true, 512)
         ),
       undefined,
       { pageMs: 10 }
-    )
-  ).rejects.toThrow(TimeoutError);
-  expect(termination.mock.contexts.length).toBeGreaterThan(0);
-  expect(termination.mock.contexts[0].threadId).toBe(-1);
-  expect(performance.now() - started).toBeLessThan(500);
+    );
+    jest.advanceTimersByTime(10);
+    await expect(result).rejects.toThrow(TimeoutError);
+    expect(termination.mock.contexts.length).toBeGreaterThan(0);
+    expect(termination.mock.contexts[0].threadId).toBe(-1);
+    expect(now() - started).toBeLessThan(500);
+  } finally {
+    jest.useRealTimers();
+  }
 });
 test('round browser launch cancelled before resolution closes before return', async () => {
   const b = fakeBrowser(
