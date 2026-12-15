@@ -1,13 +1,17 @@
 import { inspectOutbound } from './outbound/inspector';
 import { logger } from '../../utils/logger';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import {
   closeSync,
+  constants,
   fstatSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
   statSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -21,35 +25,49 @@ function denied(): never {
   throw new ControlError('disclosure_denied');
 }
 
+// Publish only complete claims. An empty marker could be an interrupted write,
+// so its size can never establish ownership. linkSync cannot replace a winner.
+function publishScope(path: string, scope: string) {
+  const candidate = `${path}.${randomUUID()}`;
+  const fd = openSync(candidate, 'wx', 0o600);
+  try {
+    try {
+      if (writeSync(fd, scope) !== Buffer.byteLength(scope)) denied();
+    } finally {
+      closeSync(fd);
+    }
+    linkSync(candidate, path);
+  } finally {
+    unlinkSync(candidate);
+  }
+}
+
 // The ownership marker and quarantine outlive every model-specific database.
-// Exclusive creation prevents two first writers from claiming the directory.
-// An interrupted or unreadable marker fails closed.
 export function assertDirectoryScope(claim = true) {
   checkDeadline();
   const root = getDataDirectory();
   const path = join(root, '.deployment-scope');
   const scope = getEnvironment().DEPLOYMENT_SCOPE;
   try {
-    let fd: number;
-    let creating = false;
-    try {
-      fd = openSync(path, 'r');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') denied();
-      if (!claim) return;
-      mkdirSync(root, { recursive: true });
+    if (claim) {
       try {
-        fd = openSync(path, 'wx+', 0o600);
-        creating = true;
+        mkdirSync(root, { recursive: true });
+        publishScope(path, scope);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') denied();
-        // Verify the winning claim on the same descriptor used to read it.
-        fd = openSync(path, 'r');
+        // A competing winner or a read-only directory still requires verification.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'EEXIST' && code !== 'EROFS' && code !== 'EACCES' && code !== 'EPERM')
+          denied();
       }
     }
+    let fd: number;
     try {
-      // A positional write leaves the descriptor at byte zero for verification.
-      if (creating) writeSync(fd, scope, 0);
+      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch (error) {
+      if (!claim && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      denied();
+    }
+    try {
       const marker = fstatSync(fd);
       if (!marker.isFile() || marker.size !== Buffer.byteLength(scope)) denied();
       if (readFileSync(fd, 'utf8') !== scope) denied();

@@ -1007,6 +1007,9 @@ test('checking an unclaimed scope creates nothing and verifies subsequent claims
   configure('alpha', root);
   assertDirectoryScope(false);
   expect(fs.existsSync(root)).toBe(false);
+  fs.mkdirSync(root);
+  assertDirectoryScope(false);
+  expect(fs.readdirSync(root)).toEqual([]);
   assertDirectoryScope();
   expect(fs.readFileSync(marker, 'utf8')).toBe('alpha');
   assertDirectoryScope(false);
@@ -1017,28 +1020,124 @@ test('checking an unclaimed scope creates nothing and verifies subsequent claims
   expect(fs.readFileSync(marker, 'utf8')).toBe('alpha');
 });
 
+test('the first writer publishes a complete scope and opens the marker only once', () => {
+  const root = join(data, 'new');
+  configure('alpha', root);
+  const marker = join(root, '.deployment-scope');
+  const opens = jest.spyOn(fs, 'openSync');
+  assertDirectoryScope();
+  expect(opens.mock.calls.filter(([path]) => path === marker)).toHaveLength(1);
+  expect(fs.readFileSync(marker, 'utf8')).toBe('alpha');
+  expect(fs.statSync(marker).mode & 0o777).toBe(0o600);
+  expect(fs.readdirSync(root)).toEqual(['.deployment-scope']);
+});
+
+test.each(['alpha', 'bravo'])(
+  'a competing %s process can claim before the first write finishes',
+  scope => {
+    const marker = join(data, '.deployment-scope');
+    const write = fs.writeSync;
+    let winner: string | undefined;
+    jest.spyOn(fs, 'writeSync').mockImplementationOnce((...args) => {
+      execFileSync(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          '--input-type=module',
+          '-e',
+          "import { assertDirectoryScope } from './src/core/security/persistence.ts'; assertDirectoryScope();",
+        ],
+        { env: { ...process.env, DEPLOYMENT_SCOPE: scope } }
+      );
+      winner = fs.readFileSync(marker, 'utf8');
+      return write(...args);
+    });
+    if (scope === 'alpha') expect(() => assertDirectoryScope()).not.toThrow();
+    else expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+    expect(winner).toBe(scope);
+    expect(fs.readFileSync(marker, 'utf8')).toBe(scope);
+    expect(fs.readdirSync(data)).toEqual(['.deployment-scope']);
+  }
+);
+
+test('a read-only check during the first write leaves the marker absent', () => {
+  const marker = join(data, '.deployment-scope');
+  const write = fs.writeSync;
+  let absent = false;
+  jest.spyOn(fs, 'writeSync').mockImplementationOnce((...args) => {
+    assertDirectoryScope(false);
+    absent = !fs.existsSync(marker);
+    return write(...args);
+  });
+  assertDirectoryScope();
+  expect(absent).toBe(true);
+  expect(fs.readFileSync(marker, 'utf8')).toBe('alpha');
+});
+
+test('a failed first write leaves no partial claim', () => {
+  jest.spyOn(fs, 'writeSync').mockReturnValueOnce(0);
+  expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+  expect(fs.readdirSync(data)).toEqual([]);
+});
+
 test.each(['alpha', 'bravo', '', 'alph'])(
   'a lost exclusive claim proceeds only for the same scope (winner wrote %j)',
   winner => {
     const marker = join(data, '.deployment-scope');
+    const competing = join(data, 'competing');
+    fs.writeFileSync(competing, winner);
     jest.spyOn(fs, 'mkdirSync').mockImplementationOnce(() => {
-      fs.writeFileSync(marker, winner, { flag: 'wx' });
+      fs.renameSync(competing, marker);
       return undefined;
     });
+    const opens = jest.spyOn(fs, 'openSync');
     if (winner === 'alpha') expect(() => assertDirectoryScope()).not.toThrow();
     else expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+    expect(opens.mock.calls.filter(([path]) => path === marker)).toHaveLength(1);
     expect(fs.readFileSync(marker, 'utf8')).toBe(winner);
   }
 );
 
-test('an interrupted or unreadable scope marker fails closed', () => {
+test('an empty marker or directory fails closed', () => {
   const marker = join(data, '.deployment-scope');
   fs.writeFileSync(marker, '');
+  expect(() => assertDirectoryScope(false)).toThrow('disclosure_denied');
   expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
   fs.unlinkSync(marker);
   fs.mkdirSync(marker);
   expect(() => assertDirectoryScope(false)).toThrow('disclosure_denied');
   expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+});
+
+test('a non-file scope marker cannot delegate ownership through a symlink', () => {
+  const target = join(data, 'target');
+  fs.writeFileSync(target, 'alpha');
+  fs.symlinkSync(target, join(data, '.deployment-scope'));
+  expect(() => assertDirectoryScope(false)).toThrow('disclosure_denied');
+  expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+});
+
+test('a read-only directory still requires a matching scope', () => {
+  fs.writeFileSync(join(data, '.deployment-scope'), 'alpha');
+  jest.spyOn(fs, 'mkdirSync').mockImplementation(() => {
+    throw Object.assign(new Error('read-only directory'), { code: 'EROFS' });
+  });
+  assertDirectoryScope();
+  configure('bravo');
+  expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+});
+
+test('an unreadable scope cannot be accepted by either kind of check', () => {
+  const marker = join(data, '.deployment-scope');
+  fs.writeFileSync(marker, 'alpha');
+  for (const claim of [false, true]) {
+    jest.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    });
+    expect(() => assertDirectoryScope(claim)).toThrow('disclosure_denied');
+  }
+  expect(fs.readFileSync(marker, 'utf8')).toBe('alpha');
 });
 
 test('5 deployment scope is bound once per directory, across model files', async () => {
