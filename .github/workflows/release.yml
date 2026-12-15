@@ -1,0 +1,119 @@
+name: Release
+
+# 1. Run workflow (patch/minor/major) -> pushes release/vX.Y.Z and opens a draft PR.
+# 2. Review it, click "Ready for review" (this starts CI/CodeQL), then merge.
+# 3. The merge changes the version in package.json -> tags vX.Y.Z and starts ci.yml on the tag, which publishes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version increase'
+        required: true
+        default: patch
+        type: choice
+        options: [patch, minor, major]
+  push:
+    branches: [master]
+    paths: [package.json]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: 📝 Open ${{ inputs.bump }} release PR
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    permissions:
+      contents: write # push the release branch
+      pull-requests: write # open the release PR
+
+    steps:
+      - name: 🔄 Checkout code
+        uses: actions/checkout@v6
+
+      - name: 📦 Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: 🔢 Bump version
+        id: version
+        run: |
+          npm version ${{ inputs.bump }} --no-git-tag-version
+          V=$(node -p "require('./package.json').version")
+          if git ls-remote --exit-code --tags origin "refs/tags/v$V" > /dev/null; then
+            echo "::error::Tag v$V already exists"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: 🌿 Push release branch
+        env:
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "release/v$V"
+          git commit -am "chore: bump version to v$V"
+          git push origin "release/v$V"
+
+      - name: 📬 Open draft PR
+        env:
+          V: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url=$(gh pr create --draft --base master --head "release/v$V" \
+            --title "chore: bump version to v$V" \
+            --body "Opened by the Release workflow (${{ inputs.bump }} bump).
+
+          1. Review the changes, then click **Ready for review**: that starts CI and CodeQL (they don't start on PRs the workflow opens).
+          2. Merge when green. Merging tags \`v$V\` and publishes to npm, Docker Hub and GitHub Releases.
+
+          To cancel, close this PR and delete the branch.")
+          echo "Release PR for **v$V**: $url" >> "$GITHUB_STEP_SUMMARY"
+
+  tag:
+    name: 🏷️ Tag and publish
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    permissions:
+      contents: write # push the tag
+      actions: write # start the CI/CD pipeline on the tag
+
+    steps:
+      - name: 🔄 Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: 🔍 Check for a new version
+        id: version
+        run: |
+          V=$(node -p "require('./package.json').version")
+          PREV=$(git show HEAD^:package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if [ "$V" = "$PREV" ]; then
+            echo "Version unchanged ($V), nothing to release."
+          elif git ls-remote --exit-code --tags origin "refs/tags/v$V" > /dev/null; then
+            echo "Tag v$V already exists, nothing to release."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 🏷️ Push tag
+        if: steps.version.outputs.release == 'true'
+        run: |
+          git tag "v${{ steps.version.outputs.version }}"
+          git push origin "v${{ steps.version.outputs.version }}"
+
+      - name: ▶️ Start CI/CD pipeline on the tag
+        if: steps.version.outputs.release == 'true'
+        run: |
+          gh workflow run ci.yml --ref "v${{ steps.version.outputs.version }}"
+          echo "Tagged **v${{ steps.version.outputs.version }}**. Publishing runs in the CI/CD Pipeline workflow." >> "$GITHUB_STEP_SUMMARY"
+        env:
+          GH_TOKEN: ${{ github.token }}

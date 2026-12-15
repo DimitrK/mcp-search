@@ -2,6 +2,21 @@
 
 This guide explains how to create releases with automatic version bumping and tagging.
 
+## 🖱️ Release from GitHub
+
+`master` only accepts changes through pull requests, so a release goes through a PR you review:
+
+1. Open **Actions → Release → Run workflow** on `master` and pick the bump: `patch`, `minor` or `major`.
+2. The workflow pushes a `release/vX.Y.Z` branch with the version bump and opens a **draft** PR.
+3. Review it and click **Ready for review**. That starts CI and CodeQL (they don't start on PRs a workflow opens). Merge when green.
+4. The merge changes the version in `package.json`, so the Release workflow tags `vX.Y.Z` and starts the CI/CD pipeline on the tag, which publishes to npm, Docker Hub and GitHub Releases.
+
+To cancel, close the PR and delete its branch. Bumping the version in any other PR releases it the same way once merged.
+
+Requires **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**.
+
+The local flow below still works.
+
 ## 0.6.0 breaking changes
 
 Existing deployments start with HTTP extraction, lexical matching and literal `find`. Search requires separate permission to disclose queries. Embedding credentials alone no longer enable semantic search or storage. Existing DuckDB files are left in place. Retrieval must acquire fresh content before it can trust any stored version in this process.
@@ -94,7 +109,7 @@ npm run release:push
 1. **Security Scan**: CodeQL + npm audit
 2. **Multi-Platform Tests**: Node 22.x + 24.x on Ubuntu and macOS
 3. **Docker Build**: Multi-platform container images
-4. **NPM Publish**: Package published to npm registry
+4. **NPM Publish**: Package published to npm registry with trusted publishing/OIDC
 5. **Docker Push**: Images pushed to Docker Hub
 6. **GitHub Release**: Auto-generated with changelog
 
@@ -114,6 +129,21 @@ All releases automatically trigger:
 - ✅ **Security Scanning** (CodeQL + npm audit)
 - ✅ **Multi-Platform** compatibility testing
 - ✅ **Docker Image** security scanning
+
+## 🔐 NPM Trusted Publishing
+
+The `publish-npm` job in `.github/workflows/ci.yml` publishes with npm trusted publishing instead of a long-lived `NPM_TOKEN`. The package's npm settings must point to the GitHub Actions provider with workflow filename `ci.yml` and the `npm publish` action allowed.
+
+Trusted publishing requires a GitHub-hosted runner, `id-token: write` permission on the publish job, npm CLI 11.5.1 or later, and Node.js 22.14.0 or later. The release job uses Node.js 24 and disables package-manager caching for the publish build.
+
+## 🐳 Docker Hub Access Token
+
+The `publish-docker` job logs in to Docker Hub with a personal access token (PAT), never the account password. It needs:
+
+- Repository secret `DOCKERHUB_USERNAME`: the Docker Hub account (`dimitrisk`)
+- Repository secret `DOCKERHUB_TOKEN`: a Docker Hub PAT with **Read & Write** access
+
+Create the PAT in Docker Hub under Account settings → Personal access tokens, and add both as secrets under GitHub → Settings → Secrets and variables → Actions. When the PAT expires, generate a new one and update `DOCKERHUB_TOKEN`; tag pushes fail at the Docker login step until you do.
 
 ## 📦 Release Artifacts
 
