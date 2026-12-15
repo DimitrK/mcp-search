@@ -1,7 +1,15 @@
 import { inspectOutbound } from './outbound/inspector';
 import { logger } from '../../utils/logger';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { getDataDirectory, getEnvironment } from '../../config/environment';
 import { sha256Hex } from '../../utils/contentHash';
@@ -22,16 +30,27 @@ export function assertDirectoryScope(claim = true) {
   const path = join(root, '.deployment-scope');
   const scope = getEnvironment().DEPLOYMENT_SCOPE;
   try {
-    if (!statSync(path, { throwIfNoEntry: false })) {
+    let fd: number;
+    let creating = false;
+    try {
+      fd = openSync(path, 'r');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') denied();
       if (!claim) return;
       mkdirSync(root, { recursive: true });
-      try {
-        writeFileSync(path, scope, { flag: 'wx', mode: 0o600 });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') denied();
-      }
+      // A competing claim (EEXIST) must fail without reopening the marker.
+      fd = openSync(path, 'wx+', 0o600);
+      creating = true;
     }
-    if (readFileSync(path, 'utf8') !== scope) denied();
+    try {
+      // A positional write leaves the descriptor at byte zero for verification.
+      if (creating) writeSync(fd, scope, 0);
+      const marker = fstatSync(fd);
+      if (!marker.isFile() || marker.size !== Buffer.byteLength(scope)) denied();
+      if (readFileSync(fd, 'utf8') !== scope) denied();
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     denied();
   }

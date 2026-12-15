@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
@@ -8,6 +9,7 @@ import { fetchAndPersistDocument } from '../../src/core/content/httpFetchAndPers
 import { getPageText } from '../../src/core/content/pageTextCache';
 import { SimilaritySearchManager } from '../../src/core/similarity/similaritySearchManager';
 import { indexGeneration } from '../../src/core/security/policy';
+import { assertDirectoryScope } from '../../src/core/security/persistence';
 import { track, withCall } from '../../src/core/security/budget';
 import { PassThrough } from 'node:stream';
 import { once } from 'node:events';
@@ -998,6 +1000,42 @@ test.each(['refresh', '304', 'fallback'])(
     await expect(index('changed')).rejects.toThrow('disclosure_denied');
   }
 );
+
+test('checking an unclaimed scope creates nothing and verifies subsequent claims', () => {
+  const root = join(data, 'new');
+  const marker = join(root, '.deployment-scope');
+  configure('alpha', root);
+  assertDirectoryScope(false);
+  expect(fs.existsSync(root)).toBe(false);
+  assertDirectoryScope();
+  expect(fs.readFileSync(marker, 'utf8')).toBe('alpha');
+  assertDirectoryScope(false);
+  assertDirectoryScope();
+  configure('bravo', root);
+  expect(() => assertDirectoryScope(false)).toThrow('disclosure_denied');
+  expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+  expect(fs.readFileSync(marker, 'utf8')).toBe('alpha');
+});
+
+test('an exclusive claim lost to a concurrent writer fails closed even for the same scope', () => {
+  const marker = join(data, '.deployment-scope');
+  jest.spyOn(fs, 'mkdirSync').mockImplementationOnce(() => {
+    fs.writeFileSync(marker, 'alpha', { flag: 'wx' });
+    return undefined;
+  });
+  expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+  expect(fs.readFileSync(marker, 'utf8')).toBe('alpha');
+});
+
+test('an interrupted or unreadable scope marker fails closed', () => {
+  const marker = join(data, '.deployment-scope');
+  fs.writeFileSync(marker, '');
+  expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+  fs.unlinkSync(marker);
+  fs.mkdirSync(marker);
+  expect(() => assertDirectoryScope(false)).toThrow('disclosure_denied');
+  expect(() => assertDirectoryScope()).toThrow('disclosure_denied');
+});
 
 test('5 deployment scope is bound once per directory, across model files', async () => {
   await index('alpha-content');
