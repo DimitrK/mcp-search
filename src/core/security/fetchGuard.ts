@@ -8,7 +8,13 @@ import type { LookupFunction } from 'node:net';
 import { Writable, Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
-import { CredentialDetectedError, ControlError, HttpStatusError, UrlInputError } from '../errors';
+import {
+  CredentialDetectedError,
+  ControlError,
+  HttpStatusError,
+  ServiceRedirectError,
+  UrlInputError,
+} from '../errors';
 import {
   browserRequest,
   claimNavigation,
@@ -175,8 +181,7 @@ export function serviceRequest(
 ) {
   return withRequest(async () => {
     const response = await exchange(serviceDestination(op, raw, request));
-    if (response.statusCode >= 300 && response.statusCode < 400)
-      throw new ControlError('endpoint_denied');
+    if (response.statusCode >= 300 && response.statusCode < 400) throw new ServiceRedirectError();
     const parse = (): unknown => {
       try {
         return JSON.parse(response.bytes.toString('utf8'));

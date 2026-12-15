@@ -1,6 +1,8 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -12,6 +14,7 @@ import * as addresses from '../../src/core/security/publicHttpUrl';
 import { handleReadFromPage } from '../../src/handlers/readFromPage';
 import { createChildLogger } from '../../src/utils/logger';
 import { authorizeEndpoints } from '../../src/core/security/policy';
+import { closeGlobalPool } from '../../src/core/vector/store/pool';
 
 const original = process.env;
 const client = new Client({ name: 'continuation', version: '1' });
@@ -193,21 +196,57 @@ test('only an eligible miss is no_relevant_content', async () => {
   ]);
   expect(data.delivery.conditions ?? []).not.toContain('no_relevant_content');
 });
-test('partial semantic coverage coexists with full lexical retrieval', async () => {
+test('zero semantic coverage coexists with full lexical retrieval', async () => {
   process.env.ALLOW_EMBEDDING_DISCLOSURE = 'true';
   process.env.EMBEDDING_SERVER_URL = 'http://127.0.0.1:23321';
   process.env.MAX_EMBEDDING_INPUTS = '1';
   await authorizeEndpoints();
   const data = await call({ url, query: 'finalNeedle' });
-  expect(data.delivery.conditions).toContain('semantic_coverage_partial');
+  expect(data.delivery.conditions ?? []).not.toContain('semantic_coverage_partial');
+  expect(data.payload.note ?? '').not.toContain('semantic_coverage_partial');
   expect(data.retrieval).toMatchObject({
     method: 'lexical',
     lexicalCoverage: 'complete',
-    semanticCoverage: 'partial',
+    semanticCoverage: 'failed',
+    error: { code: 'embedding_unavailable' },
     embeddedChunks: 0,
   });
   expect(data.retrieval.totalChunks).toBeGreaterThan(1);
   expect(data.payload.queries[0].results[0].text).toContain('finalNeedle');
+});
+test('partial semantic coverage coexists with full lexical retrieval', async () => {
+  const dataDir = await mkdtemp(join(process.env.MCP_TEST_DATABASE_ROOT!, 'partial-'));
+  let submissions = 0;
+  const provider = createServer((_req, res) => {
+    if (++submissions > 1) return res.writeHead(400).end('{}');
+    res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+  }).listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  try {
+    process.env.DATA_DIR = dataDir;
+    process.env.VECTOR_DB_MODE = 'inline';
+    process.env.ALLOW_EMBEDDING_DISCLOSURE = 'true';
+    process.env.EMBEDDING_SERVER_URL =
+      'http://127.0.0.1:' + (provider.address() as AddressInfo).port;
+    process.env.EMBEDDING_BATCH_SIZE = '1';
+    await authorizeEndpoints();
+    const data = await call({ url, query: 'finalNeedle' });
+    expect(data.delivery.conditions).toContain('semantic_coverage_partial');
+    expect(data.payload.note).toContain('semantic_coverage_partial');
+    expect(data.retrieval).toMatchObject({
+      method: 'lexical',
+      lexicalCoverage: 'complete',
+      semanticCoverage: 'partial',
+      embeddedChunks: 1,
+    });
+    expect(data.retrieval.totalChunks).toBeGreaterThan(1);
+    expect(data.payload.queries[0].results[0].text).toContain('finalNeedle');
+  } finally {
+    provider.closeAllConnections();
+    provider.close();
+    await closeGlobalPool();
+    await rm(dataDir, { recursive: true, force: true });
+  }
 });
 test.each([0, 100])('purge during progress %i prevents late issuance', async progress => {
   const result = await handleReadFromPage({ url }, log, {

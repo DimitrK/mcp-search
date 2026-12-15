@@ -8,13 +8,14 @@ import {
   type Provenance,
 } from '../../security/provenance';
 import { boundedCosine, unitVector, validateVector } from '../validateVector';
-import { EmbeddingError } from '../../../mcp/errors';
-import { chargeStoredChunks } from '../../content/chunkBudget';
+import { DatabaseError, EmbeddingError } from '../../../mcp/errors';
+import { chargeStoredChunks, chargeStoredVector } from '../../content/chunkBudget';
 import { sha256Hex } from '../../../utils/contentHash';
 import { getEnvironment } from '../../../config/environment';
 import {
   requireRetention,
   admitRecord,
+  indexGeneration,
   admittedIndexDimension,
   eligibleRecord,
   hasDecision,
@@ -166,6 +167,42 @@ export async function replaceChunksForUrl(
       cursorHash: opts?.document?.cursorHash,
     });
   }
+}
+
+// The first transaction installed every lexical row. Fill only missing
+// vectors on that exact generation, preserving order and document validators.
+export async function fillChunkEmbeddings(
+  url: string,
+  generation: ReturnType<typeof indexGeneration>,
+  batch: { id: string; embedding: number[] }[],
+  { isIncomplete }: { isIncomplete: boolean }
+): Promise<void> {
+  checkDocument(url);
+  if (!generation?.dimension || !generation.incomplete)
+    throw new DatabaseError('index_invalidated');
+  const { identity, dimension, cursorHash } = generation;
+  const params = batch.flatMap(({ id, embedding }) => {
+    chargeStoredVector(embedding, false);
+    return [id, unitVector(embedding, dimension)];
+  });
+  const pool = await getPool();
+  await runIndexWrite(pool, async conn => {
+    checkDocument(url);
+    if (generation !== indexGeneration(url)) throw new DatabaseError('index_invalidated');
+    const changed = await promisifyAll(
+      conn,
+      `UPDATE chunks SET embedding = source.vector
+       FROM (VALUES ${batch.map(() => '(?, ?)').join(',')}) AS source(id, vector)
+       WHERE chunks.url = ? AND chunks.id = source.id AND chunks.embedding IS NULL
+       RETURNING chunks.id`,
+      [...params, url]
+    );
+    if (changed.length !== batch.length || generation !== indexGeneration(url))
+      throw new DatabaseError('index_invalidated');
+    return { urls: [url], invalidate: () => invalidateRecord('index:' + url) };
+  });
+  checkDocument(url);
+  admitRecord('index:' + url, identity, { dimension, isIncomplete, cursorHash });
 }
 
 async function writeChunkBatches(

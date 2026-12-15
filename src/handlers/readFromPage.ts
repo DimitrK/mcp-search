@@ -28,8 +28,10 @@ import {
   eligibleRecord,
   hasDecision,
   indexGeneration,
+  indexCommitPending,
   admittedIndexDimension,
 } from '../core/security/policy';
+import { embedBatches } from '../core/vector/embeddingBatches';
 import { createEmbeddingProvider } from '../core/vector/embeddingProvider';
 import { assertPublicHttpUrl } from '../core/security/publicHttpUrl';
 import type pino from 'pino';
@@ -54,7 +56,7 @@ import { getAllChunksByUrl } from '../core/vector/store/chunks';
 import { normalizeUrl } from '../utils/urlValidator';
 import { generateCorrelationId } from '../utils/logger';
 import { getEnvironment } from '../config/environment';
-import { DatabaseError, EmbeddingError } from '../mcp/errors';
+import { DatabaseError, EmbeddingError, TimeoutError } from '../mcp/errors';
 import {
   beginRead,
   invalidateContinuations,
@@ -261,7 +263,12 @@ function outputBytes(chunks: RelevantChunkType[]) {
 
 // Share document vectors, never query failures. Preserve the single-query
 // mixed POST (and its retry accounting) when no sibling can be affected.
-async function rankTransient(chunks: RelevantChunkType[], settlement: Settlement, max: number) {
+async function rankTransient(
+  chunks: RelevantChunkType[],
+  texts: string[],
+  settlement: Settlement,
+  max: number
+) {
   const { queries } = settlement;
   const env = getEnvironment();
   const provider = await createEmbeddingProvider({
@@ -273,32 +280,68 @@ async function rankTransient(chunks: RelevantChunkType[], settlement: Settlement
   });
   const dot = (a: number[], b: number[]) => a.reduce((sum, n, i) => sum + n * b[i], 0);
   try {
-    const texts = chunks.map(c => c.text);
-    const prepare = (docs: number[][]) => {
-      const dimension = docs[0]?.length;
-      const units = docs.map(v => unitVector(v, dimension));
-      return { docs: units, dimension, squaredNorms: units.map(v => dot(v, v)) };
+    const prepareVector = (vector: number[]) => {
+      const unit = unitVector(vector);
+      return { unit, norm: dot(unit, unit) };
     };
-    const shared =
-      queries.length > 1
-        ? prepare(await settlement.embedDocuments(() => provider.embed(texts)))
-        : undefined;
-    return await settleQueries(settlement, async query => {
-      const [queryVector, ...mixed] = shared
-        ? await provider.embed([query], 1, shared.dimension)
-        : await provider.embed([query, ...texts], 1);
-      const { docs, dimension, squaredNorms } = shared ?? prepare(mixed);
-      const q = unitVector(queryVector, dimension);
-      const squaredNorm = dot(q, q);
-      return chunks
-        .map((chunk, j) => ({
-          ...chunk,
-          score: boundedCosine(dot(q, docs[j]) / Math.sqrt(squaredNorm * squaredNorms[j])),
-        }))
+    type Vector = ReturnType<typeof prepareVector>;
+    // A later batch can succeed after a refused one. Keep the original
+    // document positions for both ranking and unembedded literal matches.
+    const docs = new Map<number, Vector>();
+    const accept = (batch: number[][], offset: number) => {
+      batch.map(prepareVector).forEach((doc, i) => docs.set(offset + i, doc));
+    };
+    const finish = (attempts: SemanticAttempts) => ({
+      attempts,
+      embeddedChunks: attempts.some(Boolean) || docs.size < chunks.length ? docs.size : 0,
+      unembedded: new Set(chunks.filter((_, i) => !docs.has(i)).map(row => row.id)),
+    });
+    const rank = (q: Vector): RelevantChunkType[] =>
+      Array.from(docs, ([j, doc]) => ({
+        ...chunks[j],
+        score: boundedCosine(dot(q.unit, doc.unit) / Math.sqrt(q.norm * doc.norm)),
+      }))
         .filter(c => c.score >= env.SIMILARITY_THRESHOLD)
         .sort((a, b) => b.score - a.score)
         .slice(0, max);
+    if (queries.length === 1) {
+      // The mixed request already pays for its query. Keep the paid vectors
+      // until the operation settles, even if a subsequent POST times out.
+      let vector: Vector | undefined;
+      await settleQueries(settlement, async query => {
+        await embedBatches(
+          provider,
+          [query, ...texts],
+          async (batch, offset) => {
+            checkDeadline();
+            if (offset) accept(batch, offset - 1);
+            else {
+              vector = prepareVector(batch[0]);
+              accept(batch.slice(1), 0);
+            }
+          },
+          1
+        );
+      });
+      const attempt = vector && docs.size ? rank(vector) : undefined;
+      return finish([attempt]);
+    }
+    try {
+      await settlement.embedDocuments(() =>
+        embedBatches(provider, texts, async (batch, offset) => {
+          checkDeadline();
+          accept(batch, offset);
+        })
+      );
+    } catch (error) {
+      checkDeadline();
+      if (!docs.size || !(error instanceof TimeoutError)) throw error;
+    }
+    const { attempts } = await settleQueries(settlement, async query => {
+      const [vector] = await provider.embed([query], 1, docs.get(0)?.unit.length);
+      return rank(prepareVector(vector));
     });
+    return finish(attempts);
   } finally {
     await provider.close();
   }
@@ -435,6 +478,7 @@ async function retrieve(
   let cachedChunks: Awaited<ReturnType<typeof getAllChunksByUrl>> | undefined;
   let eligible: RelevantChunkType[] | undefined;
   let semantic: SemanticAttempts = [];
+  let isIndexHidden = false;
   let capacityLimited = false;
   let unconfigured = false;
   let embeddedChunks = 0;
@@ -517,14 +561,41 @@ async function retrieve(
           checkDeadline();
           manager = await SimilaritySearchManager.create(log, { correlationId });
           if (!manager) throw new EmbeddingError('unavailable');
-          const store = () =>
-            manager!.storeWithEmbeddings(url, chunks, {
+          let committed: ReturnType<typeof indexGeneration>;
+          let storing: Promise<void> | undefined;
+          const store = (): Promise<void> => {
+            storing = manager!.storeWithEmbeddings(url, chunks, {
               correlationId,
               document: fields,
               maxEmbeddedChunks,
+              onCommitted: current => {
+                committed = current;
+              },
             });
-          if (queries.length) await settlement.embedDocuments(store);
-          else await store();
+            return storing;
+          };
+          try {
+            if (queries.length) await settlement.embedDocuments(store);
+            else await store();
+          } catch (error) {
+            checkDeadline();
+            // embedDocuments already waited through the document cutoff. Keep
+            // draining the write off the publication path while its admission is hidden.
+            if (indexCommitPending(url) && storing) {
+              isIndexHidden = true;
+              const writer = manager;
+              manager = null;
+              void storing.catch(() => {}).then(() => writer.close());
+              throw error;
+            }
+            if (!committed || (error instanceof ControlError && error.reason !== 'limit_exceeded'))
+              throw error;
+          }
+          if (
+            committed &&
+            (committed !== indexGeneration(url) || !eligibleRecord(key, fields.content_hash))
+          )
+            throw new DatabaseError('index_invalidated');
           admitRecord(key, fields.content_hash);
           generation = indexGeneration(url);
         } catch (cause) {
@@ -537,17 +608,13 @@ async function retrieve(
         capacityLimited = !!page.provenance?.embed && maxEmbeddedChunks < local.length;
         if (canEmbed && queries.length) {
           try {
-            const selected = local.slice(0, maxEmbeddedChunks);
-            const ranked = await withEmbeddingSource(
-              url,
-              [...queries, ...selected.map(row => row.text)],
-              () => rankTransient(selected, settlement, input.maxResults)
+            const texts = local.slice(0, maxEmbeddedChunks).map(row => row.text);
+            const ranked = await withEmbeddingSource(url, [...queries, ...texts], () =>
+              rankTransient(local, texts, settlement, input.maxResults)
             );
             semantic = ranked.attempts;
-            if (semantic.some(Boolean)) {
-              embeddedChunks = maxEmbeddedChunks;
-              unembedded = new Set(local.slice(maxEmbeddedChunks).map(row => row.id));
-            }
+            embeddedChunks = ranked.embeddedChunks;
+            if (embeddedChunks) unembedded = ranked.unembedded;
           } catch (cause) {
             embeddingFailed(cause);
           }
@@ -567,9 +634,7 @@ async function retrieve(
             queries,
             url,
             input.maxResults,
-            {
-              correlationId,
-            },
+            { correlationId },
             settlement
           );
           semantic = matches.attempts.map(
@@ -619,7 +684,9 @@ async function retrieve(
       ? requested.map(({ query, index }) =>
           resolveQuery(query, semantic[index], index < 0 ? undefined : eligible, input.maxResults, {
             isUnconfigured:
-              !!denial || (policy.embed && (indexed || capacityLimited) && embeddedChunks === 0),
+              !!denial ||
+              isIndexHidden ||
+              (policy.embed && (indexed || capacityLimited) && embeddedChunks === 0),
             unembedded,
           })
         )
@@ -668,7 +735,7 @@ async function retrieve(
           lexicalCoverage: 'complete',
           semanticCoverage: denial
             ? 'failed'
-            : partial || (capacityLimited && results.some(q => q.results.length))
+            : partial
               ? 'partial'
               : !policy.embed
                 ? 'not_run'
@@ -676,6 +743,7 @@ async function retrieve(
                   ? 'failed'
                   : 'complete',
           ...(policy.embed &&
+            !isIndexHidden &&
             (coverage.semanticCoverage !== 'full' || allPathsMissed(results)) && {
               totalChunks: eligible.length,
               embeddedChunks,

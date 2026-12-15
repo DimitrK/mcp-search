@@ -199,3 +199,53 @@ test.each([768, 2000])('independent and conflicting coverage notes at %i tokens'
     ).toThrow('invalid_result');
   });
 });
+
+test('zero vectors cannot substantiate partial retrieval or its delivery condition on a hit', async () => {
+  await withCall(async () => {
+    const retrieval = {
+      method: 'lexical' as const,
+      lexicalCoverage: 'complete' as const,
+      semanticCoverage: 'failed' as const,
+      totalChunks: 24,
+      embeddedChunks: 0,
+    };
+    const body = readPage(
+      {
+        generation: beginRead(url),
+        hash: 'fixture',
+        input: { url, query: 'needle', maxResults: 1, forceRefresh: false, includeMetadata: false },
+        payload: {
+          sourceId: 's1',
+          url,
+          title: null,
+          lastCrawled: '2026-01-01T00:00:00Z',
+          queries: [
+            {
+              query: 'needle',
+              method: 'lexical',
+              outcome: 'lexical_match',
+              results: [{ sourceId: 's1', id: 'one', text: 'needle' }],
+            },
+          ],
+        },
+        retrieval,
+      },
+      'direct'
+    ).structuredContent;
+    expect(Result.safeParse(body).success).toBe(true);
+    const partial = { ...retrieval, semanticCoverage: 'partial' };
+    expect(Result.safeParse({ ...body, retrieval: partial }).success).toBe(false);
+    expect(
+      Result.safeParse({ ...body, delivery: { ...body.delivery, conditions: [note] } }).success
+    ).toBe(false);
+    expect(
+      item.safeParse({
+        sourceId: 's1',
+        link: url,
+        title: 'Page',
+        snippet: 'Summary',
+        retrieval: { ...partial, outcome: 'lexical_match' },
+      }).success
+    ).toBe(false);
+  });
+});

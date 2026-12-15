@@ -10,8 +10,10 @@ import {
   indexGeneration,
 } from '../security/policy';
 import { checkDeadline, withCall, scope } from '../security/budget';
-import { ControlError, CredentialDetectedError } from '../errors';
+import { ControlError } from '../errors';
+import { fillChunkEmbeddings } from './store/chunks';
 import { EmbeddingProvider } from './embeddingProvider';
+import { embedBatches } from './embeddingBatches';
 import {
   getAllChunksByUrl,
   getDocument,
@@ -52,6 +54,7 @@ export async function unconfiguredChunks(url: string, opts?: { correlationId?: s
 
 export interface StoreWithEmbeddingsOptions {
   maxEmbeddedChunks?: number;
+  onCommitted?: (generation: ReturnType<typeof indexGeneration>) => void;
   correlationId?: string;
   document?: Omit<DocumentRow, 'url' | 'last_crawled'>;
 }
@@ -104,54 +107,64 @@ export class EmbeddingIntegrationService {
 
         // A bounded prefix gets vectors. The paid lexical rows stay in document order.
         // Snapshot the paid representation before handing control to the provider.
-        const chunkRows = prepareEmbeddingRows(chunks);
-        const selected = chunkRows.slice(0, opts?.maxEmbeddedChunks);
+        let chunkRows = prepareEmbeddingRows(chunks);
+        const selected = chunkRows
+          .slice(0, opts?.maxEmbeddedChunks)
+          .map(({ id, text }) => ({ id, text }));
         const chunkTexts = selected.map(chunk => chunk.text);
-        let embeddings: number[][];
-
+        const { onCommitted, ...storage } = opts ?? {};
+        const modelName = this.embeddingProvider.getModelName();
+        const unique = new Set(chunkRows.map(row => row.id));
+        let generation: ReturnType<typeof indexGeneration>;
+        const commit = async (batch: number[][], offset: number): Promise<void> => {
+          requireIndex();
+          const dimension = batch[0]?.length;
+          if (!dimension) throw new EmbeddingError('embedding_unavailable');
+          const updates = batch.flatMap((embedding, i) => {
+            validateVector(embedding, dimension);
+            const { id } = selected[offset + i];
+            // Replacement keeps the first occurrence of each row ID.
+            return unique.delete(id) ? [{ id, embedding }] : [];
+          });
+          if (!offset) {
+            batch.forEach((vector, i) => {
+              chunkRows[i].embedding = vector;
+            });
+            await replaceChunksForUrl(url, chunkRows, {
+              ...storage,
+              correlationId,
+              embeddingConfig: { modelName, dimension },
+            });
+            chunkRows = [];
+          } else if (updates.length) {
+            await fillChunkEmbeddings(url, generation, updates, { isIncomplete: unique.size > 0 });
+          }
+          generation = indexGeneration(url);
+          onCommitted?.(generation);
+        };
+        // Install the lexical rows before requesting more vectors. After that
+        // one update can run alongside the next document POST. Join it before
+        // starting another write and before returning even on provider failure.
+        let pending: Promise<void> | undefined;
+        const consume = async (batch: number[][], offset: number): Promise<void> => {
+          if (!offset) return commit(batch, offset);
+          await pending;
+          pending = commit(batch, offset);
+          // The POST may still be in flight when the transaction rejects.
+          void pending.catch(() => {});
+        };
         try {
-          embeddings = await withTiming(
+          await withTiming(
             log,
             'embedding-integration.embed',
             () =>
-              withEmbeddingSource(url, chunkTexts, () => this.embeddingProvider.embed(chunkTexts)),
-            {
-              chunkCount: chunkTexts.length,
-              provider: this.embeddingProvider.getModelName(),
-            }
+              withEmbeddingSource(url, chunkTexts, () =>
+                embedBatches(this.embeddingProvider, chunkTexts, consume)
+              ),
+            { chunkCount: chunkTexts.length, provider: modelName }
           );
-        } catch (error) {
-          if (error instanceof CredentialDetectedError) throw error;
-          log.error({ reason: 'embedding_unavailable' }, 'Failed to generate embeddings');
-          throw error;
-        }
-
-        const modelName = this.embeddingProvider.getModelName();
-        const dimension = embeddings[0]?.length || this.embeddingProvider.getDimension();
-
-        selected.forEach((row, index) => {
-          validateVector(embeddings[index], dimension);
-          row.embedding = embeddings[index];
-        });
-
-        try {
-          requireIndex();
-          await replaceChunksForUrl(url, chunkRows, {
-            ...opts,
-            correlationId,
-            embeddingConfig: { modelName, dimension },
-          });
-          log.info(
-            {
-              storedChunks: chunkRows.length,
-              dimension,
-              modelName,
-            },
-            'Successfully stored chunks with embeddings'
-          );
-        } catch (error) {
-          log.error({ reason: 'failed' }, 'Failed to store chunks in database');
-          throw error;
+        } finally {
+          await pending;
         }
       });
     });

@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { setTimeout as wait } from 'node:timers/promises';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -7,16 +8,26 @@ import { clearEnvironmentCache } from '../../src/config/environment';
 import { TavilySearchProvider } from '../../src/core/search/providers/tavilySearchProvider';
 import { GoogleClient } from '../../src/core/search/googleClient';
 import { scope, withCall } from '../../src/core/security/budget';
-import { authorizeEndpoints, invalidateRecord } from '../../src/core/security/policy';
+import {
+  authorizeEndpoints,
+  indexCommitPending,
+  invalidateRecord,
+} from '../../src/core/security/policy';
 import * as addresses from '../../src/core/security/publicHttpUrl';
-import { replaceChunksForUrl, similaritySearch } from '../../src/core/vector/store/chunks';
+import {
+  getAllChunksByUrl,
+  replaceChunksForUrl,
+  similaritySearch,
+} from '../../src/core/vector/store/chunks';
+import { EmbeddingIntegrationService } from '../../src/core/vector/embeddingIntegrationService';
+import { HttpEmbeddingProvider } from '../../src/core/vector/providers/httpEmbeddingProvider';
 import { promisifyAll, promisifyRun } from '../../src/core/vector/store/connection';
 import { unitVector } from '../../src/core/vector/validateVector';
 import { getDocument } from '../../src/core/vector/store/documents';
 import { ensureEmbeddingConfigOnConnection } from '../../src/core/vector/store/meta';
 import { closeGlobalPool, getPool } from '../../src/core/vector/store/pool';
 import { handleReadFromPage, handleWebSearch } from '../../src/handlers';
-import { EmbeddingError } from '../../src/mcp/errors';
+import { EmbeddingError, TimeoutError } from '../../src/mcp/errors';
 import type { ReadFromPageOutputType } from '../../src/mcp/schemas';
 import { createLogger } from '../../src/utils/logger';
 
@@ -30,7 +41,7 @@ const orders = [
   ['sibling', 'needle'],
 ];
 type Route = (typeof routes)[number];
-type Reply = number[] | 400 | 503 | 'stall';
+type Reply = number[] | 302 | 400 | 503 | 'stall';
 
 async function listen(handler: RequestListener) {
   const server = createServer(handler).listen(0, '127.0.0.1');
@@ -55,7 +66,12 @@ afterEach(async () => {
   await rm(data, { recursive: true, force: true });
 });
 
-async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}, vector = [1, 0]) {
+async function fixture(
+  route: Route,
+  settings: NodeJS.ProcessEnv = {},
+  vector = [1, 0],
+  article = 'needle sibling '.repeat(14)
+) {
   const posts: string[] = [];
   const searches: string[] = [];
   const responses: number[] = [];
@@ -65,16 +81,14 @@ async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}, vector = 
       return res.writeHead(304).end();
     }
     responses.push(200);
-    res
-      .writeHead(200, { etag: '"contract"' })
-      .end('<article>' + 'needle sibling '.repeat(14) + '</article>');
+    res.writeHead(200, { etag: '"contract"' }).end('<article>' + article + '</article>');
   });
   const url = page + '/article';
   const validate = addresses.assertPublicHttpUrl;
   jest
     .spyOn(addresses, 'assertPublicHttpUrl')
     .mockImplementation(value => (new URL(value).origin === page ? value : validate(value)));
-  const replies = new Map<string, Reply[]>();
+  const replies = new Map<string, (Reply | (() => Promise<Reply>))[]>();
   const endpoint = await listen(async (req, res) => {
     if (req.method === 'POST' && req.url === '/search') {
       searches.push(req.url);
@@ -88,7 +102,12 @@ async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}, vector = 
     for await (const chunk of req) body += chunk;
     const input: string[] = JSON.parse(body).input;
     posts.push(...input);
-    const vectors = input.map(text => replies.get(text)?.shift() ?? vector);
+    const vectors = await Promise.all(
+      input.map(text => {
+        const reply = replies.get(text)?.shift() ?? vector;
+        return typeof reply === 'function' ? reply() : reply;
+      })
+    );
     if (vectors.includes('stall')) return res.writeHead(200).write('[');
     const failure = vectors.find(v => typeof v === 'number');
     if (typeof failure === 'number') return res.writeHead(failure).end('{}');
@@ -150,6 +169,547 @@ async function fixture(route: Route, settings: NodeJS.ProcessEnv = {}, vector = 
   }
   return { read, replies, posts, searches, url, index, responses };
 }
+
+describe('document batch recovery', () => {
+  async function article(count: number, size: number, route: Route = 'fresh') {
+    const rows = Array.from(
+      { length: count },
+      (_, i) => `Row ${i + 1} contains the ${i === count - 1 ? 'saffron' : 'ordinary'} sample text.`
+    );
+    const { url, posts, replies, responses } = await fixture(
+      route,
+      { EMBEDDING_BATCH_SIZE: String(size), EMBEDDING_TOKENS_SIZE: '16', CONCURRENCY: '2' },
+      [0, 1, 0],
+      rows.map(row => '<p>' + row + '</p>').join('')
+    );
+    replies.set('absent', [[0, 0, 1]]);
+    replies.set('cobalt', [[1, 0, 0]]);
+    replies.set(rows[3], [[1, 0, 0]]);
+    replies.set('saffron', [[0, 0, 1]]);
+    async function read(first = 'absent', forceRefresh = false) {
+      const reply = await handleReadFromPage(
+        { url, query: [first, 'saffron'], maxResults: 1, forceRefresh },
+        logger
+      );
+      const body = JSON.parse(reply.content[0].text);
+      expect(body).toEqual(reply.structuredContent);
+      expect(body.error).toBeUndefined();
+      return body;
+    }
+    return { rows, url, posts, replies, read, responses };
+  }
+
+  test.each(['fresh', 'transient'] as const)(
+    '%s keeps 16/24 after a third batch failure',
+    async route => {
+      const { rows, url, replies, read } = await article(24, 8, route);
+      replies.set(rows[16], [400]);
+      const body = await read();
+      expect(body.retrieval).toMatchObject({
+        semanticCoverage: 'partial',
+        totalChunks: 24,
+        embeddedChunks: 16,
+      });
+      expect(body.delivery.conditions).toContain('semantic_coverage_partial');
+      expect(body.payload.note).toContain('semantic_coverage_partial');
+      expect(body.payload.queries).toMatchObject([
+        { outcome: 'not_attempted', note: 'semantic_coverage_partial', results: [] },
+        { outcome: 'lexical_match', results: [{ text: rows[23], score: 0.5 }] },
+      ]);
+      if (route === 'fresh') {
+        expect(await getAllChunksByUrl(url)).toMatchObject(
+          rows.map((text, i) => ({ text, embedded: i < 16 }))
+        );
+      }
+    }
+  );
+
+  test('a first batch failure reports 0/24 without claiming absence or partial coverage', async () => {
+    const { rows, replies, read, posts } = await article(24, 8);
+    replies.set(rows[0], [400]);
+    const body = await read();
+    expect(posts).toEqual(rows.slice(0, 8));
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'failed',
+      totalChunks: 24,
+      embeddedChunks: 0,
+      error: { code: 'embedding_unavailable' },
+    });
+    expect(body.payload.queries).toMatchObject([
+      { outcome: 'no_match', method: 'lexical', note: 'no_match', results: [] },
+      { outcome: 'lexical_match', results: [{ text: rows[23], score: 0.5 }] },
+    ]);
+    expect(JSON.stringify(body)).not.toContain('semantic_coverage_partial');
+    expect(body.delivery.conditions ?? []).not.toContain('no_relevant_content');
+  });
+
+  test('two failed transient queries do not publish full coverage', async () => {
+    const { replies, read } = await article(24, 8, 'transient');
+    replies.set('absent', [400]);
+    replies.set('saffron', [400]);
+    const body = await read();
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'failed',
+      embeddedChunks: 0,
+      totalChunks: 24,
+      error: { code: 'embedding_unavailable' },
+    });
+  });
+
+  test('zero document capacity with a lexical hit is failed, never partial', async () => {
+    const { read, posts } = await article(24, 8);
+    const body = await withCall(() => read(), undefined, { embeddingInputs: 2 });
+    expect(posts).toEqual([]);
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'failed',
+      embeddedChunks: 0,
+      error: { code: 'embedding_unavailable' },
+    });
+    expect(JSON.stringify(body)).not.toContain('semantic_coverage_partial');
+  });
+
+  test.each(['fresh', 'transient'] as const)(
+    '%s finishes the selected rows before dividing the last input',
+    async route => {
+      const { rows, replies, posts, read } = await article(3, 1, route);
+      replies.set(rows[1], [async () => wait(2200, [0, 1, 0])]);
+      replies.set(rows[2], [[1, 0, 0]]);
+      const body = await withCall(() => read('cobalt'), undefined, {
+        pageMs: 4000,
+        embeddingInputs: 4,
+      });
+      expect(posts).toEqual([...rows, 'cobalt']);
+      expect(body.payload.queries[0].results).toMatchObject([{ text: rows[2], score: 1 }]);
+    }
+  );
+
+  test('a late final write precedes both rankings and each runs once', async () => {
+    const { rows, replies, read } = await article(3, 2);
+    replies.set(rows[2], [async () => wait(2200, [1, 0, 0])]);
+    const pool = await getPool();
+    const transaction = jest.spyOn(pool, 'runInTransaction');
+    const body = await withCall(() => read('cobalt'), undefined, { pageMs: 4000 });
+    expect(body.payload.queries[0].results).toMatchObject([{ text: rows[2], score: 1 }]);
+    expect(transaction).toHaveBeenCalledTimes(4);
+  });
+
+  test('an ordinary rollback after SQL keeps the committed generation searchable', async () => {
+    const { rows, url, read } = await article(6, 4);
+    const pool = await getPool();
+    const run = pool.runInTransaction.bind(pool);
+    jest
+      .spyOn(pool, 'runInTransaction')
+      .mockImplementationOnce(run)
+      .mockImplementationOnce(fn =>
+        run(async conn => {
+          await fn(conn);
+          throw new Error('second write failed');
+        })
+      );
+    const body = await read('cobalt');
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'partial',
+      embeddedChunks: 4,
+      totalChunks: 6,
+    });
+    expect(body.payload.note).toContain('semantic_coverage_partial');
+    expect(body.payload.queries[0].results).toMatchObject([{ text: rows[3], score: 1 }]);
+    expect((await getAllChunksByUrl(url)).filter(row => row.embedded)).toHaveLength(4);
+  });
+
+  test('a hidden rollback defers the verified count and rank to revalidation', async () => {
+    const { rows, url, read, responses } = await article(6, 4, '304');
+    const store = jest.spyOn(EmbeddingIntegrationService.prototype, 'storeWithEmbeddings');
+    const pool = await getPool();
+    const run = pool.runInTransaction.bind(pool);
+    jest
+      .spyOn(pool, 'runInTransaction')
+      .mockImplementationOnce(run)
+      .mockImplementationOnce(fn =>
+        run(async conn => {
+          await fn(conn);
+          const { signal } = scope();
+          await once(signal, 'abort');
+          throw signal.reason;
+        })
+      );
+    const fresh = await withCall(() => read('cobalt', true), undefined, { pageMs: 4000 });
+    expect(fresh.retrieval).toMatchObject({ semanticCoverage: 'failed' });
+    expect(fresh.retrieval).not.toHaveProperty('embeddedChunks');
+    expect(fresh.retrieval).not.toHaveProperty('totalChunks');
+    expect(fresh.payload.queries).toMatchObject([
+      { outcome: 'not_attempted', results: [] },
+      { outcome: 'lexical_match', results: [{ text: rows[5], score: 0.5 }] },
+    ]);
+    await expect(store.mock.results[0].value).rejects.toThrow();
+    const body = await read('cobalt');
+    expect(responses.slice(-2)).toEqual([200, 304]);
+    expect(body.retrieval).toMatchObject({
+      semanticCoverage: 'partial',
+      embeddedChunks: 4,
+      totalChunks: 6,
+    });
+    expect(body.payload.queries[0].results).toMatchObject([{ text: rows[3], score: 1 }]);
+    expect((await getAllChunksByUrl(url)).filter(row => row.embedded)).toHaveLength(4);
+  });
+
+  test('the next document POST can finish while a vector update is pending', async () => {
+    const { rows, replies, read, posts } = await article(6, 2);
+    const pool = await getPool();
+    const run = pool.runInTransaction.bind(pool);
+    let release!: () => void;
+    const posted = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    replies.set(rows[4], [
+      async () => {
+        release();
+        return [0, 1, 0];
+      },
+    ]);
+    let duringWrite: string[] = [];
+    jest
+      .spyOn(pool, 'runInTransaction')
+      .mockImplementationOnce(run)
+      .mockImplementationOnce(async fn => {
+        await Promise.race([posted, wait(1000)]);
+        duringWrite = posts.slice();
+        return run(fn);
+      });
+    const body = await read('cobalt');
+    expect(duringWrite).toEqual(rows);
+    expect(body.retrieval.semanticCoverage).toBe('complete');
+    expect(body.payload.queries[0].results).toMatchObject([{ text: rows[3], score: 1 }]);
+  });
+
+  test.each(
+    (['304', 'transient'] as const).flatMap(route => [
+      { route, third: 'fails', embeddedChunks: 6, submitted: 18, hit: 3 },
+      { route, third: 'succeeds', embeddedChunks: 24, submitted: 30, hit: 12 },
+    ])
+  )(
+    '$route ranks committed rows after a refused second POST when the third $third',
+    async ({ route, third, embeddedChunks, submitted, hit }) => {
+      const { rows, url, replies, read, posts, responses } = await article(30, 6, route);
+      replies.set(rows[6], [302]);
+      if (third === 'fails') replies.set(rows[12], [400]);
+      else {
+        replies.set(rows[3], [[0, 1, 0]]);
+        replies.set(rows[12], [[1, 0, 0]]);
+      }
+      const fresh = await read('cobalt', true);
+      expect(fresh.retrieval).toMatchObject({
+        semanticCoverage: 'partial',
+        embeddedChunks,
+        totalChunks: 30,
+      });
+      expect(fresh.payload.queries).toMatchObject([
+        { outcome: 'semantic_match', results: [{ text: rows[hit], score: 1 }] },
+        { outcome: 'lexical_match', results: [{ text: rows[29], score: 0.5 }] },
+      ]);
+      expect(posts.slice(0, submitted)).toEqual(rows.slice(0, submitted));
+      expect(posts.slice(submitted).sort()).toEqual(['cobalt', 'saffron']);
+      if (route === '304') {
+        expect(await getAllChunksByUrl(url)).toMatchObject(
+          rows.map((text, i) => ({ text, embedded: i < 6 || (i >= 12 && third === 'succeeds') }))
+        );
+        replies.set('cobalt', [[1, 0, 0]]);
+        replies.set('saffron', [[0, 0, 1]]);
+        const replay = await read('cobalt');
+        expect(responses.slice(-2)).toEqual([200, 304]);
+        expect(posts.slice(submitted + 2).sort()).toEqual(['cobalt', 'saffron']);
+        expect(replay.retrieval).toEqual(fresh.retrieval);
+        expect(replay.payload.queries).toEqual(fresh.payload.queries);
+      }
+    }
+  );
+
+  test.each(['304', 'transient'] as const)(
+    '%s keeps a single query aligned across a refused document on three rows',
+    async route => {
+      const { rows, url, replies, posts, responses } = await article(3, 1, route);
+      replies.set(rows[0], [[1, 0, 0]]);
+      replies.set('cobalt', [
+        [1, 0, 0],
+        [1, 0, 0],
+      ]);
+      replies.set(rows[1], [302]);
+      for (const forceRefresh of route === '304' ? [true, false] : [true]) {
+        const reply = await handleReadFromPage(
+          { url, query: 'cobalt', maxResults: 1, forceRefresh },
+          logger
+        );
+        expect(reply.structuredContent).toMatchObject({
+          retrieval: { semanticCoverage: 'partial', embeddedChunks: 2, totalChunks: 3 },
+          payload: { queries: [{ results: [{ text: rows[0], score: 1 }] }] },
+        });
+      }
+      if (route === '304') {
+        expect(responses.slice(-2)).toEqual([200, 304]);
+        expect(posts).toEqual([...rows, 'cobalt', 'cobalt']);
+      } else expect(posts).toEqual(['cobalt', ...rows]);
+    }
+  );
+
+  test('a stalled second batch preserves 6/30 and the literal until ranking on 304', async () => {
+    const { rows, replies, read, posts, responses } = await article(30, 6, '304');
+    replies.set(rows[6], ['stall']);
+    await withCall(
+      async () => {
+        const body = await read('cobalt', true);
+        expect(body.payload.queries).toMatchObject([
+          {
+            query: 'cobalt',
+            outcome: 'not_attempted',
+            note: 'semantic_coverage_partial',
+            results: [],
+          },
+          { query: 'saffron', outcome: 'lexical_match', results: [{ text: rows[29], score: 0.5 }] },
+        ]);
+        expect(body.retrieval).toMatchObject({
+          semanticCoverage: 'partial',
+          totalChunks: 30,
+          embeddedChunks: 6,
+        });
+        expect(posts.slice(0, 12)).toEqual(rows.slice(0, 12));
+        expect(posts.slice(12)).toEqual([]);
+        expect(scope().budget.used).toMatchObject({ queries: 2, embeddingInputs: 12 });
+      },
+      undefined,
+      { pageMs: 4000 }
+    );
+    const replay = await read('cobalt');
+    expect(responses.slice(-2)).toEqual([200, 304]);
+    expect(posts.slice(12).sort()).toEqual(['cobalt', 'saffron']);
+    expect(replay.payload.queries).toMatchObject([
+      { query: 'cobalt', outcome: 'semantic_match', results: [{ text: rows[3], score: 1 }] },
+      { query: 'saffron', outcome: 'lexical_match', results: [{ text: rows[29], score: 0.5 }] },
+    ]);
+  });
+
+  test.each([
+    { query: ['saffron'], maxResults: 2 },
+    { query: ['cobalt', 'saffron'], maxResults: 1 },
+  ])('document expiry preserves publication for $query with $maxResults slots', async options => {
+    const { rows, url, posts, replies } = await article(3, 2);
+    replies.set(rows[2], ['stall']);
+    for (const query of options.query) replies.set(query, ['stall']);
+    const reply = await withCall(() => handleReadFromPage({ url, ...options }, logger), undefined, {
+      pageMs: 4000,
+    });
+    expect(reply.structuredContent).toMatchObject({
+      retrieval: { semanticCoverage: 'partial', embeddedChunks: 2, totalChunks: 3 },
+      payload: {
+        queries: expect.arrayContaining([
+          expect.objectContaining({ query: 'saffron', outcome: 'lexical_match' }),
+        ]),
+      },
+    });
+    const body = JSON.parse(reply.content[0].text);
+    expect(body.payload.queries.at(-1).results).toMatchObject([{ text: rows[2], score: 0.5 }]);
+    expect(posts).toEqual(rows);
+  });
+
+  test('a hidden commit drains separately from the local literal reply', async () => {
+    const { rows, url } = await article(3, 2);
+    const store = jest.spyOn(EmbeddingIntegrationService.prototype, 'storeWithEmbeddings');
+    const pool = await getPool();
+    const run = pool.runInTransaction.bind(pool);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    jest
+      .spyOn(pool, 'runInTransaction')
+      .mockImplementationOnce(run)
+      .mockImplementationOnce(async fn => {
+        const result = await run(fn);
+        await held;
+        return result;
+      });
+    try {
+      const reply = await withCall(
+        () => handleReadFromPage({ url, query: 'saffron', maxResults: 1 }, logger),
+        undefined,
+        { pageMs: 4000 }
+      );
+      expect(indexCommitPending(url)).toBe(true);
+      expect(reply.structuredContent).toMatchObject({
+        retrieval: { method: 'lexical', semanticCoverage: 'failed' },
+        payload: { queries: [{ results: [{ text: rows[2], score: 0.5 }] }] },
+      });
+      const { retrieval } = JSON.parse(reply.content[0].text);
+      expect(retrieval).not.toHaveProperty('embeddedChunks');
+      expect(retrieval).not.toHaveProperty('totalChunks');
+    } finally {
+      release();
+      await Promise.allSettled([store.mock.results[0].value]);
+    }
+    expect(indexCommitPending(url)).toBe(false);
+    const stored = await pool.withConnection(conn =>
+      promisifyAll(conn, 'SELECT id FROM chunks WHERE embedding IS NOT NULL')
+    );
+    expect(stored).toHaveLength(3);
+  });
+
+  test.each([
+    { query: 'sample', maxResults: 1, hits: [[1, 0.5]] },
+    { query: 'saffron', maxResults: 1, hits: [[2, 0.5]] },
+    {
+      query: 'saffron',
+      maxResults: 2,
+      hits: [
+        [2, 0.5],
+        [0, 1],
+      ],
+    },
+  ])(
+    'ranks $query with $maxResults slots when time remains after rollback',
+    async ({ query, maxResults, hits }) => {
+      const { rows, url, replies, posts, responses } = await article(3, 1, '304');
+      replies.set(rows[0], [[1, 0, 0]]);
+      replies.set(query, [
+        [1, 0, 0],
+        [1, 0, 0],
+      ]);
+      const pool = await getPool();
+      const run = pool.runInTransaction.bind(pool);
+      jest
+        .spyOn(pool, 'runInTransaction')
+        .mockImplementationOnce(run)
+        .mockImplementationOnce(fn =>
+          run(async conn => {
+            await fn(conn);
+            throw new TimeoutError('timeout', 0);
+          })
+        );
+      for (const forceRefresh of [true, false]) {
+        const reply = await handleReadFromPage({ url, query, maxResults, forceRefresh }, logger);
+        expect(reply.structuredContent).toMatchObject({
+          retrieval: {
+            method: 'hybrid',
+            semanticCoverage: 'partial',
+            embeddedChunks: 1,
+            totalChunks: 3,
+          },
+          payload: {
+            queries: [
+              { method: 'hybrid', results: hits.map(([i, score]) => ({ text: rows[i], score })) },
+            ],
+          },
+        });
+      }
+      expect(responses.slice(-2)).toEqual([200, 304]);
+      expect(posts.filter(text => text === query)).toHaveLength(2);
+    }
+  );
+
+  test('a delayed prefix write expires before lexical publication and before POST two', async () => {
+    const { rows, url, posts, replies } = await article(3, 2);
+    replies.set(rows[2], ['stall']);
+    const pool = await getPool();
+    jest.spyOn(pool, 'runInTransaction').mockImplementationOnce(async () => {
+      const { signal } = scope();
+      await once(signal, 'abort');
+      throw signal.reason;
+    });
+    const reply = await withCall(
+      () => handleReadFromPage({ url, query: 'saffron', maxResults: 1 }, logger),
+      undefined,
+      { pageMs: 4000 }
+    );
+    expect(reply.structuredContent).toMatchObject({
+      payload: {
+        queries: [{ outcome: 'lexical_match', results: [{ text: rows[2], score: 0.5 }] }],
+      },
+    });
+    expect(posts).toEqual(rows.slice(0, 2));
+  });
+
+  test('a single transient query keeps its mixed batch when the next POST stalls', async () => {
+    const { rows, url, replies } = await article(30, 6, 'transient');
+    replies.set(rows[5], ['stall']);
+    await withCall(
+      async () => {
+        const reply = await handleReadFromPage({ url, query: 'cobalt', maxResults: 1 }, logger);
+        expect(reply.structuredContent).toMatchObject({
+          retrieval: { semanticCoverage: 'partial', embeddedChunks: 5, totalChunks: 30 },
+          payload: {
+            queries: [{ outcome: 'semantic_match', results: [{ text: rows[3], score: 1 }] }],
+          },
+        });
+        expect(scope().budget.used).toMatchObject({ queries: 1, embeddingInputs: 12 });
+      },
+      undefined,
+      { pageMs: 4000 }
+    );
+  });
+
+  test('a later byte limit leaves the first transaction paid and committed', async () => {
+    const { url, posts } = await fixture('fresh');
+    const provider = new HttpEmbeddingProvider({
+      type: 'http',
+      serverUrl: process.env.EMBEDDING_SERVER_URL,
+      apiKey: process.env.EMBEDDING_SERVER_API_KEY,
+      modelName: process.env.EMBEDDING_MODEL_NAME,
+      batchSize: 2,
+    });
+    const chunks = Array.from('abcdef', text => ({
+      id: text,
+      text,
+      tokens: 1,
+      sectionPath: [],
+      overlapTokens: 0,
+    }));
+    await withCall(
+      async () => {
+        await new EmbeddingIntegrationService(provider).storeWithEmbeddings(url, chunks);
+        expect(posts).toEqual(['a', 'b', 'c', 'd']);
+        expect(scope().budget.used).toMatchObject({ embeddingInputs: 4, chunks: 6, textBytes: 19 });
+        expect(await getAllChunksByUrl(url)).toMatchObject(
+          chunks.map(({ text }, i) => ({ text, embedded: i < 2 }))
+        );
+      },
+      undefined,
+      { textBytes: 25 }
+    );
+  });
+
+  test('a retry leaves the last batch unsent and stored vectors are paid once', async () => {
+    const { url, posts, replies } = await fixture('fresh');
+    const provider = new HttpEmbeddingProvider({
+      type: 'http',
+      serverUrl: process.env.EMBEDDING_SERVER_URL,
+      apiKey: process.env.EMBEDDING_SERVER_API_KEY,
+      modelName: process.env.EMBEDDING_MODEL_NAME,
+      batchSize: 2,
+    });
+    const chunks = ['a', 'b', 'c', 'd', 'e', 'f'].map(text => ({
+      id: text,
+      text,
+      tokens: 1,
+      sectionPath: [],
+      overlapTokens: 0,
+    }));
+    replies.set('c', [503, [1, 0]]);
+    await withCall(
+      async () => {
+        await new EmbeddingIntegrationService(provider).storeWithEmbeddings(url, chunks);
+        expect(posts).toEqual(['a', 'b', 'c', 'd', 'c', 'd']);
+        expect(scope().budget.used).toMatchObject({
+          embeddingInputs: 6,
+          chunks: 6,
+          textBytes: 6 + Buffer.byteLength('[[1,0],[1,0],[1,0],[1,0]]'),
+        });
+        expect(await getAllChunksByUrl(url)).toMatchObject(
+          chunks.map(({ text }, i) => ({ text, embedded: i < 4 }))
+        );
+      },
+      undefined,
+      { embeddingInputs: 6 }
+    );
+  });
+});
 
 const fallback = {
   outcome: 'lexical_match',
